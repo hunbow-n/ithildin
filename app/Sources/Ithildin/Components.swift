@@ -1,0 +1,131 @@
+import SwiftUI
+
+struct StatusDot: View {
+    var color: Color
+    var body: some View { Circle().fill(color).frame(width: 8, height: 8) }
+}
+
+func stateColor(_ state: String?) -> Color {
+    switch state {
+    case "ready": return .green
+    case "connecting": return .yellow
+    case "error": return .red
+    case "draft": return .orange
+    default: return .secondary.opacity(0.5)
+    }
+}
+
+func stateLabel(_ state: String?) -> String {
+    switch state {
+    case "ready": return T("Connected", "Подключён")
+    case "connecting": return T("Connecting", "Подключается")
+    case "error": return T("Error", "Ошибка")
+    case "draft": return T("Draft", "Черновик")
+    case "disabled": return T("Off", "Выключен")
+    default: return state ?? "—"
+    }
+}
+
+struct Card<Content: View>: View {
+    var title: String?
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let title {
+                Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            content
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.06)))
+    }
+}
+
+struct Metric: View {
+    var value: String
+    var label: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value).font(.title2.weight(.semibold).monospacedDigit())
+            Text(label).font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct EmptyHint: View {
+    var symbol: String
+    var text: String
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: symbol).font(.system(size: 28, weight: .light)).foregroundStyle(.tertiary)
+            Text(text).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, minHeight: 120)
+    }
+}
+
+/// Approve / deny row, used in the menu and the window.
+struct ApprovalRow: View {
+    @EnvironmentObject var store: Store
+    var p: Pending
+    var compact = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+                Text("\(p.server).\(p.tool)").font(.callout.weight(.semibold))
+                Spacer()
+                Text(p.agent).font(.caption).foregroundStyle(.secondary)
+            }
+            Text(p.args)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(compact ? 3 : 12)
+                .textSelection(.enabled)
+            HStack {
+                Spacer()
+                Button(T("Deny", "Отклонить")) { store.decide(p, allow: false) }
+                Button(T("Allow", "Разрешить")) { store.decide(p, allow: true) }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+            }
+            .controlSize(compact ? .small : .regular)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.08)))
+    }
+}
+
+struct TunlockBadge: View {
+    var box: Box?
+    var body: some View {
+        if let box {
+            let t = box.tunlock
+            if !t.installed {
+                Label(T("Tunlock not installed", "Tunlock не установлен"), systemImage: "network").foregroundStyle(.secondary)
+            } else if !box.gateError.isEmpty {
+                Label(T("Exit not verified: traffic held", "Выход не подтверждён: трафик задержан"), systemImage: "lock.trianglebadge.exclamationmark")
+                    .foregroundStyle(.red)
+            } else if t.verified {
+                Label(T("Tunnel verified", "Туннель подтверждён") + " · \(t.egressCountry ?? "") \(t.egressIp ?? "")", systemImage: "lock.shield")
+                    .foregroundStyle(.green)
+            } else {
+                Label(T("Tunlock off", "Tunlock выключен"), systemImage: "lock.open").foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+extension Date {
+    var short: String {
+        let f = DateFormatter()
+        f.dateStyle = Calendar.current.isDateInToday(self) ? .none : .short
+        f.timeStyle = .short
+        return f.string(from: self)
+    }
+}

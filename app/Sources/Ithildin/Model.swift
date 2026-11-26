@@ -1,0 +1,142 @@
+import AppKit
+import Foundation
+import UserNotifications
+
+@MainActor
+final class Store: ObservableObject {
+    static let shared = Store()
+
+    @Published var online = false
+    @Published var status: StatusResponse?
+    @Published var secrets: [SecretInfo] = []
+    @Published var agents: [AgentInfo] = []
+    @Published var pending: [Pending] = []
+    @Published var activity: [Event] = []
+    @Published var settings: Settings?
+    @Published var lastError: String?
+    @Published var busy = false
+
+    private var started = false
+    private var notified = Set<String>()
+
+    var servers: [ServerInfo] { (status?.servers ?? []).sorted { a, b in
+        (a.draft == true ? 0 : 1, a.name) < (b.draft == true ? 0 : 1, b.name)
+    } }
+    var drafts: [ServerInfo] { servers.filter { $0.draft == true || $0.state == "draft" } }
+    var readyServers: Int { servers.filter { $0.state == "ready" }.count }
+    var toolCount: Int { servers.filter { $0.state == "ready" }.reduce(0) { $0 + ($1.tools ?? 0) } }
+
+    enum Health { case offline, ok, blocked, attention }
+    var health: Health {
+        guard online, let box = status?.box else { return .offline }
+        if !box.gateError.isEmpty { return .blocked }
+        if !pending.isEmpty || !drafts.isEmpty { return .attention }
+        return .ok
+    }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        Task { await ensureDaemon() }
+        Task { await pollLoop() }
+        Task { await approvalsLoop() }
+    }
+
+    /// Starts the daemon through launchd if it is not answering.
+    func ensureDaemon() async {
+        if await API.shared.healthy() { return }
+        guard let cli = Paths.bundledCLI?.path ?? CLI.path else { return }
+        _ = await CLI.run(["install"], using: cli)
+        for _ in 0..<20 {
+            if await API.shared.healthy() { break }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+        await refresh()
+    }
+
+    private func pollLoop() async {
+        while true {
+            await refresh()
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+        }
+    }
+
+    private func approvalsLoop() async {
+        while true {
+            if online, let list: [Pending] = try? await API.shared.call("GET", "/api/approvals/wait", timeout: 35) {
+                apply(pending: list)
+            } else {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+    }
+
+    private func apply(pending list: [Pending]) {
+        pending = list
+        for p in list where !notified.contains(p.id) {
+            notified.insert(p.id)
+            Notifier.post(title: T("\(p.agent) wants to run \(p.server).\(p.tool)", "\(p.agent) хочет выполнить \(p.server).\(p.tool)"),
+                          body: String(p.args.prefix(180)), id: p.id)
+        }
+    }
+
+    func refresh() async {
+        do {
+            let st: StatusResponse = try await API.shared.call("GET", "/api/status")
+            status = st
+            online = true
+            async let s: [SecretInfo] = API.shared.call("GET", "/api/secrets")
+            async let a: [AgentInfo] = API.shared.call("GET", "/api/agents")
+            async let p: [Pending] = API.shared.call("GET", "/api/approvals")
+            async let e: [Event] = API.shared.call("GET", "/api/activity?n=200")
+            async let set: Settings = API.shared.call("GET", "/api/settings")
+            let srv: [ServerInfo] = (try? await API.shared.call("GET", "/api/servers")) ?? st.servers
+            status?.servers = srv
+            secrets = (try? await s) ?? secrets
+            agents = (try? await a) ?? agents
+            apply(pending: (try? await p) ?? pending)
+            activity = (try? await e) ?? activity
+            if let x = try? await set, x != settings { settings = x }
+        } catch {
+            online = false
+        }
+    }
+
+    /// Runs an action and refreshes; errors go to `lastError`.
+    func act(_ fn: @escaping () async throws -> Void) {
+        Task {
+            busy = true
+            defer { busy = false }
+            do {
+                try await fn()
+                lastError = nil
+            } catch {
+                lastError = error.localizedDescription
+            }
+            await refresh()
+        }
+    }
+
+    func decide(_ p: Pending, allow: Bool) {
+        act { try await API.shared.send("POST", "/api/approvals/\(p.id)", body: ["allow": allow]) }
+        pending.removeAll { $0.id == p.id }
+    }
+}
+
+enum Notifier {
+    static var available: Bool { Bundle.main.bundleIdentifier != nil }
+
+    static func requestPermission() {
+        guard available else { return }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    static func post(title: String, body: String, id: String) {
+        guard available else { return }
+        let c = UNMutableNotificationContent()
+        c.title = title
+        c.body = body
+        c.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
+    }
+}

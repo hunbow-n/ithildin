@@ -1,0 +1,79 @@
+import AppKit
+import SwiftUI
+
+@main
+struct IthildinApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @StateObject private var store = Store.shared
+
+    var body: some Scene {
+        MenuBarExtra {
+            MenuView().environmentObject(store)
+        } label: {
+            MenuBarLabel().environmentObject(store)
+        }
+        .menuBarExtraStyle(.window)
+
+        Window("Ithildin", id: "main") {
+            MainWindow().environmentObject(store)
+                .frame(minWidth: 860, minHeight: 560)
+        }
+        .windowResizability(.contentMinSize)
+        .defaultSize(width: 980, height: 640)
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if MainActor.assumeIsolated({ Snapshot.runIfRequested() }) { return }
+        NSApp.setActivationPolicy(.accessory)
+        Notifier.requestPermission()
+        Task { @MainActor in Store.shared.start() }
+    }
+}
+
+struct MenuBarLabel: View {
+    @EnvironmentObject var store: Store
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        let count = store.pending.count
+        HStack(spacing: 2) {
+            Image(systemName: symbol)
+            if count > 0 { Text("\(count)").font(.caption.monospacedDigit()) }
+        }
+        .onAppear {
+            store.start()
+            // `--show [section]` opens the window at launch (used for screenshots and first run).
+            let args = CommandLine.arguments
+            if let i = args.firstIndex(of: "--show") {
+                let section = i + 1 < args.count ? Section(rawValue: args[i + 1]) : nil
+                Windows.showMain(openWindow, section: section)
+            }
+        }
+    }
+
+    private var symbol: String {
+        switch store.health {
+        case .offline: return "moon.zzz"
+        case .blocked: return "moon.circle.fill"
+        case .attention: return "moon.stars.fill"
+        case .ok: return "moon.stars"
+        }
+    }
+}
+
+/// Opens the main window from the menu bar panel.
+enum Windows {
+    @MainActor static func showMain(_ openWindow: OpenWindowAction, section: Section? = nil) {
+        if let section { MainSelection.shared.section = section }
+        NSApp.setActivationPolicy(.regular)
+        openWindow(id: "main")
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+final class MainSelection: ObservableObject {
+    static let shared = MainSelection()
+    @Published var section: Section = .overview
+}
