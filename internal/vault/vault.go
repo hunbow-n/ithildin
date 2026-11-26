@@ -1,0 +1,346 @@
+// Package vault keeps Sigilbox state (secrets, MCP servers, agents,
+// settings, the masking table) in one encrypted file.
+//
+// File format: "SGB1" | 24-byte nonce | XChaCha20-Poly1305(JSON state).
+// The 32-byte data key lives in the macOS login Keychain.
+package vault
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/chacha20poly1305"
+)
+
+const magic = "SGB1"
+
+// Secret is a stored credential.
+type Secret struct {
+	Value   string    `json:"value"`
+	Note    string    `json:"note,omitempty"`
+	Created time.Time `json:"created"`
+	Updated time.Time `json:"updated"`
+}
+
+// Server is an upstream MCP server. Env and header values may reference
+// secrets as "ref:<name>"; they are resolved only when the server starts.
+type Server struct {
+	Name    string            `json:"name"`
+	Kind    string            `json:"kind"` // stdio | http | builtin
+	Command string            `json:"command,omitempty"`
+	Args    []string          `json:"args,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+	URL     string            `json:"url,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Enabled bool              `json:"enabled"`
+	// Draft servers were proposed through MCP and wait for confirmation
+	// in the app. They never start.
+	Draft bool `json:"draft,omitempty"`
+	// Approval: "writes" (default) asks before tools that change state,
+	// "all" asks before every call, "none" never asks.
+	Approval   string   `json:"approval,omitempty"`
+	WriteTools []string `json:"write_tools,omitempty"` // force approval
+	ReadTools  []string `json:"read_tools,omitempty"`  // never ask
+	Note       string   `json:"note,omitempty"`
+}
+
+// Agent is a client allowed to use the MCP endpoint.
+type Agent struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	TokenHash string    `json:"token_hash"`
+	Scopes    []string  `json:"scopes"` // "*", "server", "server:tool"
+	Created   time.Time `json:"created"`
+	Expires   time.Time `json:"expires,omitempty"`
+	LastUsed  time.Time `json:"last_used,omitempty"`
+}
+
+// Settings are box-wide options.
+type Settings struct {
+	Listen string `json:"listen"`
+	// Upstream is the model API the proxy forwards to.
+	Upstream string       `json:"upstream"`
+	Mask     MaskSettings `json:"mask"`
+	// TunlockGate: "when-protected" blocks outbound traffic while Tunlock
+	// is in protected mode but its exit is not verified; "off" ignores
+	// Tunlock.
+	TunlockGate string `json:"tunlock_gate"`
+}
+
+type MaskSettings struct {
+	Enabled       bool     `json:"enabled"`
+	Types         []string `json:"types,omitempty"` // empty: all
+	DemaskSecrets bool     `json:"demask_secrets"`
+}
+
+// State is everything the vault stores.
+type State struct {
+	Version  int               `json:"version"`
+	Secrets  map[string]Secret `json:"secrets"`
+	Servers  []Server          `json:"servers"`
+	Agents   []Agent           `json:"agents"`
+	Settings Settings          `json:"settings"`
+	Mask     json.RawMessage   `json:"mask,omitempty"`
+}
+
+func defaultState() *State {
+	return &State{
+		Version: 1,
+		Secrets: map[string]Secret{},
+		Settings: Settings{
+			Listen:      "127.0.0.1:47390",
+			Upstream:    "https://api.anthropic.com",
+			Mask:        MaskSettings{Enabled: true},
+			TunlockGate: "when-protected",
+		},
+	}
+}
+
+// Store is a vault file opened with a key.
+type Store struct {
+	path string
+	key  []byte
+
+	mu    sync.Mutex
+	state *State
+}
+
+// Dir returns the Sigilbox data directory.
+func Dir() string {
+	if d := os.Getenv("SIGIL_HOME"); d != "" {
+		return d
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, "Library", "Application Support", "Sigilbox")
+}
+
+// Open loads the vault, creating an empty one and a key on first use.
+func Open(dir string, keys KeyStore) (*Store, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, "vault.sgb")
+	key, err := keys.Get()
+	if errors.Is(err, ErrNoKey) {
+		if _, statErr := os.Stat(path); statErr == nil {
+			return nil, fmt.Errorf("vault %s exists but its key is missing from %s", path, keys.Name())
+		}
+		key = make([]byte, chacha20poly1305.KeySize)
+		if _, err := rand.Read(key); err != nil {
+			return nil, err
+		}
+		if err := keys.Put(key); err != nil {
+			return nil, fmt.Errorf("store vault key: %w", err)
+		}
+	} else if err != nil {
+		return nil, err
+	}
+	s := &Store{path: path, key: key}
+	raw, err := os.ReadFile(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		s.state = defaultState()
+		if err := s.saveLocked(); err != nil {
+			return nil, err
+		}
+	case err != nil:
+		return nil, err
+	default:
+		st, err := decrypt(key, raw)
+		if err != nil {
+			return nil, err
+		}
+		s.state = st
+	}
+	return s, nil
+}
+
+func decrypt(key, raw []byte) (*State, error) {
+	if len(raw) < len(magic)+chacha20poly1305.NonceSizeX || !bytes.HasPrefix(raw, []byte(magic)) {
+		return nil, errors.New("vault: not a Sigilbox vault file")
+	}
+	aead, err := chacha20poly1305.NewX(key)
+	if err != nil {
+		return nil, err
+	}
+	nonce := raw[len(magic) : len(magic)+chacha20poly1305.NonceSizeX]
+	plain, err := aead.Open(nil, nonce, raw[len(magic)+chacha20poly1305.NonceSizeX:], []byte(magic))
+	if err != nil {
+		return nil, errors.New("vault: wrong key or damaged file")
+	}
+	st := defaultState()
+	if err := json.Unmarshal(plain, st); err != nil {
+		return nil, err
+	}
+	if st.Secrets == nil {
+		st.Secrets = map[string]Secret{}
+	}
+	return st, nil
+}
+
+func (s *Store) saveLocked() error {
+	plain, err := json.Marshal(s.state)
+	if err != nil {
+		return err
+	}
+	aead, err := chacha20poly1305.NewX(s.key)
+	if err != nil {
+		return err
+	}
+	nonce := make([]byte, chacha20poly1305.NonceSizeX)
+	if _, err := rand.Read(nonce); err != nil {
+		return err
+	}
+	out := append([]byte(magic), nonce...)
+	out = aead.Seal(out, nonce, plain, []byte(magic))
+	tmp := s.path + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path)
+}
+
+// View runs fn with a read-only snapshot of the state.
+func (s *Store) View(fn func(*State)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fn(s.state)
+}
+
+// Update runs fn and saves the state if fn returns nil.
+func (s *Store) Update(fn func(*State) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snapshot, _ := json.Marshal(s.state)
+	if err := fn(s.state); err != nil {
+		restored := defaultState()
+		_ = json.Unmarshal(snapshot, restored)
+		s.state = restored
+		return err
+	}
+	return s.saveLocked()
+}
+
+// Reload re-reads the file, picking up changes made by another process.
+func (s *Store) Reload() error {
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		return err
+	}
+	st, err := decrypt(s.key, raw)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.state = st
+	s.mu.Unlock()
+	return nil
+}
+
+// Path returns the vault file location.
+func (s *Store) Path() string { return s.path }
+
+// --- secrets ---------------------------------------------------------------
+
+// ValidName reports whether a secret or server name is usable in refs and
+// tool names: letters, digits, '-', '_', '.', '/'.
+func ValidName(n string) bool {
+	if n == "" || len(n) > 64 {
+		return false
+	}
+	for _, c := range n {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("-_./", c)) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) SetSecret(name, value, note string) error {
+	if !ValidName(name) {
+		return fmt.Errorf("invalid secret name %q", name)
+	}
+	return s.Update(func(st *State) error {
+		now := time.Now().UTC()
+		old, ok := st.Secrets[name]
+		sec := Secret{Value: value, Note: note, Created: now, Updated: now}
+		if ok {
+			sec.Created = old.Created
+			if note == "" {
+				sec.Note = old.Note
+			}
+		}
+		st.Secrets[name] = sec
+		return nil
+	})
+}
+
+func (s *Store) DeleteSecret(name string) error {
+	return s.Update(func(st *State) error {
+		if _, ok := st.Secrets[name]; !ok {
+			return fmt.Errorf("no secret %q", name)
+		}
+		delete(st.Secrets, name)
+		return nil
+	})
+}
+
+// SecretNames returns sorted secret names.
+func (s *Store) SecretNames() []string {
+	var names []string
+	s.View(func(st *State) {
+		for n := range st.Secrets {
+			names = append(names, n)
+		}
+	})
+	sort.Strings(names)
+	return names
+}
+
+// SecretValues returns all secret values, for masking.
+func (s *Store) SecretValues() []string {
+	var vals []string
+	s.View(func(st *State) {
+		for _, v := range st.Secrets {
+			vals = append(vals, v.Value)
+		}
+	})
+	return vals
+}
+
+// Resolve expands "ref:<name>" references; other values pass through.
+func (s *Store) Resolve(v string) (string, error) {
+	name, ok := strings.CutPrefix(v, "ref:")
+	if !ok {
+		return v, nil
+	}
+	var out string
+	var found bool
+	s.View(func(st *State) {
+		var sec Secret
+		sec, found = st.Secrets[name]
+		out = sec.Value
+	})
+	if !found {
+		return "", fmt.Errorf("secret %q is not in the vault", name)
+	}
+	return out, nil
+}
+
+// Snapshot returns a deep copy of the state.
+func (s *Store) Snapshot() *State {
+	var raw []byte
+	s.View(func(st *State) { raw, _ = json.Marshal(st) })
+	out := defaultState()
+	_ = json.Unmarshal(raw, out)
+	return out
+}
