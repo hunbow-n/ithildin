@@ -24,13 +24,13 @@ model requests. macOS first.
 
 Each step ends with tests and a local commit.
 
-- [ ] 1. Skeleton: Go module, CLI, Makefile, README stub
-- [ ] 2. Masker: detectors (email, phone, INN, SNILS, card, passport, person, secrets), deterministic token table, mask/unmask, stream demasker, benchmarks
-- [ ] 3. Vault: encrypted state, Keychain key, secrets, servers, agents, settings
-- [ ] 4. MCP hub: stdio and HTTP upstreams, `ref:` secret injection, aggregated per-agent endpoint, scopes, approvals, audit log
-- [ ] 5. Built-in tools: `ithil` (status, servers, drafts) and `telegram` (bot API)
-- [ ] 6. Anthropic proxy: request masking, SSE demasking, tool input demasking, fail-closed timeout, Tunlock gate
-- [ ] 7. CLI: `secret`, `server`, `agent`, `connect`, `run`, `import claude`, `approvals`, `mask`, `status`
-- [ ] 8. macOS app: menu bar + window (Overview, Secrets, Servers, Agents, Approvals, Activity), launchd agent
-- [ ] 9. Acceptance on real services: Sentry, Grafana, Tunlock status, Telegram test bot, Claude Code through the proxy
-- [ ] 10. Docs: README (en/ru), threat model, what is verified and what is not
+- [x] 1. Skeleton: Go module, CLI, Makefile, README stub
+- [x] 2. Masker: detectors (email, phone, INN, SNILS, card, passport, person, secrets), deterministic token table, mask/unmask, stream demasker, benchmarks
+- [x] 3. Vault: encrypted state, Keychain key, secrets, servers, agents, settings
+- [x] 4. MCP hub: stdio and HTTP upstreams, `ref:` secret injection, aggregated per-agent endpoint, scopes, approvals, audit log
+- [x] 5. Built-in tools: `ithil` (status, servers, drafts) and `telegram` (bot API)
+- [x] 6. Anthropic proxy: request masking, SSE demasking, tool input demasking, fail-closed timeout, Tunlock gate
+- [x] 7. CLI: `secret`, `server`, `agent`, `connect`, `run`, `import claude`, `approvals`, `mask`, `status`
+- [x] 8. macOS app: menu bar + window (Overview, Secrets, Servers, Agents, Approvals, Activity), launchd agent
+- [x] 9. Acceptance on real services: Sentry, Grafana, Tunlock status, Claude Code through the proxy (Telegram: fake Bot API only; a real test bot is pending)
+- [x] 10. Docs: README (en/ru), threat model, what is verified and what is not
