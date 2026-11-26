@@ -1,0 +1,103 @@
+// Command ithil is the Ithildin CLI and daemon.
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/hunbow-n/ithildin/internal/server"
+	"github.com/hunbow-n/ithildin/internal/vault"
+)
+
+const usage = `ithil — keys, MCP and masking for AI agents
+
+Daemon
+  ithil serve                         run the daemon in the foreground
+  ithil install | uninstall           start the daemon at login (launchd)
+  ithil status                        daemon, Tunlock, servers
+
+Secrets (values are read from stdin or a hidden prompt, never from argv)
+  ithil secret set NAME [--note N]
+  ithil secret ls | rm NAME
+
+MCP servers
+  ithil server ls
+  ithil server add-stdio NAME [--env K=ref:secret]... -- COMMAND [ARGS...]
+  ithil server add-http NAME URL [--header K=ref:secret]...
+  ithil server confirm|enable|disable|reconnect|rm NAME
+  ithil import claude [--apply]       move MCP servers and their keys from Claude Code
+
+Agents
+  ithil agent ls
+  ithil agent add NAME [--scopes a,b] [--ttl 720h]   prints the token once
+  ithil agent revoke NAME|ID
+  ithil connect claude|codex|cursor|qwen [--scopes ...] [--ttl ...]
+  ithil run [--] COMMAND [ARGS...]    run an agent with masked model traffic
+
+Other
+  ithil approvals [allow|deny ID]
+  ithil activity [-n 50]
+  ithil mask                          mask stdin, print the result and timing
+`
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Print(usage)
+		os.Exit(2)
+	}
+	args := os.Args[2:]
+	var err error
+	switch os.Args[1] {
+	case "serve":
+		err = serve()
+	case "status":
+		err = cmdStatus()
+	case "secret":
+		err = cmdSecret(args)
+	case "server":
+		err = cmdServer(args)
+	case "import":
+		err = cmdImport(args)
+	case "agent":
+		err = cmdAgent(args)
+	case "connect":
+		err = cmdConnect(args)
+	case "run":
+		err = cmdRun(args)
+	case "approvals":
+		err = cmdApprovals(args)
+	case "activity":
+		err = cmdActivity(args)
+	case "mask":
+		err = cmdMask()
+	case "install":
+		err = cmdInstall()
+	case "uninstall":
+		err = cmdUninstall()
+	case "help", "-h", "--help":
+		fmt.Print(usage)
+	case "version", "--version":
+		fmt.Println("ithil 0.1.0")
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", os.Args[1], usage)
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ithil:", err)
+		os.Exit(1)
+	}
+}
+
+func serve() error {
+	d, err := server.New(vault.Dir(), vault.DefaultKeyStore())
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	fmt.Fprintf(os.Stderr, "ithildin: serving on %s (vault %s)\n", d.Store.Snapshot().Settings.Listen, d.Store.Path())
+	return d.Run(ctx)
+}

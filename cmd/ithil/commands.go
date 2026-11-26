@@ -1,0 +1,425 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"golang.org/x/term"
+)
+
+func table() *tabwriter.Writer { return tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0) }
+
+// flagValues pulls repeated "--name value" flags out of args.
+func flagValues(args []string, name string) ([]string, []string) {
+	var vals, rest []string
+	for i := 0; i < len(args); i++ {
+		if args[i] == name && i+1 < len(args) {
+			vals = append(vals, args[i+1])
+			i++
+			continue
+		}
+		if v, ok := strings.CutPrefix(args[i], name+"="); ok {
+			vals = append(vals, v)
+			continue
+		}
+		rest = append(rest, args[i])
+	}
+	return vals, rest
+}
+
+func flagValue(args []string, name, def string) (string, []string) {
+	v, rest := flagValues(args, name)
+	if len(v) == 0 {
+		return def, rest
+	}
+	return v[len(v)-1], rest
+}
+
+func kv(list []string) (map[string]string, error) {
+	if len(list) == 0 {
+		return nil, nil
+	}
+	m := map[string]string{}
+	for _, s := range list {
+		k, v, ok := strings.Cut(s, "=")
+		if !ok {
+			k, v, ok = strings.Cut(s, ":")
+		}
+		if !ok || k == "" {
+			return nil, fmt.Errorf("expected KEY=VALUE, got %q", s)
+		}
+		m[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	return m, nil
+}
+
+func readSecretValue(name string) (string, error) {
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		b, err := io.ReadAll(os.Stdin)
+		return strings.TrimRight(string(b), "\r\n"), err
+	}
+	fmt.Fprintf(os.Stderr, "Value for %s (hidden): ", name)
+	b, err := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Fprintln(os.Stderr)
+	return strings.TrimSpace(string(b)), err
+}
+
+// --- status ----------------------------------------------------------------
+
+func cmdStatus() error {
+	var st struct {
+		Box     map[string]any `json:"box"`
+		Servers []struct {
+			Name, Kind, State, Error string
+			Tools                    int
+		} `json:"servers"`
+	}
+	if err := mustClient().do("GET", "/api/status", nil, &st); err != nil {
+		return err
+	}
+	b := st.Box
+	fmt.Printf("Ithildin %v  listening on %v\n", b["version"], b["listen"])
+	if tl, ok := b["tunlock"].(map[string]any); ok && tl["installed"] == true {
+		verdict := "not verified"
+		if tl["mode"] == "protected" && tl["phase"] == "open" && tl["egress_ok"] == true {
+			verdict = fmt.Sprintf("protected, exit %v %v", tl["egress_ip"], tl["egress_country"])
+		} else if tl["mode"] != "protected" {
+			verdict = fmt.Sprint(tl["mode"])
+		}
+		fmt.Printf("Tunlock   %s (gate: %v)\n", verdict, b["tunlock_gate"])
+	} else {
+		fmt.Println("Tunlock   not installed")
+	}
+	if g, _ := b["gate_error"].(string); g != "" {
+		fmt.Printf("          BLOCKED: %s\n", g)
+	}
+	m, _ := b["mask"].(map[string]any)
+	fmt.Printf("Masking   enabled=%v  known values=%v  demask secrets=%v\n", m["enabled"], b["mask_entries"], m["demask_secrets"])
+	fmt.Printf("Vault     %v secrets, %v agents, %v pending approvals\n\n", b["secrets"], b["agents"], b["pending"])
+	w := table()
+	fmt.Fprintln(w, "SERVER\tKIND\tSTATE\tTOOLS\tNOTE")
+	for _, s := range st.Servers {
+		note := s.Error
+		if len(note) > 70 {
+			note = note[:70] + "…"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\n", s.Name, s.Kind, s.State, s.Tools, note)
+	}
+	return w.Flush()
+}
+
+// --- secrets ---------------------------------------------------------------
+
+func cmdSecret(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: ithil secret set|ls|rm")
+	}
+	c := mustClient()
+	switch args[0] {
+	case "set":
+		note, rest := flagValue(args[1:], "--note", "")
+		if len(rest) != 1 {
+			return errors.New("usage: ithil secret set NAME [--note N]  (value from stdin or prompt)")
+		}
+		v, err := readSecretValue(rest[0])
+		if err != nil {
+			return err
+		}
+		if v == "" {
+			return errors.New("empty value")
+		}
+		if err := c.do("PUT", "/api/secrets/"+rest[0], map[string]string{"value": v, "note": note}, nil); err != nil {
+			return err
+		}
+		fmt.Printf("Saved %s. Use it as ref:%s\n", rest[0], rest[0])
+		return nil
+	case "ls":
+		var list []struct {
+			Name, Note string
+			Updated    time.Time
+			UsedBy     []string `json:"used_by"`
+		}
+		if err := c.do("GET", "/api/secrets", nil, &list); err != nil {
+			return err
+		}
+		w := table()
+		fmt.Fprintln(w, "NAME\tUSED BY\tUPDATED\tNOTE")
+		for _, s := range list {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", s.Name, strings.Join(s.UsedBy, ","), s.Updated.Local().Format("2006-01-02 15:04"), s.Note)
+		}
+		return w.Flush()
+	case "rm":
+		if len(args) != 2 {
+			return errors.New("usage: ithil secret rm NAME")
+		}
+		return c.do("DELETE", "/api/secrets/"+args[1], nil, nil)
+	}
+	return fmt.Errorf("unknown secret command %q", args[0])
+}
+
+// --- servers ---------------------------------------------------------------
+
+type serverJSON struct {
+	Name     string            `json:"name"`
+	Kind     string            `json:"kind"`
+	Command  string            `json:"command,omitempty"`
+	Args     []string          `json:"args,omitempty"`
+	Env      map[string]string `json:"env,omitempty"`
+	URL      string            `json:"url,omitempty"`
+	Headers  map[string]string `json:"headers,omitempty"`
+	Enabled  bool              `json:"enabled"`
+	Draft    bool              `json:"draft,omitempty"`
+	Approval string            `json:"approval,omitempty"`
+	Note     string            `json:"note,omitempty"`
+	State    string            `json:"state,omitempty"`
+	Error    string            `json:"error,omitempty"`
+	Tools    int               `json:"tools,omitempty"`
+}
+
+func cmdServer(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: ithil server ls|add-stdio|add-http|confirm|enable|disable|reconnect|rm")
+	}
+	c := mustClient()
+	switch args[0] {
+	case "ls":
+		var list []serverJSON
+		if err := c.do("GET", "/api/servers", nil, &list); err != nil {
+			return err
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+		w := table()
+		fmt.Fprintln(w, "NAME\tKIND\tSTATE\tTOOLS\tTARGET")
+		for _, s := range list {
+			target := s.URL
+			if s.Kind == "stdio" {
+				target = strings.TrimSpace(s.Command + " " + strings.Join(s.Args, " "))
+			}
+			if len(target) > 60 {
+				target = target[:60] + "…"
+			}
+			state := s.State
+			if s.Error != "" {
+				state += ": " + s.Error
+				if len(state) > 50 {
+					state = state[:50] + "…"
+				}
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\n", s.Name, s.Kind, state, s.Tools, target)
+		}
+		return w.Flush()
+	case "add-stdio":
+		envs, rest := flagValues(args[1:], "--env")
+		sep := -1
+		for i, a := range rest {
+			if a == "--" {
+				sep = i
+				break
+			}
+		}
+		if sep != 1 || sep+1 >= len(rest) {
+			return errors.New("usage: ithil server add-stdio NAME [--env K=ref:secret]... -- COMMAND [ARGS...]")
+		}
+		env, err := kv(envs)
+		if err != nil {
+			return err
+		}
+		cmd := rest[sep+1]
+		if p, err := lookPath(cmd); err == nil {
+			cmd = p
+		}
+		return c.do("POST", "/api/servers", serverJSON{Name: rest[0], Kind: "stdio", Command: cmd, Args: rest[sep+2:], Env: env, Enabled: true}, nil)
+	case "add-http":
+		hdrs, rest := flagValues(args[1:], "--header")
+		if len(rest) != 2 {
+			return errors.New("usage: ithil server add-http NAME URL [--header K=ref:secret]...")
+		}
+		h, err := kv(hdrs)
+		if err != nil {
+			return err
+		}
+		return c.do("POST", "/api/servers", serverJSON{Name: rest[0], Kind: "http", URL: rest[1], Headers: h, Enabled: true}, nil)
+	case "rm":
+		if len(args) != 2 {
+			return errors.New("usage: ithil server rm NAME")
+		}
+		return c.do("DELETE", "/api/servers/"+args[1], nil, nil)
+	case "confirm", "enable", "disable", "reconnect":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: ithil server %s NAME", args[0])
+		}
+		return c.do("POST", "/api/servers/"+args[1]+"/"+args[0], nil, nil)
+	}
+	return fmt.Errorf("unknown server command %q", args[0])
+}
+
+// --- agents ----------------------------------------------------------------
+
+type agentResp struct {
+	Agent struct {
+		ID, Name string
+		Scopes   []string
+		Expires  time.Time
+	} `json:"agent"`
+	Token string `json:"token"`
+}
+
+func addAgent(c *client, name string, scopes []string, ttl time.Duration) (agentResp, error) {
+	var r agentResp
+	err := c.do("POST", "/api/agents", map[string]any{"name": name, "scopes": scopes, "ttl_hours": ttl.Hours()}, &r)
+	return r, err
+}
+
+func parseScopesTTL(args []string) ([]string, time.Duration, []string, error) {
+	sc, rest := flagValue(args, "--scopes", "*")
+	ttlS, rest := flagValue(rest, "--ttl", "2160h")
+	ttl, err := time.ParseDuration(ttlS)
+	if err != nil {
+		return nil, 0, nil, fmt.Errorf("bad --ttl: %v", err)
+	}
+	var scopes []string
+	for _, s := range strings.Split(sc, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			scopes = append(scopes, s)
+		}
+	}
+	return scopes, ttl, rest, nil
+}
+
+func cmdAgent(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: ithil agent ls|add|revoke")
+	}
+	c := mustClient()
+	switch args[0] {
+	case "ls":
+		var list []struct {
+			ID, Name         string
+			Scopes           []string
+			Created, Expires time.Time
+		}
+		if err := c.do("GET", "/api/agents", nil, &list); err != nil {
+			return err
+		}
+		w := table()
+		fmt.Fprintln(w, "NAME\tID\tSCOPES\tEXPIRES")
+		for _, a := range list {
+			exp := "never"
+			if !a.Expires.IsZero() {
+				exp = a.Expires.Local().Format("2006-01-02 15:04")
+				if time.Now().After(a.Expires) {
+					exp += " (expired)"
+				}
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", a.Name, a.ID, strings.Join(a.Scopes, ","), exp)
+		}
+		return w.Flush()
+	case "add":
+		scopes, ttl, rest, err := parseScopesTTL(args[1:])
+		if err != nil {
+			return err
+		}
+		if len(rest) != 1 {
+			return errors.New("usage: ithil agent add NAME [--scopes a,b] [--ttl 720h]")
+		}
+		r, err := addAgent(c, rest[0], scopes, ttl)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Agent %s created. The token is shown once:\n", r.Agent.Name)
+		fmt.Println(r.Token)
+		fmt.Fprintf(os.Stderr, "MCP endpoint: http://%s/mcp  (Authorization: Bearer <token>)\n", listenAddr())
+		return nil
+	case "revoke":
+		if len(args) != 2 {
+			return errors.New("usage: ithil agent revoke NAME|ID")
+		}
+		return c.do("DELETE", "/api/agents/"+args[1], nil, nil)
+	}
+	return fmt.Errorf("unknown agent command %q", args[0])
+}
+
+// --- approvals, activity, mask -------------------------------------------------
+
+func cmdApprovals(args []string) error {
+	c := mustClient()
+	if len(args) == 2 && (args[0] == "allow" || args[0] == "deny") {
+		return c.do("POST", "/api/approvals/"+args[1], map[string]bool{"allow": args[0] == "allow"}, nil)
+	}
+	var list []struct {
+		ID, Agent, Server, Tool, Args string
+		Created                       time.Time
+	}
+	if err := c.do("GET", "/api/approvals", nil, &list); err != nil {
+		return err
+	}
+	if len(list) == 0 {
+		fmt.Println("No calls waiting.")
+		return nil
+	}
+	for _, p := range list {
+		fmt.Printf("%s  %s → %s.%s  (%s ago)\n  %s\n", p.ID, p.Agent, p.Server, p.Tool, time.Since(p.Created).Round(time.Second), p.Args)
+	}
+	fmt.Println("\nithil approvals allow|deny ID")
+	return nil
+}
+
+func cmdActivity(args []string) error {
+	n, _ := flagValue(args, "-n", "50")
+	var list []struct {
+		Time                                      time.Time
+		Kind, Agent, Server, Tool, Outcome, Error string
+		Ms                                        float64        `json:"ms"`
+		Masked                                    map[string]int `json:"masked"`
+		Model                                     string
+	}
+	if err := mustClient().do("GET", "/api/activity?n="+n, nil, &list); err != nil {
+		return err
+	}
+	w := table()
+	fmt.Fprintln(w, "TIME\tKIND\tAGENT\tTARGET\tOUTCOME\tMS\tDETAIL")
+	for i := len(list) - 1; i >= 0; i-- {
+		e := list[i]
+		target := e.Tool
+		if e.Server != "" {
+			target = e.Server + "." + e.Tool
+		}
+		detail := e.Error
+		if len(e.Masked) > 0 {
+			b, _ := json.Marshal(e.Masked)
+			detail = "masked " + string(b) + " " + detail
+		}
+		if e.Model != "" {
+			detail = e.Model + " " + detail
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%.1f\t%s\n", e.Time.Local().Format("15:04:05"), e.Kind, e.Agent, target, e.Outcome, e.Ms, detail)
+	}
+	return w.Flush()
+}
+
+func cmdMask() error {
+	in, err := io.ReadAll(bufio.NewReader(os.Stdin))
+	if err != nil {
+		return err
+	}
+	var r struct {
+		Masked   string         `json:"masked"`
+		Found    map[string]int `json:"found"`
+		Ms       float64        `json:"ms"`
+		Restored string         `json:"restored"`
+	}
+	if err := mustClient().do("POST", "/api/mask", map[string]string{"text": string(in)}, &r); err != nil {
+		return err
+	}
+	fmt.Println(r.Masked)
+	fmt.Fprintf(os.Stderr, "found %v in %.2f ms; round trip ok: %v\n", r.Found, r.Ms, r.Restored == string(in))
+	return nil
+}

@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -35,6 +37,9 @@ type Proxy struct {
 	Gate     hub.Gate
 	Audit    *hub.Audit
 	Client   *http.Client
+	// DumpDir, when set (ITHIL_DUMP_DIR), receives every outgoing masked
+	// request body. For acceptance tests: it shows exactly what left.
+	DumpDir string
 }
 
 var hopHeaders = map[string]bool{
@@ -82,6 +87,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request, agent string) 
 			return
 		}
 		body, ev.Masked, ev.Model = out, found, model
+		if p.DumpDir != "" {
+			_ = os.WriteFile(filepath.Join(p.DumpDir, fmt.Sprintf("req-%d.json", time.Now().UnixNano())), body, 0o600)
+		}
 		ev.ArgBytes = len(body)
 		w.Header().Set("X-Ithildin-Mask-Ms", fmt.Sprintf("%.2f", float64(time.Since(t0).Microseconds())/1000))
 	}

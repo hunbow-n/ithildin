@@ -105,6 +105,7 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 		Enabled:  func() bool { return d.Store.Snapshot().Settings.Mask.Enabled },
 		Gate:     d.Tunlock,
 		Audit:    audit,
+		DumpDir:  os.Getenv("ITHIL_DUMP_DIR"),
 	}
 	return d, nil
 }
