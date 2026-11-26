@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hunbow-n/sigilbox/internal/mask"
+	"github.com/hunbow-n/ithildin/internal/mask"
 )
 
 const pii = "Клиент Иванов Иван Иванович, паспорт 4509 123456, тел. +7 916 123-45-67"
@@ -139,7 +139,7 @@ func TestProxyMasksAndRestoresStream(t *testing.T) {
 	if !strings.Contains(seen, "internal Иванов Иван Иванович") {
 		t.Errorf("thinking block was modified")
 	}
-	if !strings.Contains(seen, "Sigilbox placeholders") {
+	if !strings.Contains(seen, "Ithildin placeholders") {
 		t.Errorf("placeholder note missing")
 	}
 	if !strings.Contains(seen, `"cache_control":{"type":"ephemeral"}`) {

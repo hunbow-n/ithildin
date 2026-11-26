@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
-	"github.com/hunbow-n/sigilbox/internal/vault"
+	"github.com/hunbow-n/ithildin/internal/vault"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -42,7 +42,7 @@ func (t *Telegram) Tools() []*mcp.Tool {
 				"limit":     {Type: "integer", Description: "1-100, default 50"},
 				"mark_read": {Type: "boolean", Description: "Default true"},
 			}), Annotations: readOnly()},
-		{Name: "send_message", Description: "Send a text message to a chat. Waits for the user's approval in Sigilbox.",
+		{Name: "send_message", Description: "Send a text message to a chat. Waits for the user's approval in Ithildin.",
 			InputSchema: obj(map[string]*jsonschema.Schema{
 				"chat_id":             {Type: "integer"},
 				"text":                str("Message text, up to 4096 characters"),
@@ -64,7 +64,7 @@ func (t *Telegram) api(ctx context.Context, method string, params url.Values) (j
 	}
 	token, err := t.Store.Resolve("ref:" + name)
 	if err != nil {
-		return nil, fmt.Errorf("add the bot token to Sigilbox as secret %q", name)
+		return nil, fmt.Errorf("add the bot token to Ithildin as secret %q", name)
 	}
 	base := t.BaseURL
 	if base == "" {

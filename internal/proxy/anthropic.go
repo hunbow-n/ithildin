@@ -17,13 +17,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hunbow-n/sigilbox/internal/hub"
-	"github.com/hunbow-n/sigilbox/internal/mask"
+	"github.com/hunbow-n/ithildin/internal/hub"
+	"github.com/hunbow-n/ithildin/internal/mask"
 )
 
 // PlaceholderNote is appended to the system prompt once a conversation
 // contains placeholders.
-const PlaceholderNote = "Some values in this conversation were replaced by Sigilbox placeholders such as {{PERSON_1}} or {{PHONE_2}}. " +
+const PlaceholderNote = "Some values in this conversation were replaced by Ithildin placeholders such as {{PERSON_1}} or {{PHONE_2}}. " +
 	"Each placeholder stands for one real value that the user's machine restores in your answer. " +
 	"Copy placeholders exactly as written, keep the braces, do not inflect, translate, split or invent them, and do not ask what they contain."
 
@@ -46,7 +46,7 @@ var hopHeaders = map[string]bool{
 func apiError(w http.ResponseWriter, code int, kind, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]string{"type": kind, "message": "Sigilbox: " + msg}})
+	_ = json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]string{"type": kind, "message": "Ithildin: " + msg}})
 }
 
 // ServeHTTP handles a request whose path is the upstream path (/v1/...).
@@ -83,7 +83,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request, agent string) 
 		}
 		body, ev.Masked, ev.Model = out, found, model
 		ev.ArgBytes = len(body)
-		w.Header().Set("X-Sigilbox-Mask-Ms", fmt.Sprintf("%.2f", float64(time.Since(t0).Microseconds())/1000))
+		w.Header().Set("X-Ithildin-Mask-Ms", fmt.Sprintf("%.2f", float64(time.Since(t0).Microseconds())/1000))
 	}
 
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, strings.TrimRight(p.Upstream, "/")+r.URL.RequestURI(), bytes.NewReader(body))

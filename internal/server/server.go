@@ -1,0 +1,262 @@
+// Package server runs the Ithildin daemon: the agent MCP endpoint, the
+// masking proxy and the admin API used by the app and the CLI.
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/hunbow-n/ithildin/internal/builtin"
+	"github.com/hunbow-n/ithildin/internal/hub"
+	"github.com/hunbow-n/ithildin/internal/mask"
+	"github.com/hunbow-n/ithildin/internal/proxy"
+	"github.com/hunbow-n/ithildin/internal/tunlock"
+	"github.com/hunbow-n/ithildin/internal/vault"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// Daemon holds the running services.
+type Daemon struct {
+	Dir     string
+	Store   *vault.Store
+	Hub     *hub.Hub
+	Audit   *hub.Audit
+	Tunlock *tunlock.Reader
+	Proxy   *proxy.Proxy
+
+	table  *mask.Table
+	masker atomic.Pointer[mask.Masker]
+	admin  string
+	start  time.Time
+
+	saveMu    sync.Mutex
+	saveTimer *time.Timer
+}
+
+// Info is written to daemon.json so the CLI and the app can find the
+// daemon.
+type Info struct {
+	Listen string `json:"listen"`
+	PID    int    `json:"pid"`
+}
+
+func AdminTokenPath(dir string) string { return filepath.Join(dir, "admin.token") }
+func InfoPath(dir string) string       { return filepath.Join(dir, "daemon.json") }
+
+func ensureAdminToken(dir string) (string, error) {
+	p := AdminTokenPath(dir)
+	if b, err := os.ReadFile(p); err == nil && len(strings.TrimSpace(string(b))) >= 32 {
+		return strings.TrimSpace(string(b)), nil
+	}
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	tok := "itha_" + hex.EncodeToString(b)
+	return tok, os.WriteFile(p, []byte(tok), 0o600)
+}
+
+// New opens the vault and prepares services.
+func New(dir string, keys vault.KeyStore) (*Daemon, error) {
+	store, err := vault.Open(dir, keys)
+	if err != nil {
+		return nil, err
+	}
+	logDir := filepath.Join(dir, "logs")
+	_ = os.MkdirAll(logDir, 0o700)
+	audit, err := hub.OpenAudit(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	admin, err := ensureAdminToken(dir)
+	if err != nil {
+		return nil, err
+	}
+	st := store.Snapshot()
+	d := &Daemon{Dir: dir, Store: store, Audit: audit, admin: admin, start: time.Now(),
+		Tunlock: tunlock.NewReader(st.Settings.TunlockGate)}
+	d.table = mask.NewTable()
+	if len(st.Mask) > 0 {
+		if err := json.Unmarshal(st.Mask, d.table); err != nil {
+			slog.Warn("masking table damaged, starting empty", "err", err)
+		}
+	}
+	d.table.OnChange = d.scheduleSave
+	d.rebuildMasker()
+	d.Hub = hub.New(store, audit, d.Tunlock, logDir)
+	d.Hub.AddBuiltin(&builtin.Ithil{Hub: d.Hub, Status: func() any { return d.boxStatus() }})
+	d.Hub.AddBuiltin(&builtin.Telegram{Store: store})
+	d.Proxy = &proxy.Proxy{
+		Upstream: st.Settings.Upstream,
+		Masker:   func() *mask.Masker { return d.masker.Load() },
+		Enabled:  func() bool { return d.Store.Snapshot().Settings.Mask.Enabled },
+		Gate:     d.Tunlock,
+		Audit:    audit,
+	}
+	return d, nil
+}
+
+// rebuildMasker applies mask settings and registers vault secrets as
+// known values, so a stored secret is masked wherever it shows up.
+func (d *Daemon) rebuildMasker() {
+	st := d.Store.Snapshot()
+	opts := mask.Options{DemaskSecrets: st.Settings.Mask.DemaskSecrets}
+	if len(st.Settings.Mask.Types) > 0 {
+		opts.Types = map[mask.Type]bool{}
+		for _, t := range st.Settings.Mask.Types {
+			opts.Types[mask.Type(t)] = true
+		}
+		opts.Types[mask.Secret] = true // secrets are always masked
+	}
+	m := mask.New(d.table, opts)
+	for _, v := range d.Store.SecretValues() {
+		if len(v) >= 6 {
+			m.Register(mask.Secret, v)
+		}
+	}
+	d.masker.Store(m)
+}
+
+func (d *Daemon) scheduleSave() {
+	d.saveMu.Lock()
+	defer d.saveMu.Unlock()
+	if d.saveTimer != nil {
+		return
+	}
+	d.saveTimer = time.AfterFunc(2*time.Second, func() {
+		d.saveMu.Lock()
+		d.saveTimer = nil
+		d.saveMu.Unlock()
+		d.saveTable()
+	})
+}
+
+func (d *Daemon) saveTable() {
+	raw, err := json.Marshal(d.table)
+	if err != nil {
+		return
+	}
+	_ = d.Store.Update(func(st *vault.State) error {
+		st.Mask = raw
+		return nil
+	})
+}
+
+func (d *Daemon) boxStatus() map[string]any {
+	st := d.Store.Snapshot()
+	ts := d.Tunlock.Status()
+	gate := ""
+	if err := d.Tunlock.Check(); err != nil {
+		gate = err.Error()
+	}
+	pending := d.Hub.Approvals.List()
+	return map[string]any{
+		"version":      hub.Version,
+		"listen":       st.Settings.Listen,
+		"uptime_s":     int(time.Since(d.start).Seconds()),
+		"tunlock":      ts,
+		"tunlock_gate": st.Settings.TunlockGate,
+		"gate_error":   gate,
+		"mask":         st.Settings.Mask,
+		"mask_entries": d.table.Len(),
+		"secrets":      len(st.Secrets),
+		"agents":       len(st.Agents),
+		"pending":      len(pending),
+		"vault":        d.Store.Path(),
+	}
+}
+
+// Run serves until ctx ends.
+func (d *Daemon) Run(ctx context.Context) error {
+	st := d.Store.Snapshot()
+	host, _, err := net.SplitHostPort(st.Settings.Listen)
+	if err != nil {
+		return err
+	}
+	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		return fmt.Errorf("refusing to listen on %s: Ithildin serves only loopback", st.Settings.Listen)
+	}
+	ln, err := net.Listen("tcp", st.Settings.Listen)
+	if err != nil {
+		return err
+	}
+	info, _ := json.Marshal(Info{Listen: st.Settings.Listen, PID: os.Getpid()})
+	_ = os.WriteFile(InfoPath(d.Dir), info, 0o600)
+
+	go d.Hub.Sync(ctx)
+	srv := &http.Server{Handler: d.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		<-ctx.Done()
+		sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(sctx)
+	}()
+	d.Audit.Add(hub.Event{Kind: "system", Outcome: "ok", Tool: "start"})
+	err = srv.Serve(ln)
+	d.saveTable()
+	d.Hub.Close()
+	_ = d.Audit.Close()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+type ctxKey struct{}
+
+func bearer(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	if t, ok := strings.CutPrefix(h, "Bearer "); ok {
+		return strings.TrimSpace(t)
+	}
+	return ""
+}
+
+// Handler routes all endpoints.
+func (d *Daemon) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+		a, _ := r.Context().Value(ctxKey{}).(vault.Agent)
+		return d.Hub.ServerFor(a)
+	}, &mcp.StreamableHTTPOptions{})
+	mux.Handle("/mcp", d.agentAuth(mcpHandler))
+	mux.HandleFunc("/anthropic/{token}/", func(w http.ResponseWriter, r *http.Request) {
+		a, err := d.Store.Authenticate(r.PathValue("token"))
+		if err != nil || !(a.Allows("proxy", "") || a.Allows("*", "")) {
+			http.Error(w, "unknown or expired Ithildin token", http.StatusUnauthorized)
+			return
+		}
+		r2 := r.Clone(r.Context())
+		r2.URL.Path = strings.TrimPrefix(r.URL.Path, "/anthropic/"+r.PathValue("token"))
+		r2.URL.RawPath = ""
+		d.Proxy.ServeHTTP(w, r2, a.Name)
+	})
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+	d.adminRoutes(mux)
+	return mux
+}
+
+func (d *Daemon) agentAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		a, err := d.Store.Authenticate(bearer(r))
+		if err != nil {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="ithildin"`)
+			http.Error(w, "unknown or expired Ithildin agent token", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, a)))
+	})
+}

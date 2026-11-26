@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hunbow-n/sigilbox/internal/vault"
+	"github.com/hunbow-n/ithildin/internal/vault"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -253,7 +253,7 @@ func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession
 	default:
 		return nil, nil, fmt.Errorf("unsupported server kind %q", cfg.Kind)
 	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "sigilbox", Version: Version}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "ithildin", Version: Version}, nil)
 	sess, err := client.Connect(ctx, transport, nil)
 	if err != nil {
 		return nil, nil, err
@@ -329,11 +329,11 @@ func NeedsApproval(cfg vault.Server, t *mcp.Tool) bool {
 
 // ServerFor builds the MCP server an agent sees.
 func (h *Hub) ServerFor(agent vault.Agent) *mcp.Server {
-	srv := mcp.NewServer(&mcp.Implementation{Name: "sigilbox", Title: "Sigilbox", Version: Version}, &mcp.ServerOptions{
-		Instructions: "Sigilbox: one endpoint for the user's integrations. Tool names are <server>__<tool>. " +
-			"Secrets are injected by Sigilbox; never ask the user for keys or tokens. " +
-			"Tools that change something wait for the user's approval in the Sigilbox app; if a call is denied, do not retry it. " +
-			"Use sigil__status to see which servers are connected.",
+	srv := mcp.NewServer(&mcp.Implementation{Name: "ithildin", Title: "Ithildin", Version: Version}, &mcp.ServerOptions{
+		Instructions: "Ithildin: one endpoint for the user's integrations. Tool names are <server>__<tool>. " +
+			"Secrets are injected by Ithildin; never ask the user for keys or tokens. " +
+			"Tools that change something wait for the user's approval in the Ithildin app; if a call is denied, do not retry it. " +
+			"Use ithil__status to see which servers are connected.",
 	})
 	h.mu.RLock()
 	defer h.mu.RUnlock()

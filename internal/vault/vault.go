@@ -1,7 +1,7 @@
-// Package vault keeps Sigilbox state (secrets, MCP servers, agents,
+// Package vault keeps Ithildin state (secrets, MCP servers, agents,
 // settings, the masking table) in one encrypted file.
 //
-// File format: "SGB1" | 24-byte nonce | XChaCha20-Poly1305(JSON state).
+// File format: "ITH1" | 24-byte nonce | XChaCha20-Poly1305(JSON state).
 // The 32-byte data key lives in the macOS login Keychain.
 package vault
 
@@ -21,7 +21,7 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-const magic = "SGB1"
+const magic = "ITH1"
 
 // Secret is a stored credential.
 type Secret struct {
@@ -114,13 +114,13 @@ type Store struct {
 	state *State
 }
 
-// Dir returns the Sigilbox data directory.
+// Dir returns the Ithildin data directory.
 func Dir() string {
-	if d := os.Getenv("SIGIL_HOME"); d != "" {
+	if d := os.Getenv("ITHIL_HOME"); d != "" {
 		return d
 	}
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, "Library", "Application Support", "Sigilbox")
+	return filepath.Join(home, "Library", "Application Support", "Ithildin")
 }
 
 // Open loads the vault, creating an empty one and a key on first use.
@@ -128,7 +128,7 @@ func Open(dir string, keys KeyStore) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, "vault.sgb")
+	path := filepath.Join(dir, "vault.ith")
 	key, err := keys.Get()
 	if errors.Is(err, ErrNoKey) {
 		if _, statErr := os.Stat(path); statErr == nil {
@@ -166,7 +166,7 @@ func Open(dir string, keys KeyStore) (*Store, error) {
 
 func decrypt(key, raw []byte) (*State, error) {
 	if len(raw) < len(magic)+chacha20poly1305.NonceSizeX || !bytes.HasPrefix(raw, []byte(magic)) {
-		return nil, errors.New("vault: not a Sigilbox vault file")
+		return nil, errors.New("vault: not a Ithildin vault file")
 	}
 	aead, err := chacha20poly1305.NewX(key)
 	if err != nil {

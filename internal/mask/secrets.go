@@ -35,7 +35,7 @@ var secretRules = []secretRule{
 	{"eyJ", 0, 4096, regexp.MustCompile(`eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{20,}`)}, // JWT
 	{"-----BEGIN", 0, 16384, regexp.MustCompile(`-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----[\s\S]{20,}?-----END (?:[A-Z ]+ )?PRIVATE KEY-----`)},
 	{"y0_", 0, 200, regexp.MustCompile(`y0_[A-Za-z0-9_\-]{40,}`)},         // Yandex OAuth
-	{"sgb_", 0, 60, regexp.MustCompile(`sgb_[a-f0-9]{48}`)},               // Sigilbox agent token
+	{"ith_", 0, 60, regexp.MustCompile(`ith_[a-f0-9]{48}`)},               // Ithildin agent token
 	{"vk1.a.", 0, 400, regexp.MustCompile(`vk1\.a\.[A-Za-z0-9_\-]{60,}`)}, // VK
 }
 

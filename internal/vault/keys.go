@@ -22,17 +22,17 @@ type KeyStore interface {
 
 // Keychain stores the key as a generic password in the login Keychain,
 // through /usr/bin/security. Items created by `security` are readable by
-// it without a prompt, so rebuilding the sigil binary does not trigger
+// it without a prompt, so rebuilding the ithil binary does not trigger
 // Keychain dialogs.
 type Keychain struct {
 	Service, Account string
 }
 
 func DefaultKeyStore() KeyStore {
-	if f := os.Getenv("SIGIL_KEY_FILE"); f != "" {
+	if f := os.Getenv("ITHIL_KEY_FILE"); f != "" {
 		return FileKey{Path: f}
 	}
-	return Keychain{Service: "Sigilbox", Account: "vault-key"}
+	return Keychain{Service: "Ithildin", Account: "vault-key"}
 }
 
 func (k Keychain) Name() string { return "the macOS Keychain (" + k.Service + ")" }
@@ -52,7 +52,7 @@ func (k Keychain) Get() ([]byte, error) {
 func (k Keychain) Put(key []byte) error {
 	// The value passes through argv once, at vault creation.
 	cmd := exec.Command("/usr/bin/security", "add-generic-password", "-U", "-s", k.Service, "-a", k.Account,
-		"-l", "Sigilbox vault key", "-D", "application password", "-w", base64.StdEncoding.EncodeToString(key))
+		"-l", "Ithildin vault key", "-D", "application password", "-w", base64.StdEncoding.EncodeToString(key))
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

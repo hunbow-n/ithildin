@@ -33,8 +33,8 @@ type waiter struct {
 	ch chan bool
 }
 
-var ErrDenied = errors.New("denied by the user in Sigilbox")
-var ErrTimeout = errors.New("no decision in Sigilbox before the timeout")
+var ErrDenied = errors.New("denied by the user in Ithildin")
+var ErrTimeout = errors.New("no decision in Ithildin before the timeout")
 
 func NewApprovals() *Approvals {
 	return &Approvals{pending: map[string]*waiter{}, subs: map[chan struct{}]bool{}, Timeout: 5 * time.Minute}

@@ -1,4 +1,4 @@
-// Package builtin holds tool providers that run inside Sigilbox.
+// Package builtin holds tool providers that run inside Ithildin.
 package builtin
 
 import (
@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
-	"github.com/hunbow-n/sigilbox/internal/hub"
-	"github.com/hunbow-n/sigilbox/internal/vault"
+	"github.com/hunbow-n/ithildin/internal/hub"
+	"github.com/hunbow-n/ithildin/internal/vault"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -38,21 +38,21 @@ func text(v any) *mcp.CallToolResult {
 
 func readOnly() *mcp.ToolAnnotations { return &mcp.ToolAnnotations{ReadOnlyHint: true} }
 
-// Sigil exposes Sigilbox itself: status and configuration drafts.
-type Sigil struct {
+// Ithil exposes Ithildin itself: status and configuration drafts.
+type Ithil struct {
 	Hub    *hub.Hub
 	Status func() any // extra status (tunlock, masking), set by the daemon
 }
 
-func (s *Sigil) Name() string { return "sigil" }
+func (s *Ithil) Name() string { return "ithil" }
 
-func (s *Sigil) Tools() []*mcp.Tool {
+func (s *Ithil) Tools() []*mcp.Tool {
 	return []*mcp.Tool{
-		{Name: "status", Description: "Sigilbox state: connected MCP servers and their tools, Tunlock exit check, masking. Read-only.",
+		{Name: "status", Description: "Ithildin state: connected MCP servers and their tools, Tunlock exit check, masking. Read-only.",
 			InputSchema: obj(nil), Annotations: readOnly()},
-		{Name: "list_secrets", Description: "Names of secrets stored in Sigilbox (never values). Use them as ref:<name> in propose_server. Read-only.",
+		{Name: "list_secrets", Description: "Names of secrets stored in Ithildin (never values). Use them as ref:<name> in propose_server. Read-only.",
 			InputSchema: obj(nil), Annotations: readOnly()},
-		{Name: "propose_server", Description: "Propose a new MCP server. It is saved as a draft and does nothing until the user confirms it in the Sigilbox app. " +
+		{Name: "propose_server", Description: "Propose a new MCP server. It is saved as a draft and does nothing until the user confirms it in the Ithildin app. " +
 			"For secrets use ref:<secret name> values in env or headers; ask the user to add missing secrets in the app, never ask for the secret itself.",
 			InputSchema: obj(map[string]*jsonschema.Schema{
 				"name":    str("Short name, letters, digits, '-', '_'"),
@@ -78,7 +78,7 @@ type proposal struct {
 	Note    string            `json:"note"`
 }
 
-func (s *Sigil) Call(ctx context.Context, agent vault.Agent, tool string, args json.RawMessage) (*mcp.CallToolResult, error) {
+func (s *Ithil) Call(ctx context.Context, agent vault.Agent, tool string, args json.RawMessage) (*mcp.CallToolResult, error) {
 	switch tool {
 	case "status":
 		out := map[string]any{"servers": s.Hub.Status()}
@@ -122,7 +122,7 @@ func (s *Sigil) Call(ctx context.Context, agent vault.Agent, tool string, args j
 				}
 			}
 		}
-		msg := fmt.Sprintf("Draft %q saved. The user must confirm it in the Sigilbox app before it starts.", p.Name)
+		msg := fmt.Sprintf("Draft %q saved. The user must confirm it in the Ithildin app before it starts.", p.Name)
 		if len(missing) > 0 {
 			msg += " Missing secrets the user should add in the app: " + strings.Join(missing, ", ") + "."
 		}

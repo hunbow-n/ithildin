@@ -1,4 +1,4 @@
-module github.com/hunbow-n/sigilbox
+module github.com/hunbow-n/ithildin
 
 go 1.26.0
 

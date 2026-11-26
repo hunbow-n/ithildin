@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// Status is the subset of `tunlock status --porcelain` Sigilbox uses.
+// Status is the subset of `tunlock status --porcelain` Ithildin uses.
 type Status struct {
 	Installed bool      `json:"installed"`
 	Mode      string    `json:"mode"`  // protected | off
@@ -128,5 +128,5 @@ func (r *Reader) Check() error {
 	if s.Stale {
 		reason += ", stale"
 	}
-	return fmt.Errorf("%w (%s); Sigilbox does not send traffic until Tunlock confirms the exit", ErrNotVerified, reason)
+	return fmt.Errorf("%w (%s); Ithildin does not send traffic until Tunlock confirms the exit", ErrNotVerified, reason)
 }

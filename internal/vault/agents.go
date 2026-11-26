@@ -11,9 +11,9 @@ import (
 	"time"
 )
 
-// TokenPrefix marks Sigilbox agent tokens, so the masker and secret
+// TokenPrefix marks Ithildin agent tokens, so the masker and secret
 // scanners recognise them.
-const TokenPrefix = "sgb_"
+const TokenPrefix = "ith_"
 
 func hashToken(t string) string {
 	h := sha256.Sum256([]byte(t))

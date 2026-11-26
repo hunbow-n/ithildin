@@ -1,0 +1,361 @@
+package server
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/hunbow-n/ithildin/internal/vault"
+)
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func fail(w http.ResponseWriter, code int, err error) {
+	writeJSON(w, code, map[string]string{"error": err.Error()})
+}
+
+func readJSON(r *http.Request, v any) error {
+	defer r.Body.Close()
+	return json.NewDecoder(http.MaxBytesReader(nil, r.Body, 4<<20)).Decode(v)
+}
+
+// redact hides plain (non-ref) values in env and headers.
+func redact(m map[string]string) map[string]string {
+	if m == nil {
+		return nil
+	}
+	out := map[string]string{}
+	for k, v := range m {
+		if strings.HasPrefix(v, "ref:") || v == "" {
+			out[k] = v
+		} else {
+			out[k] = "••••"
+		}
+	}
+	return out
+}
+
+type serverView struct {
+	vault.Server
+	State     string   `json:"state"`
+	Error     string   `json:"error,omitempty"`
+	Tools     int      `json:"tools"`
+	ToolNames []string `json:"tool_names,omitempty"`
+}
+
+func (d *Daemon) adminRoutes(mux *http.ServeMux) {
+	h := func(pattern string, fn func(http.ResponseWriter, *http.Request)) {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			if subtle.ConstantTimeCompare([]byte(bearer(r)), []byte(d.admin)) != 1 {
+				fail(w, http.StatusUnauthorized, fmt.Errorf("admin token required"))
+				return
+			}
+			fn(w, r)
+		})
+	}
+	changed := func() {
+		d.rebuildMasker()
+		go d.Hub.Sync(context.Background())
+	}
+
+	h("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"box": d.boxStatus(), "servers": d.Hub.Status()})
+	})
+
+	// Secrets: names and notes only; values never leave the daemon.
+	h("GET /api/secrets", func(w http.ResponseWriter, r *http.Request) {
+		type item struct {
+			Name    string    `json:"name"`
+			Note    string    `json:"note,omitempty"`
+			Updated time.Time `json:"updated"`
+			UsedBy  []string  `json:"used_by,omitempty"`
+		}
+		st := d.Store.Snapshot()
+		var out []item
+		for n, s := range st.Secrets {
+			it := item{Name: n, Note: s.Note, Updated: s.Updated}
+			for _, sv := range st.Servers {
+				for _, v := range append(mapValues(sv.Env), append(mapValues(sv.Headers), sv.Args...)...) {
+					if v == "ref:"+n {
+						it.UsedBy = append(it.UsedBy, sv.Name)
+						break
+					}
+				}
+			}
+			out = append(out, it)
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+		writeJSON(w, 200, out)
+	})
+	h("PUT /api/secrets/{name...}", func(w http.ResponseWriter, r *http.Request) {
+		var in struct{ Value, Note string }
+		if err := readJSON(r, &in); err != nil || in.Value == "" {
+			fail(w, 400, fmt.Errorf("value is required"))
+			return
+		}
+		if err := d.Store.SetSecret(r.PathValue("name"), in.Value, in.Note); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		changed()
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+	h("DELETE /api/secrets/{name...}", func(w http.ResponseWriter, r *http.Request) {
+		if err := d.Store.DeleteSecret(r.PathValue("name")); err != nil {
+			fail(w, 404, err)
+			return
+		}
+		changed()
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+
+	h("GET /api/servers", func(w http.ResponseWriter, r *http.Request) {
+		live := map[string]serverView{}
+		for _, u := range d.Hub.Status() {
+			live[u.Name] = serverView{State: u.State, Error: u.Error, Tools: u.Tools, ToolNames: u.ToolNames}
+		}
+		var out []serverView
+		for _, s := range d.Store.Snapshot().Servers {
+			v := live[s.Name]
+			s.Env, s.Headers = redact(s.Env), redact(s.Headers)
+			v.Server = s
+			out = append(out, v)
+		}
+		for _, u := range d.Hub.Status() {
+			if u.Kind == "builtin" {
+				out = append(out, serverView{Server: vault.Server{Name: u.Name, Kind: "builtin", Enabled: true}, State: u.State, Tools: u.Tools, ToolNames: u.ToolNames})
+			}
+		}
+		writeJSON(w, 200, out)
+	})
+	h("POST /api/servers", func(w http.ResponseWriter, r *http.Request) {
+		var s vault.Server
+		if err := readJSON(r, &s); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		if !vault.ValidName(s.Name) || strings.Contains(s.Name, "__") || s.Name == "ithil" || s.Name == "telegram" {
+			fail(w, 400, fmt.Errorf("invalid or reserved server name %q", s.Name))
+			return
+		}
+		err := d.Store.Update(func(st *vault.State) error {
+			for i, x := range st.Servers {
+				if x.Name == s.Name {
+					// Keep plain values the app shows as redacted.
+					for k, v := range s.Env {
+						if v == "••••" {
+							s.Env[k] = x.Env[k]
+						}
+					}
+					for k, v := range s.Headers {
+						if v == "••••" {
+							s.Headers[k] = x.Headers[k]
+						}
+					}
+					st.Servers[i] = s
+					return nil
+				}
+			}
+			st.Servers = append(st.Servers, s)
+			return nil
+		})
+		if err != nil {
+			fail(w, 400, err)
+			return
+		}
+		changed()
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+	h("DELETE /api/servers/{name}", func(w http.ResponseWriter, r *http.Request) {
+		err := d.Store.Update(func(st *vault.State) error {
+			for i, x := range st.Servers {
+				if x.Name == r.PathValue("name") {
+					st.Servers = append(st.Servers[:i], st.Servers[i+1:]...)
+					return nil
+				}
+			}
+			return fmt.Errorf("no server %q", r.PathValue("name"))
+		})
+		if err != nil {
+			fail(w, 404, err)
+			return
+		}
+		changed()
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+	h("POST /api/servers/{name}/{action}", func(w http.ResponseWriter, r *http.Request) {
+		name, action := r.PathValue("name"), r.PathValue("action")
+		if action == "reconnect" {
+			d.Hub.Reconnect(r.Context(), name)
+			writeJSON(w, 200, map[string]bool{"ok": true})
+			return
+		}
+		err := d.Store.Update(func(st *vault.State) error {
+			for i := range st.Servers {
+				if st.Servers[i].Name != name {
+					continue
+				}
+				switch action {
+				case "confirm":
+					st.Servers[i].Draft, st.Servers[i].Enabled = false, true
+				case "enable":
+					if st.Servers[i].Draft {
+						return fmt.Errorf("confirm the draft first")
+					}
+					st.Servers[i].Enabled = true
+				case "disable":
+					st.Servers[i].Enabled = false
+				default:
+					return fmt.Errorf("unknown action %q", action)
+				}
+				return nil
+			}
+			return fmt.Errorf("no server %q", name)
+		})
+		if err != nil {
+			fail(w, 400, err)
+			return
+		}
+		changed()
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+
+	h("GET /api/agents", func(w http.ResponseWriter, r *http.Request) {
+		agents := d.Store.Snapshot().Agents
+		for i := range agents {
+			agents[i].TokenHash = ""
+		}
+		if agents == nil {
+			agents = []vault.Agent{}
+		}
+		writeJSON(w, 200, agents)
+	})
+	h("POST /api/agents", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Name     string   `json:"name"`
+			Scopes   []string `json:"scopes"`
+			TTLHours float64  `json:"ttl_hours"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		a, tok, err := d.Store.AddAgent(in.Name, in.Scopes, time.Duration(in.TTLHours*float64(time.Hour)))
+		if err != nil {
+			fail(w, 400, err)
+			return
+		}
+		a.TokenHash = ""
+		writeJSON(w, 200, map[string]any{"agent": a, "token": tok})
+	})
+	h("DELETE /api/agents/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if err := d.Store.RevokeAgent(r.PathValue("id")); err != nil {
+			fail(w, 404, err)
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+
+	h("GET /api/approvals", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, d.Hub.Approvals.List())
+	})
+	// Long poll: returns when the queue changes or after 25 s.
+	h("GET /api/approvals/wait", func(w http.ResponseWriter, r *http.Request) {
+		ch, cancel := d.Hub.Approvals.Subscribe()
+		defer cancel()
+		select {
+		case <-ch:
+		case <-time.After(25 * time.Second):
+		case <-r.Context().Done():
+			return
+		}
+		writeJSON(w, 200, d.Hub.Approvals.List())
+	})
+	h("POST /api/approvals/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Allow bool `json:"allow"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		if !d.Hub.Approvals.Decide(r.PathValue("id"), in.Allow) {
+			fail(w, 404, fmt.Errorf("no pending call %q", r.PathValue("id")))
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+
+	h("GET /api/activity", func(w http.ResponseWriter, r *http.Request) {
+		n, _ := strconv.Atoi(r.URL.Query().Get("n"))
+		if n <= 0 {
+			n = 100
+		}
+		writeJSON(w, 200, d.Audit.Recent(n))
+	})
+
+	h("GET /api/settings", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, d.Store.Snapshot().Settings)
+	})
+	h("PUT /api/settings", func(w http.ResponseWriter, r *http.Request) {
+		var s vault.Settings
+		if err := readJSON(r, &s); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		if s.TunlockGate != "off" && s.TunlockGate != "when-protected" {
+			fail(w, 400, fmt.Errorf("tunlock_gate must be off or when-protected"))
+			return
+		}
+		err := d.Store.Update(func(st *vault.State) error {
+			if s.Listen == "" {
+				s.Listen = st.Settings.Listen
+			}
+			if s.Upstream == "" {
+				s.Upstream = st.Settings.Upstream
+			}
+			st.Settings = s
+			return nil
+		})
+		if err != nil {
+			fail(w, 400, err)
+			return
+		}
+		d.Tunlock.Policy = s.TunlockGate
+		d.Proxy.Upstream = s.Upstream
+		d.rebuildMasker()
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+
+	// Masking playground for the app and `ithil mask`.
+	h("POST /api/mask", func(w http.ResponseWriter, r *http.Request) {
+		var in struct{ Text string }
+		if err := readJSON(r, &in); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		t0 := time.Now()
+		m := d.masker.Load()
+		out, st := m.Mask(in.Text)
+		ms := float64(time.Since(t0).Microseconds()) / 1000
+		writeJSON(w, 200, map[string]any{"masked": out, "found": st.Found, "ms": ms, "restored": m.Unmask(out)})
+	})
+}
+
+func mapValues(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for _, v := range m {
+		out = append(out, v)
+	}
+	return out
+}
