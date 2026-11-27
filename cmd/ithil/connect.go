@@ -85,7 +85,12 @@ func cmdConnect(args []string) error {
 		return nil
 	}
 	fmt.Printf("Connected %s to Ithildin (%s), scopes %s, expires %s.\n", target, url, strings.Join(r.Agent.Scopes, ","), r.Agent.Expires.Local().Format("2006-01-02"))
-	fmt.Println("Start a new agent session to load the tools. Masked model traffic: ithil run " + target)
+	fmt.Println("Start a new agent session to load the tools.")
+	if target == "claude" {
+		fmt.Println("Masked model traffic: start it as `ithil run claude`.")
+	} else {
+		fmt.Printf("Model traffic of %s is not masked: Ithildin masks only the Anthropic Messages API for now.\n", target)
+	}
 	return nil
 }
 
@@ -148,6 +153,9 @@ func cmdRun(args []string) error {
 	}
 	if len(args) == 0 {
 		return errors.New("usage: ithil run [--] COMMAND [ARGS...]")
+	}
+	if base := filepath.Base(args[0]); base != "claude" {
+		fmt.Fprintf(os.Stderr, "ithil: warning: only the Anthropic Messages API is masked; %s may use another API and then its model traffic is not masked.\n", base)
 	}
 	c := mustClient()
 	name := fmt.Sprintf("run-%s-%d", filepath.Base(args[0]), os.Getpid())
@@ -369,7 +377,15 @@ func cmdInstall() error {
 	}
 	uid := fmt.Sprint(os.Getuid())
 	_ = exec.Command("launchctl", "bootout", "gui/"+uid+"/"+label).Run()
-	if err := run("launchctl", "bootstrap", "gui/"+uid, plistPath()); err != nil {
+	// bootout returns before the job is gone; bootstrap then fails with
+	// "Input/output error" for a moment. Retry briefly.
+	for i := 0; i < 20; i++ {
+		if err = run("launchctl", "bootstrap", "gui/"+uid, plistPath()); err == nil {
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if err != nil {
 		return err
 	}
 	for _, d := range []string{"/opt/homebrew/bin", "/usr/local/bin"} {
