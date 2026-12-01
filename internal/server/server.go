@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/hunbow-n/ithildin/internal/builtin"
+	"github.com/hunbow-n/ithildin/internal/chats"
 	"github.com/hunbow-n/ithildin/internal/hub"
 	"github.com/hunbow-n/ithildin/internal/mask"
 	"github.com/hunbow-n/ithildin/internal/proxy"
@@ -36,11 +37,14 @@ type Daemon struct {
 	Audit   *hub.Audit
 	Tunlock *tunlock.Reader
 	Proxy   *proxy.Proxy
+	Chats   *chats.Store
+	Sync    *chats.Syncer
 
-	table  *mask.Table
-	masker atomic.Pointer[mask.Masker]
-	admin  string
-	start  time.Time
+	table        *mask.Table
+	masker       atomic.Pointer[mask.Masker]
+	secretMasker atomic.Pointer[mask.Masker]
+	admin        string
+	start        time.Time
 
 	saveMu    sync.Mutex
 	saveTimer *time.Timer
@@ -99,6 +103,19 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 	d.Hub = hub.New(store, audit, d.Tunlock, logDir)
 	d.Hub.AddBuiltin(&builtin.Ithil{Hub: d.Hub, Status: func() any { return d.boxStatus() }})
 	d.Hub.AddBuiltin(&builtin.Telegram{Store: store})
+	if os.Getenv("ITHIL_CHATS") != "0" {
+		cs, err := chats.Open(filepath.Join(dir, "chats.ith"), store.DeriveKey("chats"))
+		if err != nil {
+			return nil, fmt.Errorf("chat archive: %w", err)
+		}
+		home, _ := os.UserHomeDir()
+		if h := os.Getenv("ITHIL_CHATS_HOME"); h != "" {
+			home = h
+		}
+		d.Chats = cs
+		d.Sync = &chats.Syncer{Store: cs, Home: home, Redact: d.redactSecrets}
+		d.Hub.AddBuiltin(&builtin.Chats{Store: cs, Sync: d.Sync, Redact: d.redactSecrets})
+	}
 	d.Proxy = &proxy.Proxy{
 		Upstream: st.Settings.Upstream,
 		Masker:   func() *mask.Masker { return d.masker.Load() },
@@ -129,6 +146,18 @@ func (d *Daemon) rebuildMasker() {
 		}
 	}
 	d.masker.Store(m)
+	d.secretMasker.Store(mask.New(d.table, mask.Options{Types: map[mask.Type]bool{mask.Secret: true}}))
+}
+
+// redactSecrets replaces secrets (key formats and vault values) with
+// placeholders; personal data is left as it is.
+func (d *Daemon) redactSecrets(s string) string {
+	m := d.secretMasker.Load()
+	if m == nil {
+		return s
+	}
+	out, _ := m.Mask(s)
+	return out
 }
 
 func (d *Daemon) scheduleSave() {
@@ -177,6 +206,7 @@ func (d *Daemon) boxStatus() map[string]any {
 		"agents":       len(st.Agents),
 		"pending":      len(pending),
 		"vault":        d.Store.Path(),
+		"chats":        d.chatStatus(),
 	}
 }
 
@@ -198,6 +228,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	_ = os.WriteFile(InfoPath(d.Dir), info, 0o600)
 
 	go d.Hub.Sync(ctx)
+	if d.Sync != nil {
+		go d.syncChats(ctx)
+	}
 	srv := &http.Server{Handler: d.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
@@ -208,6 +241,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.Audit.Add(hub.Event{Kind: "system", Outcome: "ok", Tool: "start"})
 	err = srv.Serve(ln)
 	d.saveTable()
+	if d.Chats != nil {
+		_ = d.Chats.Compact()
+		_ = d.Chats.Close()
+	}
 	d.Hub.Close()
 	_ = d.Audit.Close()
 	if errors.Is(err, http.ErrServerClosed) {
@@ -260,4 +297,35 @@ func (d *Daemon) agentAuth(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, a)))
 	})
+}
+
+// syncChats imports agent histories now and every minute.
+func (d *Daemon) syncChats(ctx context.Context) {
+	t := time.NewTimer(2 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		r := d.Sync.Run(ctx)
+		if n := len(r.Imported); n > 0 || len(r.Errors) > 0 {
+			ev := hub.Event{Kind: "system", Tool: "chats.sync", Outcome: "ok", Millis: float64(r.Millis)}
+			if len(r.Errors) > 0 {
+				ev.Outcome, ev.Error = "error", r.Errors[0]
+			}
+			d.Audit.Add(ev)
+		}
+		t.Reset(time.Minute)
+	}
+}
+
+func (d *Daemon) chatStatus() map[string]any {
+	if d.Chats == nil {
+		return map[string]any{"enabled": false}
+	}
+	st, _ := d.Chats.Stats()
+	return map[string]any{"enabled": true, "threads": st.Threads, "projects": st.Projects, "by_source": st.BySource,
+		"stored_bytes": st.ZBytes, "last_sync": d.Sync.Last()}
 }

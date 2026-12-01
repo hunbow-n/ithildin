@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hunbow-n/ithildin/internal/chats"
 	"github.com/hunbow-n/ithildin/internal/vault"
 )
 
@@ -335,6 +336,110 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 		d.Proxy.Upstream = s.Upstream
 		d.rebuildMasker()
 		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+
+	// Chat archive.
+	chatsOn := func(w http.ResponseWriter) bool {
+		if d.Chats == nil {
+			fail(w, 404, fmt.Errorf("chat archive is off"))
+			return false
+		}
+		return true
+	}
+	h("GET /api/chats/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, d.chatStatus())
+	})
+	h("POST /api/chats/sync", func(w http.ResponseWriter, r *http.Request) {
+		if !chatsOn(w) {
+			return
+		}
+		writeJSON(w, 200, d.Sync.Run(r.Context()))
+	})
+	h("GET /api/chats/projects", func(w http.ResponseWriter, r *http.Request) {
+		if !chatsOn(w) {
+			return
+		}
+		ps, err := d.Chats.Projects(r.Context())
+		if err != nil {
+			fail(w, 500, err)
+			return
+		}
+		if ps == nil {
+			ps = []chats.Project{}
+		}
+		writeJSON(w, 200, ps)
+	})
+	h("GET /api/chats/threads", func(w http.ResponseWriter, r *http.Request) {
+		if !chatsOn(w) {
+			return
+		}
+		pid, _ := strconv.ParseInt(r.URL.Query().Get("project"), 10, 64)
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		ts, err := d.Chats.Threads(r.Context(), pid, r.URL.Query().Get("source"), limit)
+		if err != nil {
+			fail(w, 500, err)
+			return
+		}
+		type view struct {
+			chats.Thread
+			Resume string `json:"resume"`
+		}
+		out := []view{}
+		for _, t := range ts {
+			out = append(out, view{t, chats.ResumeCommand(t)})
+		}
+		writeJSON(w, 200, out)
+	})
+	h("GET /api/chats/threads/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !chatsOn(w) {
+			return
+		}
+		t, err := d.Chats.FindThread(r.Context(), r.PathValue("id"))
+		if err != nil {
+			fail(w, 404, err)
+			return
+		}
+		q := r.URL.Query()
+		from, _ := strconv.Atoi(q.Get("from"))
+		to, _ := strconv.Atoi(q.Get("to"))
+		msgs, err := d.Chats.Messages(r.Context(), t.ID, chats.MessagesOpts{From: from, To: to,
+			IncludeTools: q.Get("tools") == "1", IncludeMeta: q.Get("meta") == "1", MaxBytes: 20000})
+		if err != nil {
+			fail(w, 500, err)
+			return
+		}
+		for i := range msgs {
+			if msgs[i].Kind != chats.KindImage {
+				msgs[i].Text = d.redactSecrets(msgs[i].Text)
+			}
+			if msgs[i].Kind == chats.KindImage && strings.HasPrefix(msgs[i].Text, "data:") && len(msgs[i].Text) > 2<<20 {
+				msgs[i].Text = "[image]"
+			}
+		}
+		if msgs == nil {
+			msgs = []chats.Message{}
+		}
+		writeJSON(w, 200, map[string]any{"thread": t, "resume": chats.ResumeCommand(t), "messages": msgs})
+	})
+	h("GET /api/chats/search", func(w http.ResponseWriter, r *http.Request) {
+		if !chatsOn(w) {
+			return
+		}
+		q := r.URL.Query()
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		t0 := time.Now()
+		hits, err := d.Chats.Search(r.Context(), chats.Query{Text: q.Get("q"), Source: q.Get("source"), Project: q.Get("project"), Limit: limit})
+		if err != nil {
+			fail(w, 400, err)
+			return
+		}
+		for i := range hits {
+			hits[i].Snippet = d.redactSecrets(hits[i].Snippet)
+		}
+		if hits == nil {
+			hits = []chats.Hit{}
+		}
+		writeJSON(w, 200, map[string]any{"hits": hits, "ms": float64(time.Since(t0).Microseconds()) / 1000})
 	})
 
 	// Masking playground for the app and `ithil mask`.

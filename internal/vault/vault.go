@@ -8,9 +8,11 @@ package vault
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -19,6 +21,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
+	"golang.org/x/crypto/hkdf"
 )
 
 const magic = "ITH1"
@@ -244,6 +247,15 @@ func (s *Store) Reload() error {
 	s.state = st
 	s.mu.Unlock()
 	return nil
+}
+
+// DeriveKey returns a 32-byte key for another encrypted store, derived
+// from the vault key with HKDF-SHA256 and a purpose label.
+func (s *Store) DeriveKey(label string) []byte {
+	out := make([]byte, 32)
+	r := hkdf.New(sha256.New, s.key, nil, []byte("ithildin/"+label))
+	_, _ = io.ReadFull(r, out)
+	return out
 }
 
 // Path returns the vault file location.

@@ -1,0 +1,508 @@
+package chats
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// Query is a search request. Variants are alternative phrasings (synonyms,
+// translations) that the calling agent may add; any of them can match.
+type Query struct {
+	Text     string   `json:"query"`
+	Variants []string `json:"variants,omitempty"`
+	Project  string   `json:"project,omitempty"` // name substring
+	Source   string   `json:"source,omitempty"`  // claude | codex | qwen
+	Since    int64    `json:"since_ms,omitempty"`
+	Until    int64    `json:"until_ms,omitempty"`
+	Limit    int      `json:"limit,omitempty"`
+	Subagent bool     `json:"include_subagents,omitempty"`
+}
+
+// Hit is one thread that matched, with its best message.
+type Hit struct {
+	Thread  Thread  `json:"thread"`
+	Seq     int     `json:"seq"`
+	Role    string  `json:"role"`
+	Time    int64   `json:"ts_ms"`
+	Snippet string  `json:"snippet"`
+	Score   float64 `json:"score"`
+	Matches int     `json:"matches"`
+	// Partial: the thread contains only some of the query words.
+	Partial bool `json:"partial,omitempty"`
+}
+
+// ftsExpr builds an FTS5 MATCH expression: within one phrasing all terms
+// must match (as stem prefixes), phrasings are OR-ed.
+func ftsExpr(q Query) (string, [][]string) { return ftsExprMode(q, " AND ") }
+
+func ftsExprMode(q Query, join string) (string, [][]string) {
+	var groups []string
+	var terms [][]string
+	for _, text := range append([]string{q.Text}, q.Variants...) {
+		ts := QueryTerms(text)
+		if len(ts) == 0 {
+			continue
+		}
+		parts := make([]string, len(ts))
+		for i, t := range ts {
+			parts[i] = `"` + strings.ReplaceAll(t, `"`, `""`) + `"*`
+		}
+		groups = append(groups, "("+strings.Join(parts, join)+")")
+		terms = append(terms, ts)
+	}
+	return strings.Join(groups, " OR "), terms
+}
+
+// Search returns matching threads, best first. Threads that contain every
+// word come first; if there are fewer than the limit, threads that contain
+// only some of the words follow, so a half-remembered query still finds
+// something.
+func (s *Store) Search(ctx context.Context, q Query) ([]Hit, error) {
+	if q.Limit <= 0 || q.Limit > 50 {
+		q.Limit = 10
+	}
+	hits, err := s.search(ctx, q, " AND ")
+	if err != nil || len(hits) >= q.Limit {
+		return hits, err
+	}
+	n := 0
+	for _, t := range append([]string{q.Text}, q.Variants...) {
+		n = max(n, len(QueryTerms(t)))
+	}
+	if n < 2 {
+		return hits, nil
+	}
+	more, err := s.search(ctx, q, " OR ")
+	if err != nil {
+		return hits, nil
+	}
+	seen := map[int64]bool{}
+	for _, h := range hits {
+		seen[h.Thread.ID] = true
+	}
+	for _, h := range more {
+		if len(hits) >= q.Limit {
+			break
+		}
+		if !seen[h.Thread.ID] {
+			h.Partial = true
+			hits = append(hits, h)
+		}
+	}
+	return hits, nil
+}
+
+func (s *Store) search(ctx context.Context, q Query, join string) ([]Hit, error) {
+	expr, terms := ftsExprMode(q, join)
+	if expr == "" {
+		return nil, fmt.Errorf("empty query")
+	}
+	if q.Limit <= 0 || q.Limit > 50 {
+		q.Limit = 10
+	}
+	where := []string{"fts MATCH ?"}
+	args := []any{expr}
+	if q.Source != "" {
+		where = append(where, "t.source = ?")
+		args = append(args, q.Source)
+	}
+	if q.Project != "" {
+		where = append(where, "lower(p.name) LIKE ?")
+		args = append(args, "%"+strings.ToLower(q.Project)+"%")
+	}
+	if q.Since > 0 {
+		where = append(where, "m.ts_ms >= ?")
+		args = append(args, q.Since)
+	}
+	if q.Until > 0 {
+		where = append(where, "m.ts_ms <= ?")
+		args = append(args, q.Until)
+	}
+	if !q.Subagent {
+		where = append(where, "t.subagent = 0")
+	}
+	// bm25 is negative: smaller is better. Your own words weigh most.
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT m.thread_id, m.seq, m.role, m.ts_ms, m.hash, m.chunk, m.off, m.size, bm25(fts, 4.0, 1.5, 0.5) AS r
+		FROM fts JOIN messages m ON m.id = fts.rowid
+		JOIN threads t ON t.id = m.thread_id
+		LEFT JOIN projects p ON p.id = t.project_id
+		WHERE `+strings.Join(where, " AND ")+`
+		ORDER BY r LIMIT 400`, args...)
+	if err != nil {
+		return nil, err
+	}
+	type cand struct {
+		tid     int64
+		seq     int
+		role    string
+		ts      int64
+		hash    []byte
+		chunk   int
+		off     int
+		size    int
+		score   float64
+		matches int
+		title   bool
+	}
+	best := map[int64]*cand{}
+	now := float64(time.Now().UnixMilli())
+	for rows.Next() {
+		var c cand
+		var r float64
+		if err := rows.Scan(&c.tid, &c.seq, &c.role, &c.ts, &c.hash, &c.chunk, &c.off, &c.size, &r); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		// Gentle recency boost: a year-old hit keeps ~70% of its score.
+		ageDays := math.Max(0, (now-float64(c.ts))/86400000)
+		c.score = -r * (1 / (1 + ageDays/730))
+		if b, ok := best[c.tid]; ok {
+			b.matches++
+			if c.score > b.score {
+				c.matches = b.matches
+				best[c.tid] = &c
+			}
+			continue
+		}
+		c.matches = 1
+		best[c.tid] = &c
+	}
+	rows.Close()
+	// Thread titles: a title hit is strong evidence on its own.
+	trows, err := s.db.QueryContext(ctx, `SELECT titles.rowid, bm25(titles) FROM titles
+		JOIN threads t ON t.id = titles.rowid WHERE titles MATCH ? `+titleFilter(q)+` ORDER BY 2 LIMIT 50`, titleArgs(expr, q)...)
+	if err != nil {
+		return nil, fmt.Errorf("title search: %w", err)
+	}
+	{
+		for trows.Next() {
+			var tid int64
+			var r float64
+			if trows.Scan(&tid, &r) != nil {
+				continue
+			}
+			bonus := -r * 6
+			if b, ok := best[tid]; ok {
+				b.score += bonus
+				b.title = true
+				continue
+			}
+			best[tid] = &cand{tid: tid, score: bonus, title: true, chunk: -2}
+		}
+		trows.Close()
+	}
+	list := make([]*cand, 0, len(best))
+	for _, c := range best {
+		// Threads with several matching messages rank higher.
+		if c.matches > 1 {
+			c.score *= 1 + 0.15*math.Log1p(float64(c.matches-1))
+		}
+		list = append(list, c)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].score > list[j].score })
+	if len(list) > q.Limit {
+		list = list[:q.Limit]
+	}
+	var hits []Hit
+	for _, c := range list {
+		t, err := s.thread(ctx, c.tid)
+		if err != nil {
+			continue
+		}
+		var text string
+		if c.chunk == -2 {
+			text = t.Title
+			c.ts = t.Updated
+		} else {
+			text, _ = s.text(c.tid, c.chunk, c.off, c.size, c.hash)
+		}
+		hits = append(hits, Hit{Thread: t, Seq: c.seq, Role: c.role, Time: c.ts, Score: math.Round(c.score*100) / 100,
+			Matches: c.matches, Snippet: snippet(text, terms, 220)})
+	}
+	return hits, nil
+}
+
+// snippet cuts text around the first word whose stem matches a term and
+// marks matched words with «».
+func snippet(text string, terms [][]string, width int) string {
+	want := map[string]bool{}
+	for _, g := range terms {
+		for _, t := range g {
+			want[t] = true
+		}
+	}
+	type span struct{ s, e int }
+	var hits []span
+	Words(text, func(w string, s, e int) bool {
+		st := Stem(w)
+		for t := range want {
+			if strings.HasPrefix(st, t) {
+				hits = append(hits, span{s, e})
+				break
+			}
+		}
+		return len(hits) < 50
+	})
+	start := 0
+	if len(hits) > 0 {
+		start = hits[0].s - width/3
+	}
+	if start < 0 {
+		start = 0
+	}
+	for start > 0 && !utf8.RuneStart(text[start]) {
+		start--
+	}
+	end := start + width*2
+	if end > len(text) {
+		end = len(text)
+	}
+	for end < len(text) && !utf8.RuneStart(text[end]) {
+		end++
+	}
+	var b strings.Builder
+	if start > 0 {
+		b.WriteString("…")
+	}
+	pos := start
+	for _, h := range hits {
+		if h.s < start || h.e > end {
+			continue
+		}
+		b.WriteString(text[pos:h.s])
+		b.WriteString("«" + text[h.s:h.e] + "»")
+		pos = h.e
+	}
+	b.WriteString(text[pos:end])
+	if end < len(text) {
+		b.WriteString("…")
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+func (s *Store) thread(ctx context.Context, id int64) (Thread, error) {
+	var t Thread
+	var sub int
+	var proj sql.NullString
+	err := s.db.QueryRowContext(ctx, `SELECT t.id, t.source, t.source_id, t.title, t.cwd, t.branch, t.model, t.parent, t.subagent,
+		t.created_ms, t.updated_ms, t.messages, coalesce(t.project_id,0), p.name
+		FROM threads t LEFT JOIN projects p ON p.id=t.project_id WHERE t.id=?`, id).
+		Scan(&t.ID, &t.Source, &t.SourceID, &t.Title, &t.Cwd, &t.Branch, &t.Model, &t.Parent, &sub,
+			&t.Created, &t.Updated, &t.Messages, &t.ProjectID, &proj)
+	t.Subagent = sub == 1
+	t.Project = proj.String
+	return t, err
+}
+
+// Thread returns a thread's metadata.
+func (s *Store) Thread(ctx context.Context, id int64) (Thread, error) { return s.thread(ctx, id) }
+
+// FindThread looks a thread up by "source:source_id" or by source id alone.
+func (s *Store) FindThread(ctx context.Context, ref string) (Thread, error) {
+	var id int64
+	src, sid, ok := strings.Cut(ref, ":")
+	var err error
+	if ok && (src == "claude" || src == "codex" || src == "qwen") {
+		err = s.db.QueryRowContext(ctx, `SELECT id FROM threads WHERE source=? AND source_id=?`, src, sid).Scan(&id)
+	} else {
+		err = s.db.QueryRowContext(ctx, `SELECT id FROM threads WHERE source_id=? OR CAST(id AS TEXT)=?`, ref, ref).Scan(&id)
+	}
+	if err != nil {
+		return Thread{}, fmt.Errorf("no thread %q", ref)
+	}
+	return s.thread(ctx, id)
+}
+
+// MessagesOpts selects part of a thread.
+type MessagesOpts struct {
+	From, To     int  // seq range, inclusive; 0 = open
+	IncludeTools bool // tool calls and outputs
+	IncludeMeta  bool // injected instructions and thinking
+	MaxBytes     int  // per-message cap, 0 = no cap
+}
+
+// Messages returns a thread's messages in order.
+func (s *Store) Messages(ctx context.Context, threadID int64, o MessagesOpts) ([]Message, error) {
+	q := `SELECT seq, role, kind, ts_ms, model, name, hash, chunk, off, size FROM messages WHERE thread_id=?`
+	args := []any{threadID}
+	if o.From > 0 {
+		q += ` AND seq >= ?`
+		args = append(args, o.From)
+	}
+	if o.To > 0 {
+		q += ` AND seq <= ?`
+		args = append(args, o.To)
+	}
+	if !o.IncludeTools {
+		q += ` AND kind NOT IN ('tool_call','tool_output')`
+	}
+	if !o.IncludeMeta {
+		q += ` AND kind NOT IN ('meta','thinking')`
+	}
+	rows, err := s.db.QueryContext(ctx, q+` ORDER BY seq`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	type row struct {
+		m                Message
+		hash             []byte
+		chunk, off, size int
+	}
+	var rs []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.m.Seq, &r.m.Role, &r.m.Kind, &r.m.Time, &r.m.Model, &r.m.Name, &r.hash, &r.chunk, &r.off, &r.size); err != nil {
+			return nil, err
+		}
+		rs = append(rs, r)
+	}
+	rows.Close()
+	for _, r := range rs {
+		txt, err := s.text(threadID, r.chunk, r.off, r.size, r.hash)
+		if err != nil {
+			return nil, err
+		}
+		if o.MaxBytes > 0 && len(txt) > o.MaxBytes {
+			cut := o.MaxBytes
+			for cut > 0 && !utf8.RuneStart(txt[cut]) {
+				cut--
+			}
+			txt = txt[:cut] + fmt.Sprintf("… [%d bytes more]", len(txt)-cut)
+		}
+		r.m.Text = txt
+		out = append(out, r.m)
+	}
+	return out, nil
+}
+
+// Project is a folder of threads.
+type Project struct {
+	ID      int64  `json:"id"`
+	Name    string `json:"name"`
+	Key     string `json:"path"`
+	Threads int    `json:"threads"`
+	Updated int64  `json:"updated_ms"`
+}
+
+// Projects lists projects with thread counts, most recently active first.
+func (s *Store) Projects(ctx context.Context) ([]Project, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT p.id, p.name, p.key, count(t.id), coalesce(max(t.updated_ms),0)
+		FROM projects p JOIN threads t ON t.project_id=p.id AND t.subagent=0
+		GROUP BY p.id ORDER BY max(t.updated_ms) DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Project
+	for rows.Next() {
+		var p Project
+		if err := rows.Scan(&p.ID, &p.Name, &p.Key, &p.Threads, &p.Updated); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// Threads lists threads, optionally of one project, newest first.
+func (s *Store) Threads(ctx context.Context, projectID int64, source string, limit int) ([]Thread, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	q := `SELECT id FROM threads WHERE subagent=0`
+	args := []any{}
+	if projectID > 0 {
+		q += ` AND project_id=?`
+		args = append(args, projectID)
+	}
+	if source != "" {
+		q += ` AND source=?`
+		args = append(args, source)
+	}
+	q += ` ORDER BY updated_ms DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		_ = rows.Scan(&id)
+		ids = append(ids, id)
+	}
+	rows.Close()
+	out := make([]Thread, 0, len(ids))
+	for _, id := range ids {
+		if t, err := s.thread(ctx, id); err == nil {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+// ResumeCommand returns the shell command that reopens a thread in its
+// own agent.
+func ResumeCommand(t Thread) string {
+	cd := ""
+	if t.Cwd != "" {
+		cd = "cd " + shellQuote(t.Cwd) + " && "
+	}
+	switch t.Source {
+	case "claude":
+		return cd + "claude --resume " + t.SourceID
+	case "codex":
+		return cd + "codex resume " + t.SourceID
+	case "qwen":
+		return cd + "qwen --resume " + t.SourceID
+	}
+	return ""
+}
+
+func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+func titleFilter(q Query) string {
+	f := ""
+	if q.Source != "" {
+		f += " AND t.source = ?"
+	}
+	if q.Project != "" {
+		f += " AND t.project_id IN (SELECT id FROM projects WHERE lower(name) LIKE ?)"
+	}
+	if q.Since > 0 {
+		f += " AND t.updated_ms >= ?"
+	}
+	if q.Until > 0 {
+		f += " AND t.created_ms <= ?"
+	}
+	if !q.Subagent {
+		f += " AND t.subagent = 0"
+	}
+	return f
+}
+
+func titleArgs(expr string, q Query) []any {
+	args := []any{expr}
+	if q.Source != "" {
+		args = append(args, q.Source)
+	}
+	if q.Project != "" {
+		args = append(args, "%"+strings.ToLower(q.Project)+"%")
+	}
+	if q.Since > 0 {
+		args = append(args, q.Since)
+	}
+	if q.Until > 0 {
+		args = append(args, q.Until)
+	}
+	return args
+}
