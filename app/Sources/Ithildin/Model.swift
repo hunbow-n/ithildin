@@ -13,6 +13,7 @@ final class Store: ObservableObject {
     @Published var pending: [Pending] = []
     @Published var activity: [Event] = []
     @Published var settings: Settings?
+    @Published var integrations: [IntegrationInfo] = []
     @Published var lastError: String?
     @Published var busy = false
 
@@ -90,6 +91,7 @@ final class Store: ObservableObject {
             async let p: [Pending] = API.shared.call("GET", "/api/approvals")
             async let e: [Event] = API.shared.call("GET", "/api/activity?n=200")
             async let set: Settings = API.shared.call("GET", "/api/settings")
+            async let ints: [IntegrationInfo] = API.shared.call("GET", "/api/integrations")
             let srv: [ServerInfo] = (try? await API.shared.call("GET", "/api/servers")) ?? st.servers
             status?.servers = srv
             secrets = (try? await s) ?? secrets
@@ -97,6 +99,7 @@ final class Store: ObservableObject {
             apply(pending: (try? await p) ?? pending)
             activity = (try? await e) ?? activity
             if let x = try? await set, x != settings { settings = x }
+            integrations = (try? await ints) ?? integrations
         } catch {
             online = false
         }
@@ -115,6 +118,11 @@ final class Store: ObservableObject {
             }
             await refresh()
         }
+    }
+
+    func setIntegration(_ name: String, _ on: Bool) {
+        if let i = integrations.firstIndex(where: { $0.name == name }) { integrations[i].enabled = on }
+        act { try await API.shared.send("POST", "/api/integrations/\(name)", body: ["enabled": on]) }
     }
 
     func decide(_ p: Pending, allow: Bool) {

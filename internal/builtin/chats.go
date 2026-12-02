@@ -27,6 +27,8 @@ func (c *Chats) Tools() []*mcp.Tool {
 	return []*mcp.Tool{
 		{Name: "search", Annotations: readOnly(),
 			Description: "Search the user's past conversations with every AI agent (Claude Code, Codex, Qwen), across all projects. " +
+				"Use it proactively at the start of a task the user may have done before (\"make the monthly report\"), to find how it was done, " +
+				"and whenever the user refers to an earlier discussion. " +
 				"Matching ignores word endings (Russian and English). For best recall pass the user's words as query and add 2-5 variants: " +
 				"synonyms, the other language, other spellings (e.g. query \"заклёпки на сапоги\", variants [\"клёпки ботинки\", \"rivets boots\", \"люверсы обувь\"]). " +
 				"Returns threads with the matching passage; then use get_thread to read around it.",

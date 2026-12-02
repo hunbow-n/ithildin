@@ -44,105 +44,71 @@ func run(name string, args ...string) error {
 	return nil
 }
 
+type integration struct {
+	Name        string `json:"name"`
+	Title       string `json:"title"`
+	Installed   bool   `json:"installed"`
+	Enabled     bool   `json:"enabled"`
+	MCP         bool   `json:"mcp"`
+	Masking     bool   `json:"masking"`
+	CanMask     bool   `json:"can_mask"`
+	MaskingNote string `json:"masking_note"`
+	Archive     bool   `json:"archive"`
+	Error       string `json:"error"`
+}
+
+func mark(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "—"
+}
+
+// cmdConnect turns an agent on: MCP, masking where possible, archive.
 func cmdConnect(args []string) error {
-	scopes, ttl, rest, err := parseScopesTTL(args)
+	if len(args) != 1 {
+		return errors.New("usage: ithil connect claude|codex|qwen|cursor   (ithil agents to see all)")
+	}
+	var it integration
+	err := mustClient().do("POST", "/api/integrations/"+args[0], map[string]bool{"enabled": true}, &it)
 	if err != nil {
 		return err
 	}
-	if len(rest) != 1 {
-		return errors.New("usage: ithil connect claude|codex|cursor|qwen [--scopes a,b] [--ttl 2160h]")
+	fmt.Printf("%s is on: MCP %s, masking %s, archive %s.\n", it.Title, mark(it.MCP), mark(it.Masking), mark(it.Archive))
+	if !it.CanMask && it.MaskingNote != "" {
+		fmt.Println("Note:", it.MaskingNote)
 	}
-	target := rest[0]
-	c := mustClient()
-	r, err := replaceAgent(c, target, scopes, ttl)
-	if err != nil {
-		return err
-	}
-	url := mcpURL()
-	switch target {
-	case "claude":
-		_ = run("claude", "mcp", "remove", "ithildin", "-s", "user")
-		if err := run("claude", "mcp", "add", "--transport", "http", "--scope", "user", "ithildin", url,
-			"--header", "Authorization: Bearer "+r.Token); err != nil {
-			return err
-		}
-	case "qwen":
-		_ = run("qwen", "mcp", "remove", "ithildin", "--scope", "user")
-		if err := run("qwen", "mcp", "add", "--scope", "user", "--transport", "http", "ithildin", url,
-			"-H", "Authorization: Bearer "+r.Token); err != nil {
-			return err
-		}
-	case "codex":
-		if err := connectCodex(url, r.Token); err != nil {
-			return err
-		}
-	case "cursor":
-		if err := connectCursor(url, r.Token); err != nil {
-			return err
-		}
-	default:
-		fmt.Printf("Add this MCP server to %s:\n  URL: %s\n  Header: Authorization: Bearer %s\n", target, url, r.Token)
-		return nil
-	}
-	fmt.Printf("Connected %s to Ithildin (%s), scopes %s, expires %s.\n", target, url, strings.Join(r.Agent.Scopes, ","), r.Agent.Expires.Local().Format("2006-01-02"))
-	fmt.Println("Start a new agent session to load the tools.")
-	if target == "claude" {
-		fmt.Println("Masked model traffic: start it as `ithil run claude`.")
-	} else {
-		fmt.Printf("Model traffic of %s is not masked: Ithildin masks only the Anthropic Messages API for now.\n", target)
-	}
+	fmt.Println("Start a new session of the agent to pick it up.")
 	return nil
 }
 
-var codexSection = regexp.MustCompile(`(?ms)^\[mcp_servers\.ithildin\]\n.*?(?:\n\[|\z)`)
-
-// connectCodex writes [mcp_servers.ithildin] into ~/.codex/config.toml.
-func connectCodex(url, token string) error {
-	home, _ := os.UserHomeDir()
-	p := filepath.Join(home, ".codex", "config.toml")
-	old, _ := os.ReadFile(p)
-	s := string(old)
-	section := fmt.Sprintf("[mcp_servers.ithildin]\nurl = %q\nhttp_headers = { Authorization = %q }\n", url, "Bearer "+token)
-	if loc := codexSection.FindStringIndex(s); loc != nil {
-		end := loc[1]
-		if end < len(s) && s[end-1] == '[' {
-			end--
-		}
-		s = s[:loc[0]] + section + "\n" + s[end:]
-	} else {
-		if s != "" && !strings.HasSuffix(s, "\n") {
-			s += "\n"
-		}
-		s += "\n" + section
+func cmdDisconnect(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: ithil disconnect claude|codex|qwen|cursor")
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	var it integration
+	if err := mustClient().do("POST", "/api/integrations/"+args[0], map[string]bool{"enabled": false}, &it); err != nil {
 		return err
 	}
-	if len(old) > 0 {
-		_ = os.WriteFile(p+".ithildin.bak", old, 0o600)
-	}
-	return os.WriteFile(p, []byte(s), 0o600)
+	fmt.Printf("%s is off: Ithildin entries removed from its config.\n", it.Title)
+	return nil
 }
 
-func connectCursor(url, token string) error {
-	home, _ := os.UserHomeDir()
-	p := filepath.Join(home, ".cursor", "mcp.json")
-	cfg := map[string]any{}
-	if b, err := os.ReadFile(p); err == nil {
-		if err := json.Unmarshal(b, &cfg); err != nil {
-			return fmt.Errorf("%s is not valid JSON: %v", p, err)
+func cmdAgents() error {
+	var list []integration
+	if err := mustClient().do("GET", "/api/integrations", nil, &list); err != nil {
+		return err
+	}
+	w := table()
+	fmt.Fprintln(w, "AGENT\tINSTALLED\tON\tMCP\tMASKING\tARCHIVE\tNOTE")
+	for _, it := range list {
+		note := it.Error
+		if note == "" && !it.CanMask {
+			note = it.MaskingNote
 		}
-		_ = os.WriteFile(p+".ithildin.bak", b, 0o600)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", it.Name, mark(it.Installed), mark(it.Enabled), mark(it.MCP), mark(it.Masking), mark(it.Archive), note)
 	}
-	servers, _ := cfg["mcpServers"].(map[string]any)
-	if servers == nil {
-		servers = map[string]any{}
-	}
-	servers["ithildin"] = map[string]any{"url": url, "headers": map[string]string{"Authorization": "Bearer " + token}}
-	cfg["mcpServers"] = servers
-	b, _ := json.MarshalIndent(cfg, "", "  ")
-	_ = os.MkdirAll(filepath.Dir(p), 0o700)
-	return os.WriteFile(p, b, 0o600)
+	return w.Flush()
 }
 
 // cmdRun starts an agent with ANTHROPIC_BASE_URL pointing at the masking

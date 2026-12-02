@@ -77,6 +77,13 @@ type Settings struct {
 	// is in protected mode but its exit is not verified; "off" ignores
 	// Tunlock.
 	TunlockGate string `json:"tunlock_gate"`
+	// Integrations: agents the user turned on; each gets MCP, masking
+	// (where the agent allows it) and the chat archive.
+	Integrations map[string]bool `json:"integrations,omitempty"`
+	// Fallback: what agents with masking do while Ithildin is down.
+	// "block" (default): model calls fail until it is back. "direct":
+	// masking is switched off on shutdown and back on at start.
+	Fallback string `json:"fallback,omitempty"`
 }
 
 type MaskSettings struct {

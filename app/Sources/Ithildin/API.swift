@@ -135,6 +135,22 @@ struct Settings: Codable, Equatable {
     var upstream: String
     var mask: MaskSettings
     var tunlockGate: String
+    var integrations: [String: Bool]?
+    var fallback: String?
+}
+
+struct IntegrationInfo: Codable, Identifiable, Hashable {
+    var id: String { name }
+    var name: String
+    var title: String
+    var installed: Bool
+    var enabled: Bool
+    var mcp: Bool
+    var masking: Bool
+    var canMask: Bool
+    var maskingNote: String?
+    var archive: Bool
+    var error: String?
 }
 
 struct MaskResult: Codable {

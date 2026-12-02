@@ -135,11 +135,10 @@ struct OverviewView: View {
                 ForEach(store.pending) { ApprovalRow(p: $0) }
             }
         }
-        Card(title: T("Connect an agent", "Подключить агента")) {
-            Text(T("One endpoint gives the agent every server below. Keys stay in Ithildin.",
-                   "Один адрес даёт агенту все серверы ниже. Ключи остаются в Ithildin."))
-                .foregroundStyle(.secondary)
-            ConnectButtons()
+        Card(title: T("Agents", "Агенты")) {
+            ForEach(store.integrations.filter { $0.installed }) { it in
+                IntegrationRow(it: it)
+            }
             HStack {
                 Text("MCP").foregroundStyle(.secondary)
                 Text(API.shared.mcpURL).font(.system(.body, design: .monospaced)).textSelection(.enabled)
@@ -422,14 +421,16 @@ struct AgentsView: View {
     @State private var adding = false
 
     var body: some View {
-        Card(title: T("Connect in one click", "Подключить в один клик")) {
-            ConnectButtons()
-            Text(T("Writes the Ithildin endpoint and a personal token into the agent's MCP config. Start a new session afterwards.",
-                   "Прописывает адрес Ithildin и личный токен в MCP-настройки агента. После этого начните новую сессию."))
+        Card(title: T("Agents that work through Ithildin", "Агенты, которые работают через Ithildin")) {
+            Text(T("Turn an agent on and it gets everything: all MCP servers and keys, masking of its model traffic, and search across your chat archive. Start a new session of the agent afterwards.",
+                   "Включите агента — и он получит всё: все MCP-серверы и ключи, маскирование трафика к модели и поиск по архиву чатов. После включения начните новую сессию агента."))
                 .font(.caption).foregroundStyle(.secondary)
-            Text(T("Masked model traffic for Claude Code: run `ithil run claude`.", "Маскирование трафика Claude Code: запускайте `ithil run claude`."))
-                .font(.caption).foregroundStyle(.secondary)
+            ForEach(store.integrations) { it in
+                IntegrationRow(it: it)
+                if it.id != store.integrations.last?.id { Divider() }
+            }
         }
+        Text(T("Tokens", "Токены")).font(.headline).padding(.top, 6)
         HStack {
             Spacer()
             Button { adding = true } label: { Label(T("New token", "Новый токен"), systemImage: "plus") }
@@ -634,6 +635,17 @@ struct SettingsView: View {
                        "По умолчанию выключено: тогда команда из внедрённой инструкции получит метку, а не ваш ключ."))
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Card(title: T("If Ithildin is not running", "Если Ithildin не запущен")) {
+                Picker(T("Agents with masking", "Агенты с маскированием"), selection: Binding(
+                    get: { (draft ?? s).fallback ?? "block" },
+                    set: { v in var d = draft ?? s; d.fallback = v; draft = d })) {
+                    Text(T("Wait: no model calls until Ithildin is back", "Ждать: без Ithildin запросы к модели не уходят")).tag("block")
+                    Text(T("Go direct, unmasked", "Работать напрямую, без маскирования")).tag("direct")
+                }
+                Text(T("“Go direct” switches masking off when Ithildin stops normally and back on when it starts. After a crash agents wait until launchd restarts it (seconds).",
+                       "«Напрямую» выключает маскирование при штатной остановке Ithildin и включает при запуске. После сбоя агенты ждут, пока launchd перезапустит службу (секунды)."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Card(title: "Tunlock") {
                 Picker(T("Hold traffic", "Задерживать трафик"), selection: bind(s, \.tunlockGate)) {
                     Text(T("While Tunlock is on but the exit is not verified", "Пока Tunlock включён, но выход не подтверждён")).tag("when-protected")
@@ -673,5 +685,65 @@ struct SettingsView: View {
             d[keyPath: kp] = v
             draft = d
         })
+    }
+}
+
+struct IntegrationRow: View {
+    @EnvironmentObject var store: Store
+    var it: IntegrationInfo
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text(it.title).font(.body.weight(.semibold))
+                    if !it.installed {
+                        Text(T("not installed", "не установлен")).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                HStack(spacing: 6) {
+                    chip(T("MCP and keys", "MCP и ключи"), it.enabled ? (it.mcp ? .on : .broken) : .off)
+                    chip(T("Masking", "Маскирование"), !it.canMask ? .unavailable : (it.enabled ? (it.masking ? .on : .broken) : .off))
+                    chip(T("Chat archive", "Архив чатов"), it.archive ? .on : .unavailable)
+                }
+                if let e = it.error, !e.isEmpty {
+                    Text(e).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                } else if !it.canMask, it.installed, let n = it.maskingNote {
+                    Text(maskNote(n)).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Toggle("", isOn: Binding(get: { it.enabled }, set: { store.setIntegration(it.name, $0) }))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .disabled(!it.installed || store.busy)
+        }
+        .padding(.vertical, 4)
+    }
+
+    enum ChipState { case on, off, broken, unavailable }
+
+    private func chip(_ title: String, _ state: ChipState) -> some View {
+        let (icon, color): (String, Color) = {
+            switch state {
+            case .on: return ("checkmark.circle.fill", .green)
+            case .off: return ("circle", .secondary)
+            case .broken: return ("exclamationmark.circle.fill", .orange)
+            case .unavailable: return ("minus.circle", .secondary)
+            }
+        }()
+        return Label(title, systemImage: icon)
+            .font(.caption)
+            .foregroundStyle(color)
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(Capsule().fill(color.opacity(0.1)))
+    }
+
+    private func maskNote(_ n: String) -> String {
+        if !Lang.ru { return n }
+        if n.contains("Cursor") { return "Трафик Cursor к модели идёт через серверы Cursor, локально его не замаскировать" }
+        if n.contains("Codex") { return "Маскирование трафика Codex — в работе" }
+        if n.contains("Qwen") { return "Маскирование трафика Qwen — в работе" }
+        return n
     }
 }

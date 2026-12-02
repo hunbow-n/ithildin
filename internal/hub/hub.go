@@ -333,7 +333,11 @@ func (h *Hub) ServerFor(agent vault.Agent) *mcp.Server {
 		Instructions: "Ithildin: one endpoint for the user's integrations. Tool names are <server>__<tool>. " +
 			"Secrets are injected by Ithildin; never ask the user for keys or tokens. " +
 			"Tools that change something wait for the user's approval in the Ithildin app; if a call is denied, do not retry it. " +
-			"Use ithil__status to see which servers are connected.",
+			"Use ithil__status to see which servers are connected. " +
+			"The user's past conversations with every agent are archived: before starting a task that the user may have done before " +
+			"(a report, a setup, a document, a recurring chore), call chats__search with the task in the user's words plus 2-4 variants, " +
+			"read the best match with chats__get_thread, and follow how it was done then (sources, format, where the result was put). " +
+			"Tell the user which past chat you used. Also search when the user refers to something discussed earlier.",
 	})
 	h.mu.RLock()
 	defer h.mu.RUnlock()

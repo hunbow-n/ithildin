@@ -34,7 +34,9 @@ Agents
   ithil agent ls
   ithil agent add NAME [--scopes a,b] [--ttl 720h]   prints the token once
   ithil agent revoke NAME|ID
-  ithil connect claude|codex|cursor|qwen [--scopes ...] [--ttl ...]
+  ithil agents                        which agents work through Ithildin
+  ithil connect claude|codex|qwen|cursor      MCP, masking and archive for that agent
+  ithil disconnect claude|codex|qwen|cursor
   ithil run [--] COMMAND [ARGS...]    run an agent with masked model traffic
 
 Chat archive (Claude Code, Codex, Qwen)
@@ -68,6 +70,10 @@ func main() {
 		err = cmdAgent(args)
 	case "connect":
 		err = cmdConnect(args)
+	case "disconnect":
+		err = cmdDisconnect(args)
+	case "agents":
+		err = cmdAgents()
 	case "run":
 		err = cmdRun(args)
 	case "approvals":

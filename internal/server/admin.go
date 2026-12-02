@@ -314,6 +314,10 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			fail(w, 400, err)
 			return
 		}
+		if s.Fallback != "" && s.Fallback != "block" && s.Fallback != "direct" {
+			fail(w, 400, fmt.Errorf("fallback must be block or direct"))
+			return
+		}
 		if s.TunlockGate != "off" && s.TunlockGate != "when-protected" {
 			fail(w, 400, fmt.Errorf("tunlock_gate must be off or when-protected"))
 			return
@@ -324,6 +328,9 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			}
 			if s.Upstream == "" {
 				s.Upstream = st.Settings.Upstream
+			}
+			if s.Integrations == nil {
+				s.Integrations = st.Settings.Integrations
 			}
 			st.Settings = s
 			return nil
@@ -336,6 +343,26 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 		d.Proxy.Upstream = s.Upstream
 		d.rebuildMasker()
 		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+
+	// Agent integrations.
+	h("GET /api/integrations", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, d.Integrations())
+	})
+	h("POST /api/integrations/{name}", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		it, err := d.SetIntegration(r.PathValue("name"), in.Enabled)
+		if err != nil {
+			writeJSON(w, 409, map[string]any{"error": err.Error(), "integration": it})
+			return
+		}
+		writeJSON(w, 200, it)
 	})
 
 	// Chat archive.

@@ -89,6 +89,9 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
+	if l := os.Getenv("ITHIL_LISTEN"); l != "" {
+		_ = store.Update(func(st *vault.State) error { st.Settings.Listen = l; return nil })
+	}
 	st := store.Snapshot()
 	d := &Daemon{Dir: dir, Store: store, Audit: audit, admin: admin, start: time.Now(),
 		Tunlock: tunlock.NewReader(st.Settings.TunlockGate)}
@@ -231,6 +234,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if d.Sync != nil {
 		go d.syncChats(ctx)
 	}
+	go d.keepIntegrations(ctx)
 	srv := &http.Server{Handler: d.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
@@ -240,6 +244,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}()
 	d.Audit.Add(hub.Event{Kind: "system", Outcome: "ok", Tool: "start"})
 	err = srv.Serve(ln)
+	d.onShutdown()
 	d.saveTable()
 	if d.Chats != nil {
 		_ = d.Chats.Compact()
