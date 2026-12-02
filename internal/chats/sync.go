@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -212,6 +213,7 @@ func (s *Syncer) Run(ctx context.Context) Report {
 	if len(r.Imported) > 0 {
 		_, _ = s.Store.Prune()
 		_ = s.Store.Compact()
+		debug.FreeOSMemory()
 	}
 	return r
 }

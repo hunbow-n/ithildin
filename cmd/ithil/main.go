@@ -37,6 +37,9 @@ Agents
   ithil connect claude|codex|cursor|qwen [--scopes ...] [--ttl ...]
   ithil run [--] COMMAND [ARGS...]    run an agent with masked model traffic
 
+Chat archive (Claude Code, Codex, Qwen)
+  ithil chats search QUERY | show ID | projects | sync | status
+
 Other
   ithil approvals [allow|deny ID]
   ithil activity [-n 50]
@@ -73,6 +76,8 @@ func main() {
 		err = cmdActivity(args)
 	case "mask":
 		err = cmdMask()
+	case "chats":
+		err = cmdChats(args)
 	case "install":
 		err = cmdInstall()
 	case "uninstall":

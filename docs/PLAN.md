@@ -34,3 +34,12 @@ Each step ends with tests and a local commit.
 - [x] 8. macOS app: menu bar + window (Overview, Secrets, Servers, Agents, Approvals, Activity), launchd agent
 - [x] 9. Acceptance on real services: Sentry, Grafana, Tunlock status, Claude Code through the proxy (Telegram: fake Bot API only; a real test bot is pending)
 - [x] 10. Docs: README (en/ru), threat model, what is verified and what is not
+
+## Next: chat archive (done)
+
+- [x] Encrypted archive with per-thread zstd chunks
+- [x] Importers: Claude Code, Codex (thread history, rollouts, display names), Qwen
+- [x] FTS5 with Russian/English stemming, titles, partial matches
+- [x] MCP tools `chats__search`, `get_thread`, `list_projects`, `list_threads`, `resume`, `status`
+- [x] App section "Chats", CLI `ithil chats`
+- [x] Measured on the real history: see docs/CHATS.md

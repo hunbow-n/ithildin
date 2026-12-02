@@ -3,6 +3,7 @@ package chats
 import (
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
@@ -19,7 +20,13 @@ import (
 const maxTokenBytes = 64
 
 // stemCache memoises stems: chat text repeats the same words constantly.
-var stemCache sync.Map
+// It is cleared when it grows past stemCacheMax entries.
+var (
+	stemCache   sync.Map
+	stemEntries atomic.Int64
+)
+
+const stemCacheMax = 200_000
 
 func isCyrillic(r rune) bool { return r >= 0x0400 && r <= 0x04FF }
 
@@ -54,6 +61,10 @@ func Stem(word string) string {
 	}
 	if s == "" {
 		s = w
+	}
+	if stemEntries.Add(1) > stemCacheMax {
+		stemCache.Clear()
+		stemEntries.Store(0)
 	}
 	stemCache.Store(w, s)
 	return s

@@ -2,12 +2,13 @@ import AppKit
 import SwiftUI
 
 enum Section: String, CaseIterable, Identifiable {
-    case overview, approvals, servers, secrets, agents, activity, masking, settings
+    case overview, chats, approvals, servers, secrets, agents, activity, masking, settings
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .overview: return T("Overview", "Обзор")
+        case .chats: return T("Chats", "Чаты")
         case .approvals: return T("Approvals", "Подтверждения")
         case .servers: return T("MCP servers", "MCP-серверы")
         case .secrets: return T("Keys", "Ключи")
@@ -21,6 +22,7 @@ enum Section: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .overview: return "moon.stars"
+        case .chats: return "bubble.left.and.bubble.right"
         case .approvals: return "hand.raised"
         case .servers: return "point.3.connected.trianglepath.dotted"
         case .secrets: return "key"
@@ -55,6 +57,10 @@ struct MainWindow: View {
             }
             .navigationSplitViewColumnWidth(min: 180, ideal: 200)
         } detail: {
+            if selection.section == .chats {
+                ChatsView().environmentObject(store)
+                    .navigationTitle(selection.section.title)
+            } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     if !store.online {
@@ -74,6 +80,7 @@ struct MainWindow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .navigationTitle(selection.section.title)
+            }
         }
         .onDisappear { NSApp.setActivationPolicy(.accessory) }
     }
@@ -81,6 +88,7 @@ struct MainWindow: View {
     @ViewBuilder private var detail: some View {
         switch selection.section {
         case .overview: OverviewView()
+        case .chats: EmptyView()
         case .approvals: ApprovalsView()
         case .servers: ServersView()
         case .secrets: SecretsView()

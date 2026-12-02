@@ -12,6 +12,7 @@ Named after the moon-letters on the Doors of Durin: writing only the right eyes 
 - **One MCP endpoint.** Ithildin connects to your MCP servers (stdio and HTTP) and serves all their tools at `http://127.0.0.1:47390/mcp` as `<server>__<tool>`. Each agent gets its own scoped, expiring token.
 - **Approvals.** Tools that change something (send, create, delete…) wait for *Allow* in the menu bar. Agents can propose new servers; they stay drafts until you confirm.
 - **Masking proxy.** `ithil run claude` routes Claude Code's model traffic through Ithildin. Names, phones, emails, passports, INN, SNILS, cards and keys become placeholders such as `{{PERSON_1}}`; answers and tool calls get the real values back on your Mac. Rule-based, about 1.5 ms per 100 KB uncached, sub-millisecond for re-sent history.
+- **Chat archive.** Every Claude Code, Codex and Qwen conversation is imported into one encrypted archive, grouped by project, and kept even after the agent deletes it. Search it from the app, the CLI or any agent over MCP (`chats__search`): Russian and English word forms match, a half-remembered query still finds the thread, and each result comes with the command that resumes it.
 - **Tunlock aware.** If [Tunlock](https://github.com/hunbow-n/tunlock) is in protected mode but its exit is not verified, Ithildin holds outbound traffic. It only reads Tunlock's status.
 
 ## Quick start
@@ -33,6 +34,7 @@ Then open Ithildin from the menu bar.
 ithil status | secret set|ls|rm | server ls|add-stdio|add-http|confirm|enable|disable|reconnect|rm
 ithil agent ls|add|revoke | connect claude|codex|cursor|qwen | run -- CMD
 ithil import claude [--apply] | approvals [allow|deny ID] | activity | mask
+ithil chats search QUERY | show ID | projects | sync | status
 ```
 
 Secret values are read from stdin or a hidden prompt, never from argv.
@@ -58,4 +60,4 @@ bash build-app.sh
 build/Ithildin.app/Contents/MacOS/Ithildin --snapshot /tmp/shots   # render every screen to PNG
 ```
 
-See [docs/PLAN.md](docs/PLAN.md) for decisions and status.
+See [docs/PLAN.md](docs/PLAN.md) for decisions and status, [docs/CHATS.md](docs/CHATS.md) for the chat archive design and measurements.

@@ -1,0 +1,61 @@
+# Chat archive
+
+Goal: keep every agent conversation, grouped by project, searchable from
+anywhere (app, CLI, MCP), and resumable in its own agent.
+
+## Sources
+
+| Agent | Where | Notes |
+| --- | --- | --- |
+| Claude Code | `~/.claude/projects/<dir>/<session>.jsonl` | Deletes sessions older than `cleanupPeriodDays` (30 by default); the archive keeps them |
+| Codex | `~/.codex/state_5.sqlite` (threads, projects), `thread_history_1.sqlite` (items), `session_index.jsonl` (display names), legacy `sessions/**/rollout-*.jsonl` | Most threads exist only in `thread_history_1.sqlite`; Codex copies of Claude sessions are merged |
+| Qwen Code | `~/.qwen/projects/<dir>/chats/*.jsonl` | Gemini-style parts |
+
+Projects: the Codex project whose root contains the folder, else the git
+repository, else the folder.
+
+## Storage
+
+- One SQLite file, `chats.ith`, encrypted page by page (Adiantum VFS, key
+  derived from the vault key with HKDF), files `0600`.
+- Message texts of a thread are packed in order into ~512 KB chunks and
+  zstd-compressed together; images are stored once per content.
+- Injected instructions and context are stored but not indexed. Secrets are
+  replaced by placeholders in the index and in everything returned.
+
+## Search
+
+- FTS5 with a custom tokenizer: lower case, `ё`→`е`, Snowball stems for
+  Russian and English. Stop words are dropped from queries.
+- BM25 over three columns, weighted user 4 : assistant 1.5 : tools 0.5, plus
+  thread titles ×6, a gentle recency boost and a bonus for several matches.
+- All words must match; if that gives fewer results than asked, threads
+  with some of the words follow, marked partial.
+- The calling agent can pass `variants` (synonyms, the other language).
+
+## Measurements (this Mac, 2026-12-02)
+
+Archive: 550 threads (Claude 47, Codex 484, Qwen 19), 24 projects, 95k
+messages, 298 MB of text and images.
+
+| Metric | Value |
+| --- | --- |
+| Archive size | 113 MB stored data, file 170 MB (incl. index) |
+| First import | 32 s, peak RSS ~495 MB, once |
+| Incremental sync | 0.2–0.4 s, every minute |
+| Daemon RSS, idle | ~140 MB |
+| Search latency | p50 13 ms, p95 27 ms (300 queries) |
+| Known item, 3 words from your message | top-1 86 %, top-5 97 % |
+| Known item, 2 words from the title | top-1 86 %, top-5 96 % |
+| Same, one word misremembered | top-1 62 %, top-5 87 % |
+
+Reproduce: `go run ./tools/chatbench -db /tmp/a.db "query"` then
+`go run ./tools/chateval /tmp/a.db`.
+
+## Not done yet
+
+- Vector (semantic) search: lexical search plus agent-provided variants
+  covers the tested cases; add `sqlite-vec` with a small local model only
+  if real misses show up.
+- Imports of claude.ai and ChatGPT exports.
+- Continuing a thread in a different agent (handoff summary).

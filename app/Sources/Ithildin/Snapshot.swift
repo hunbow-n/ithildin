@@ -20,6 +20,19 @@ enum Snapshot {
                     render(MainWindow().environmentObject(store), size: NSSize(width: 980, height: 680), appearance: a,
                            to: dir.appendingPathComponent("\(theme)-\(section.rawValue).png"))
                 }
+                // Chats with data loaded: the project tree, then a search with a thread open.
+                let tree = ChatsModel()
+                await tree.load()
+                if let p = tree.projects.dropFirst().first { await tree.toggle(p) }
+                render(ChatsView(model: tree).environmentObject(store), size: NSSize(width: 980, height: 680), appearance: a,
+                       to: dir.appendingPathComponent("\(theme)-chats-tree.png"))
+                let found = ChatsModel()
+                await found.load()
+                found.query = "вклады банков на две недели"
+                await found.search()
+                if let h = found.hits?.first { await found.open(h.thread, seq: h.seq) }
+                render(ChatsView(model: found).environmentObject(store), size: NSSize(width: 980, height: 680), appearance: a,
+                       to: dir.appendingPathComponent("\(theme)-chats-search.png"))
                 render(MenuView().environmentObject(store).fixedSize().background(Color(nsColor: .windowBackgroundColor)),
                        size: NSSize(width: 340, height: 470), appearance: a, to: dir.appendingPathComponent("\(theme)-menu.png"))
             }

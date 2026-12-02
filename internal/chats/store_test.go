@@ -113,7 +113,9 @@ func TestReimportReplacesAndReadsBack(t *testing.T) {
 	if n, _ := s.Prune(); n != 1 {
 		t.Fatalf("orphan image not pruned: %d", n)
 	}
-	_ = s.Compact()
+	if err := s.Compact(); err != nil {
+		t.Fatal(err)
+	}
 	raw, _ := os.ReadFile(path)
 	if bytes.Contains(raw, []byte("заменённое")) || bytes.Contains(raw, []byte("SQLite format 3")) {
 		t.Fatal("archive is not encrypted on disk")

@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -84,6 +85,7 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA temp_store = memory;
 PRAGMA foreign_keys = ON;
+PRAGMA cache_size = -8000;
 CREATE TABLE IF NOT EXISTS projects (
 	id INTEGER PRIMARY KEY,
 	key TEXT NOT NULL UNIQUE,
@@ -171,8 +173,12 @@ func Open(path string, key []byte) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("chats: open archive: %w", err)
 	}
+	for _, suf := range []string{"", "-wal", "-shm"} {
+		_ = os.Chmod(path+suf, 0o600)
+	}
 	enc, _ := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBetterCompression), zstd.WithWindowSize(1<<20), zstd.WithEncoderConcurrency(1))
-	dec, _ := zstd.NewReader(nil, zstd.WithDecoderConcurrency(0))
+	dec, _ := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
+	db.SetMaxOpenConns(2)
 	return &Store{db: db, enc: enc, dec: dec, cache: map[chunkKey][]byte{}}, nil
 }
 
@@ -462,8 +468,19 @@ func (s *Store) Prune() (int64, error) {
 	return res.RowsAffected()
 }
 
-// Compact checkpoints the WAL into the main file.
+// Compact checkpoints the WAL into the main file and rebuilds the file
+// when more than a quarter of it is free pages left by re-imports.
 func (s *Store) Compact() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var free, total int64
+	_ = s.db.QueryRow(`PRAGMA freelist_count`).Scan(&free)
+	_ = s.db.QueryRow(`PRAGMA page_count`).Scan(&total)
+	if total > 0 && free*4 > total {
+		if _, err := s.db.Exec(`VACUUM`); err != nil {
+			return err
+		}
+	}
 	_, err := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	return err
 }

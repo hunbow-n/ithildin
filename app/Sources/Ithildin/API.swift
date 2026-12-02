@@ -53,6 +53,13 @@ struct Box: Codable {
     var agents: Int
     var pending: Int
     var vault: String
+    var chats: ChatStatus?
+}
+
+struct ChatStatus: Codable {
+    var enabled: Bool
+    var threads: Int?
+    var projects: Int?
 }
 
 struct ServerInfo: Codable, Identifiable, Hashable {
