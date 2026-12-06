@@ -62,19 +62,25 @@ func (p *projectResolver) resolve(cwd string) (key, name string) {
 }
 
 func (p *projectResolver) find(cwd string) (string, string) {
+	// A Codex root that is the home folder itself (Codex lets you open ~)
+	// would swallow every project, so it only claims the home folder.
 	best := ""
 	for root := range p.roots {
+		if root == p.home && cwd != root {
+			continue
+		}
 		if (cwd == root || strings.HasPrefix(cwd, root+"/")) && len(root) > len(best) {
 			best = root
 		}
 	}
-	if best != "" {
-		return best, p.roots[best]
-	}
-	for d := cwd; d != "/" && d != "." && d != p.home; d = filepath.Dir(d) {
+	// A git repository inside a Codex root is the more specific project.
+	for d := cwd; d != "/" && d != "." && d != p.home && len(d) > len(best); d = filepath.Dir(d) {
 		if _, err := os.Stat(filepath.Join(d, ".git")); err == nil {
 			return d, filepath.Base(d)
 		}
+	}
+	if best != "" {
+		return best, p.roots[best]
 	}
 	if cwd == p.home {
 		return cwd, "~"
@@ -209,6 +215,12 @@ func (s *Syncer) Run(ctx context.Context) Report {
 			continue
 		}
 		put(t)
+	}
+	// Re-group threads whose project rule changed (cheap: cached per cwd).
+	if n, err := s.Store.Regroup(ctx, pr.resolve); err != nil {
+		r.Errors = append(r.Errors, "regroup: "+err.Error())
+	} else if n > 0 {
+		r.Imported["regrouped"] = n
 	}
 	if len(r.Imported) > 0 {
 		_, _ = s.Store.Prune()

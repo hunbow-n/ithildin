@@ -468,6 +468,56 @@ func (s *Store) Prune() (int64, error) {
 	return res.RowsAffected()
 }
 
+// Regroup moves threads to the project resolve now gives for their
+// working directory and drops projects left empty. It returns how many
+// threads moved.
+func (s *Store) Regroup(ctx context.Context, resolve func(cwd string) (key, name string)) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.QueryContext(ctx, `SELECT t.id, coalesce(t.cwd,''), coalesce(p.key,'') FROM threads t LEFT JOIN projects p ON p.id=t.project_id`)
+	if err != nil {
+		return 0, err
+	}
+	type move struct {
+		id        int64
+		key, name string
+	}
+	var moves []move
+	for rows.Next() {
+		var id int64
+		var cwd, cur string
+		if err := rows.Scan(&id, &cwd, &cur); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if key, name := resolve(cwd); key != cur {
+			moves = append(moves, move{id, key, name})
+		}
+	}
+	rows.Close()
+	if len(moves) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	for _, m := range moves {
+		pid, err := s.projectID(tx, m.key, m.name)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`UPDATE threads SET project_id=? WHERE id=?`, pid, m.id); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM projects WHERE id NOT IN (SELECT DISTINCT project_id FROM threads WHERE project_id IS NOT NULL)`); err != nil {
+		return 0, err
+	}
+	return len(moves), tx.Commit()
+}
+
 // Compact checkpoints the WAL into the main file and rebuilds the file
 // when more than a quarter of it is free pages left by re-imports.
 func (s *Store) Compact() error {

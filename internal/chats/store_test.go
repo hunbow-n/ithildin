@@ -145,3 +145,24 @@ func TestStemming(t *testing.T) {
 		t.Errorf("stop words kept: %v", got)
 	}
 }
+
+// A Codex root at the home folder must not swallow git repositories.
+func TestProjectHomeRoot(t *testing.T) {
+	home := t.TempDir()
+	repo := filepath.Join(home, "IdeaProjects", "tunlock")
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(home, "notes")
+	pr := &projectResolver{home: home, roots: map[string]string{home: "me", filepath.Join(home, "IdeaProjects"): "ideas"}, cache: map[string][2]string{}}
+	for cwd, want := range map[string]string{
+		filepath.Join(repo, "app"):               "tunlock",
+		home:                                     "me",
+		other:                                    "notes",
+		filepath.Join(home, "IdeaProjects", "x"): "ideas",
+	} {
+		if _, name := pr.resolve(cwd); name != want {
+			t.Errorf("%s -> %s, want %s", cwd, name, want)
+		}
+	}
+}
