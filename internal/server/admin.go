@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hunbow-n/ithildin/internal/chats"
+	"github.com/hunbow-n/ithildin/internal/tunlock"
 	"github.com/hunbow-n/ithildin/internal/vault"
 )
 
@@ -318,8 +319,11 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			fail(w, 400, fmt.Errorf("fallback must be block or direct"))
 			return
 		}
-		if s.TunlockGate != "off" && s.TunlockGate != "when-protected" {
-			fail(w, 400, fmt.Errorf("tunlock_gate must be off or when-protected"))
+		switch s.TunlockGate {
+		case "", "wait", "block", "off", "when-protected":
+			s.TunlockGate = tunlock.NormPolicy(s.TunlockGate)
+		default:
+			fail(w, 400, fmt.Errorf("tunlock_gate must be wait, block or off"))
 			return
 		}
 		err := d.Store.Update(func(st *vault.State) error {

@@ -37,8 +37,12 @@ func (s Status) Protected() bool {
 type Reader struct {
 	Path string
 	TTL  time.Duration
-	// Policy: "when-protected" or "off".
+	// Policy: "wait" (hold calls until Tunlock verifies the exit),
+	// "block" (refuse them at once) or "off". The legacy value
+	// "when-protected" means "wait".
 	Policy string
+	// MaxWait bounds how long Wait holds a call; 0 means DefaultMaxWait.
+	MaxWait time.Duration
 
 	mu   sync.Mutex
 	last Status
@@ -101,14 +105,79 @@ func read(path string) Status {
 	return st
 }
 
+// DefaultMaxWait is how long a call waits for Tunlock before failing.
+const DefaultMaxWait = 3 * time.Minute
+
+// Policy names.
+const (
+	PolicyWait  = "wait"
+	PolicyBlock = "block"
+	PolicyOff   = "off"
+)
+
+// NormPolicy maps legacy and empty values to a known policy.
+func NormPolicy(p string) string {
+	switch p {
+	case PolicyBlock, PolicyOff:
+		return p
+	}
+	return PolicyWait
+}
+
+// Waits reports whether calls should be held rather than refused.
+func (r *Reader) Waits() bool { return NormPolicy(r.Policy) == PolicyWait }
+
+// Limit is the longest a call is held.
+func (r *Reader) Limit() time.Duration {
+	if r.MaxWait > 0 {
+		return r.MaxWait
+	}
+	return DefaultMaxWait
+}
+
+// fresh re-reads the status, ignoring the cache.
+func (r *Reader) fresh() {
+	r.mu.Lock()
+	r.last = Status{}
+	r.mu.Unlock()
+}
+
+// Wait implements hub.Gate. Under "wait" it holds the caller until Tunlock
+// confirms the exit (checking about twice a second), the context ends, or
+// Limit passes; then it returns Check's error. Under other policies it is
+// Check.
+func (r *Reader) Wait(ctx context.Context) error {
+	err := r.Check()
+	if err == nil || !r.Waits() {
+		return err
+	}
+	deadline := time.NewTimer(r.Limit())
+	defer deadline.Stop()
+	tick := time.NewTicker(500 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return err
+		case <-deadline.C:
+			return fmt.Errorf("waited %s: %w", r.Limit().Round(time.Second), err)
+		case <-tick.C:
+			r.fresh()
+			if err = r.Check(); err == nil {
+				return nil
+			}
+		}
+	}
+}
+
 var ErrNotVerified = errors.New("tunlock: protected mode is on but the exit is not verified")
 
-// Check implements hub.Gate. With policy "when-protected" it blocks while
+// Check reports whether a call may go out now. Unless the policy is "off" it blocks while
 // Tunlock is in protected mode but not verified, and when Tunlock is
 // installed but its state cannot be read. Tunlock switched off by the
 // user, or not installed, does not block.
 func (r *Reader) Check() error {
-	if r.Policy == "off" {
+	if NormPolicy(r.Policy) == PolicyOff {
 		return nil
 	}
 	s := r.Status()

@@ -9,9 +9,12 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -35,8 +38,12 @@ type Proxy struct {
 	Masker   func() *mask.Masker
 	Enabled  func() bool
 	Gate     hub.Gate
-	Audit    *hub.Audit
-	Client   *http.Client
+	// WaitNetwork, when it returns more than zero, is how long a request
+	// waits out an upstream that cannot be reached (no network, tunnel
+	// down) before failing, instead of failing at once.
+	WaitNetwork func() time.Duration
+	Audit       *hub.Audit
+	Client      *http.Client
 	// DumpDir, when set (ITHIL_DUMP_DIR), receives every outgoing masked
 	// request body. For acceptance tests: it shows exactly what left.
 	DumpDir string
@@ -63,7 +70,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request, agent string) 
 		p.Audit.Add(ev)
 	}()
 	if p.Gate != nil {
-		if err := p.Gate.Check(); err != nil {
+		if err := p.Gate.Wait(r.Context()); err != nil {
 			ev.Outcome, ev.Error = "blocked", err.Error()
 			apiError(w, http.StatusServiceUnavailable, "overloaded_error", err.Error())
 			return
@@ -94,27 +101,37 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request, agent string) 
 		w.Header().Set("X-Ithildin-Mask-Ms", fmt.Sprintf("%.2f", float64(time.Since(t0).Microseconds())/1000))
 	}
 
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, strings.TrimRight(p.Upstream, "/")+r.URL.RequestURI(), bytes.NewReader(body))
-	if err != nil {
+	newReq := func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, strings.TrimRight(p.Upstream, "/")+r.URL.RequestURI(), bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		for k, vs := range r.Header {
+			if hopHeaders[http.CanonicalHeaderKey(k)] {
+				continue
+			}
+			for _, v := range vs {
+				req.Header.Add(k, v)
+			}
+		}
+		req.Header.Set("Accept-Encoding", "identity")
+		req.ContentLength = int64(len(body))
+		return req, nil
+	}
+	if _, err := newReq(); err != nil {
 		ev.Outcome, ev.Error = "error", err.Error()
 		apiError(w, http.StatusBadGateway, "api_error", "bad upstream request")
 		return
 	}
-	for k, vs := range r.Header {
-		if hopHeaders[http.CanonicalHeaderKey(k)] {
-			continue
-		}
-		for _, v := range vs {
-			req.Header.Add(k, v)
-		}
-	}
-	req.Header.Set("Accept-Encoding", "identity")
-	req.ContentLength = int64(len(body))
 	client := p.Client
 	if client == nil {
 		client = &http.Client{Timeout: 0}
 	}
-	resp, err := client.Do(req)
+	var wait time.Duration
+	if p.WaitNetwork != nil {
+		wait = p.WaitNetwork()
+	}
+	resp, err := doWaiting(r.Context(), client, newReq, wait)
 	if err != nil {
 		ev.Outcome, ev.Error = "error", err.Error()
 		apiError(w, http.StatusBadGateway, "api_error", "upstream unreachable: "+err.Error())
@@ -469,4 +486,39 @@ func rewriteEvent(m *mask.Masker, blocks map[int]*sseBlock, event, eventLine, da
 	delta[field] = b.stream.Write(s)
 	out := map[string]any{"type": d.Type, "index": d.Index, "delta": delta}
 	return eventLine + "data: " + string(encode(out)) + "\n"
+}
+
+// unreachable reports whether err means the request never reached the
+// upstream (DNS, refused or unroutable connection), so resending is safe.
+func unreachable(err error) bool {
+	var dns *net.DNSError
+	if errors.As(err, &dns) {
+		return true
+	}
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}
+
+// doWaiting sends a request; while the upstream is unreachable it retries
+// with backoff for up to wait, so a dropped network or tunnel looks like a
+// slow answer rather than an error.
+func doWaiting(ctx context.Context, c *http.Client, newReq func() (*http.Request, error), wait time.Duration) (*http.Response, error) {
+	deadline := time.Now().Add(wait)
+	pause := 250 * time.Millisecond
+	for {
+		req, err := newReq()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := c.Do(req)
+		if err == nil || !unreachable(err) || time.Now().Add(pause).After(deadline) {
+			return resp, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(pause):
+		}
+		pause = min(pause*2, 5*time.Second)
+	}
 }

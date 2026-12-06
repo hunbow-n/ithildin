@@ -99,7 +99,11 @@ func cmdStatus() error {
 		fmt.Println("Tunlock   not installed")
 	}
 	if g, _ := b["gate_error"].(string); g != "" {
-		fmt.Printf("          BLOCKED: %s\n", g)
+		if b["tunlock_gate"] == "block" {
+			fmt.Printf("          REFUSED: %s\n", g)
+		} else {
+			fmt.Printf("          WAITING: %s\n", g)
+		}
 	}
 	m, _ := b["mask"].(map[string]any)
 	fmt.Printf("Masking   enabled=%v  known values=%v  demask secrets=%v\n", m["enabled"], b["mask_entries"], m["demask_secrets"])

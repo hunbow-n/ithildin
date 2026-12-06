@@ -30,7 +30,7 @@ final class Store: ObservableObject {
     enum Health { case offline, ok, blocked, attention }
     var health: Health {
         guard online, let box = status?.box else { return .offline }
-        if !box.gateError.isEmpty { return .blocked }
+        if !box.gateError.isEmpty { return box.tunlockGate == "block" ? .blocked : .attention }
         if !pending.isEmpty || !drafts.isEmpty { return .attention }
         return .ok
     }

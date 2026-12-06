@@ -647,12 +647,13 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Card(title: "Tunlock") {
-                Picker(T("Hold traffic", "Задерживать трафик"), selection: bind(s, \.tunlockGate)) {
-                    Text(T("While Tunlock is on but the exit is not verified", "Пока Tunlock включён, но выход не подтверждён")).tag("when-protected")
-                    Text(T("Never", "Никогда")).tag("off")
+                Picker(T("When the exit is not verified", "Когда выход не подтверждён"), selection: bind(s, \.tunlockGate)) {
+                    Text(T("Wait for Tunlock", "Ждать Tunlock")).tag("wait")
+                    Text(T("Refuse at once", "Сразу отказывать")).tag("block")
+                    Text(T("Ignore Tunlock", "Не учитывать Tunlock")).tag("off")
                 }
-                Text(T("Ithildin only reads Tunlock's status. It never turns Tunlock on or off.",
-                       "Ithildin только читает состояние Tunlock и никогда его не включает и не выключает."))
+                Text(T("“Wait” holds agent requests until Tunlock confirms the exit (up to 3 minutes), so agents see a pause, not an error. Without Tunlock, model requests wait out a lost network the same way. Ithildin only reads Tunlock's status and never turns it on or off.",
+                       "«Ждать» задерживает запросы агентов, пока Tunlock не подтвердит выход (до 3 минут): агент видит паузу, а не ошибку. Без Tunlock запросы к модели так же пережидают пропавшую сеть. Ithildin только читает состояние Tunlock и никогда его не включает и не выключает."))
                     .font(.caption).foregroundStyle(.secondary)
             }
             Card(title: T("Service", "Служба")) {

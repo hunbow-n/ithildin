@@ -73,9 +73,10 @@ type Settings struct {
 	// Upstream is the model API the proxy forwards to.
 	Upstream string       `json:"upstream"`
 	Mask     MaskSettings `json:"mask"`
-	// TunlockGate: "when-protected" blocks outbound traffic while Tunlock
-	// is in protected mode but its exit is not verified; "off" ignores
-	// Tunlock.
+	// TunlockGate: while Tunlock is in protected mode but its exit is not
+	// verified, "wait" holds outbound calls until it is (and, without
+	// Tunlock, model calls wait out a network outage); "block" refuses them
+	// at once; "off" ignores Tunlock. Legacy "when-protected" means "wait".
 	TunlockGate string `json:"tunlock_gate"`
 	// Integrations: agents the user turned on; each gets MCP, masking
 	// (where the agent allows it) and the chat archive.
@@ -110,7 +111,7 @@ func defaultState() *State {
 			Listen:      "127.0.0.1:47390",
 			Upstream:    "https://api.anthropic.com",
 			Mask:        MaskSettings{Enabled: true},
-			TunlockGate: "when-protected",
+			TunlockGate: "wait",
 		},
 	}
 }

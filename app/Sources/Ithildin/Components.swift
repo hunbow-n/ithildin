@@ -108,9 +108,12 @@ struct TunlockBadge: View {
             let t = box.tunlock
             if !t.installed {
                 Label(T("Tunlock not installed", "Tunlock не установлен"), systemImage: "network").foregroundStyle(.secondary)
-            } else if !box.gateError.isEmpty {
-                Label(T("Exit not verified: traffic held", "Выход не подтверждён: трафик задержан"), systemImage: "lock.trianglebadge.exclamationmark")
+            } else if !box.gateError.isEmpty && box.tunlockGate == "block" {
+                Label(T("Exit not verified: traffic refused", "Выход не подтверждён: трафик не уходит"), systemImage: "lock.trianglebadge.exclamationmark")
                     .foregroundStyle(.red)
+            } else if !box.gateError.isEmpty {
+                Label(T("Waiting for Tunlock to verify the exit", "Жду, пока Tunlock подтвердит выход"), systemImage: "hourglass")
+                    .foregroundStyle(.orange)
             } else if t.verified {
                 Label(T("Tunnel verified", "Туннель подтверждён") + " · \(t.egressCountry ?? "") \(t.egressIp ?? "")", systemImage: "lock.shield")
                     .foregroundStyle(.green)

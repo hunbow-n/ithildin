@@ -92,6 +92,12 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 	if l := os.Getenv("ITHIL_LISTEN"); l != "" {
 		_ = store.Update(func(st *vault.State) error { st.Settings.Listen = l; return nil })
 	}
+	if st := store.Snapshot(); st.Settings.TunlockGate != tunlock.NormPolicy(st.Settings.TunlockGate) {
+		_ = store.Update(func(st *vault.State) error {
+			st.Settings.TunlockGate = tunlock.NormPolicy(st.Settings.TunlockGate)
+			return nil
+		})
+	}
 	st := store.Snapshot()
 	d := &Daemon{Dir: dir, Store: store, Audit: audit, admin: admin, start: time.Now(),
 		Tunlock: tunlock.NewReader(st.Settings.TunlockGate)}
@@ -124,8 +130,14 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 		Masker:   func() *mask.Masker { return d.masker.Load() },
 		Enabled:  func() bool { return d.Store.Snapshot().Settings.Mask.Enabled },
 		Gate:     d.Tunlock,
-		Audit:    audit,
-		DumpDir:  os.Getenv("ITHIL_DUMP_DIR"),
+		WaitNetwork: func() time.Duration {
+			if d.Tunlock.Waits() {
+				return d.Tunlock.Limit()
+			}
+			return 0
+		},
+		Audit:   audit,
+		DumpDir: os.Getenv("ITHIL_DUMP_DIR"),
 	}
 	return d, nil
 }

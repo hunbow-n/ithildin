@@ -31,9 +31,11 @@ type Builtin interface {
 	Call(ctx context.Context, agent vault.Agent, tool string, args json.RawMessage) (*mcp.CallToolResult, error)
 }
 
-// Gate decides whether outbound calls may go out right now.
+// Gate decides whether outbound calls may go out. Wait may hold the
+// caller until they can (or refuse at once, depending on the policy).
 type Gate interface {
 	Check() error
+	Wait(ctx context.Context) error
 }
 
 // Upstream is the live state of one configured server.
@@ -416,7 +418,7 @@ func (h *Hub) callBuiltin(ctx context.Context, agent vault.Agent, b Builtin, too
 		}
 	}
 	if g, ok := b.(interface{ Outbound() bool }); ok && g.Outbound() && h.Gate != nil {
-		if err := h.Gate.Check(); err != nil {
+		if err := h.Gate.Wait(ctx); err != nil {
 			h.Audit.Add(Event{Kind: "tool", Agent: agent.Name, Server: b.Name(), Tool: tool, Outcome: "blocked", Error: err.Error()})
 			return errResult(err.Error()), nil
 		}
@@ -443,7 +445,7 @@ func localURL(u string) bool {
 func (h *Hub) callUpstream(ctx context.Context, agent vault.Agent, cfg vault.Server, t *mcp.Tool, args json.RawMessage) (*mcp.CallToolResult, error) {
 	start := time.Now()
 	if h.Gate != nil && !(cfg.Kind == "http" && localURL(cfg.URL)) {
-		if err := h.Gate.Check(); err != nil {
+		if err := h.Gate.Wait(ctx); err != nil {
 			h.Audit.Add(Event{Kind: "tool", Agent: agent.Name, Server: cfg.Name, Tool: t.Name, Outcome: "blocked", Error: err.Error()})
 			return errResult(err.Error()), nil
 		}

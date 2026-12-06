@@ -1,13 +1,16 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hunbow-n/ithildin/internal/mask"
 )
@@ -185,7 +188,8 @@ func TestProxyFailsClosedOnBadJSON(t *testing.T) {
 
 type blockGate struct{}
 
-func (blockGate) Check() error { return fmt.Errorf("exit not verified") }
+func (blockGate) Check() error               { return fmt.Errorf("exit not verified") }
+func (blockGate) Wait(context.Context) error { return fmt.Errorf("exit not verified") }
 
 func TestProxyGate(t *testing.T) {
 	called := false
@@ -197,6 +201,48 @@ func TestProxyGate(t *testing.T) {
 	p.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(reqBody())), "t")
 	if called || rec.Code != 503 {
 		t.Fatalf("forwarded=%v code=%d", called, rec.Code)
+	}
+}
+
+// Without Tunlock, an unreachable model API (network down) is waited out:
+// the request goes through once the upstream comes back.
+func TestProxyWaitsForNetwork(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close() // nothing listens: connections are refused
+	go func() {
+		time.Sleep(800 * time.Millisecond)
+		l2, err := net.Listen("tcp", addr)
+		if err != nil {
+			return
+		}
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"type":"message","content":[{"type":"text","text":"ok"}]}`)
+		})}
+		t.Cleanup(func() { srv.Close() })
+		srv.Serve(l2)
+	}()
+	m := mask.New(mask.NewTable(), mask.Options{})
+	p := &Proxy{Upstream: "http://" + addr, Masker: func() *mask.Masker { return m }, Enabled: func() bool { return true },
+		WaitNetwork: func() time.Duration { return 10 * time.Second }}
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(reqBody())), "t")
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+
+	// With waiting off it fails at once.
+	p.WaitNetwork = nil
+	p.Upstream = "http://127.0.0.1:1"
+	rec = httptest.NewRecorder()
+	start := time.Now()
+	p.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(reqBody())), "t")
+	if rec.Code != 502 || time.Since(start) > time.Second {
+		t.Fatalf("code=%d after %s", rec.Code, time.Since(start))
 	}
 }
 

@@ -14,7 +14,7 @@ Named after the moon-letters on the Doors of Durin: writing only the right eyes 
 - **Masking proxy.** `ithil run claude` routes Claude Code's model traffic through Ithildin. Names, phones, emails, passports, INN, SNILS, cards and keys become placeholders such as `{{PERSON_1}}`; answers and tool calls get the real values back on your Mac. Rule-based, about 1.5 ms per 100 KB uncached, sub-millisecond for re-sent history.
 - **Per-agent switch.** Turn an agent on (Claude Code, Codex, Qwen, Cursor) and it gets everything: every MCP server and key, masking of its model traffic where the agent allows it, and the chat archive. Ithildin checks the setup every minute and repairs it; turning the agent off restores its config. Agents are told to look up how you did a task before (`chats__search`) when they start one.
 - **Chat archive.** Every Claude Code, Codex and Qwen conversation is imported into one encrypted archive, grouped by project, and kept even after the agent deletes it. Search it from the app, the CLI or any agent over MCP (`chats__search`): Russian and English word forms match, a half-remembered query still finds the thread, and each result comes with the command that resumes it.
-- **Tunlock aware.** If [Tunlock](https://github.com/hunbow-n/tunlock) is in protected mode but its exit is not verified, Ithildin holds outbound traffic. It only reads Tunlock's status.
+- **Tunlock aware.** If [Tunlock](https://github.com/hunbow-n/tunlock) is in protected mode but its exit is not verified, Ithildin holds agent requests until it is (up to 3 minutes), so agents see a pause, not an error; without Tunlock, model requests wait out a lost network the same way. Settings can switch this to refusing at once or ignoring Tunlock. It only reads Tunlock's status.
 
 ## Quick start
 
@@ -48,7 +48,7 @@ Secret values are read from stdin or a hidden prompt, never from argv.
 | Agent leaks a key to the model | Vault values and key formats are masked in model requests |
 | Prompt injection sends data or messages | Write tools wait for approval; secrets are not restored into tool calls by default |
 | Personal data sent to a foreign model | Masked before it leaves the Mac, restored in the answer |
-| Tunnel drops | With Tunlock protected but unverified, outbound calls are held |
+| Tunnel drops | With Tunlock protected but unverified, outbound calls wait until the exit is verified |
 | Stolen agent token | Scoped, expiring, revocable; works only on loopback |
 
 Not covered: a compromised Mac user account, MCP servers that misuse the keys you give them, and meaning-level secrets (a salary, a job search) that are not personal-data formats.
