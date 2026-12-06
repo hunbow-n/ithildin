@@ -286,8 +286,19 @@ func (d *Daemon) Handler() http.Handler {
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		a, _ := r.Context().Value(ctxKey{}).(vault.Agent)
 		return d.Hub.ServerFor(a)
-	}, &mcp.StreamableHTTPOptions{})
-	mux.Handle("/mcp", d.agentAuth(mcpHandler))
+	}, &mcp.StreamableHTTPOptions{
+		// Stateless: no session survives in the daemon, so agents keep
+		// working across daemon restarts and every request sees the
+		// servers that are connected now.
+		Stateless: true,
+	})
+	settled := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Right after a restart, let servers finish connecting so the
+		// agent does not get a short tool list.
+		d.Hub.Settle(r.Context(), 15*time.Second)
+		mcpHandler.ServeHTTP(w, r)
+	})
+	mux.Handle("/mcp", d.agentAuth(settled))
 	mux.HandleFunc("/anthropic/{token}/", func(w http.ResponseWriter, r *http.Request) {
 		a, err := d.Store.Authenticate(r.PathValue("token"))
 		if err != nil || !(a.Allows("proxy", "") || a.Allows("*", "")) {

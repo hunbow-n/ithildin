@@ -244,7 +244,9 @@ type Redactor func(string) string
 func (s *Store) Put(ctx context.Context, t *Thread, projectKey, projectName string, redact Redactor) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.dropCache(0)
+	var tid int64
+	// The thread's cached chunks are stale once it is rewritten.
+	defer func() { s.dropCache(tid) }()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -254,7 +256,6 @@ func (s *Store) Put(ctx context.Context, t *Thread, projectKey, projectName stri
 	if err != nil {
 		return err
 	}
-	var tid int64
 	err = tx.QueryRow(`SELECT id FROM threads WHERE source=? AND source_id=?`, t.Source, t.SourceID).Scan(&tid)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):

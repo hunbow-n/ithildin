@@ -166,3 +166,30 @@ func TestProjectHomeRoot(t *testing.T) {
 		}
 	}
 }
+
+// A thread that grows between reads (a live chat) must read back whole:
+// re-importing it invalidates its cached chunks.
+func TestRereadAfterGrowth(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := context.Background()
+	th := thread("claude", "live", "Live", Message{Role: "user", Text: "первое"})
+	if err := s.Put(ctx, th, th.Cwd, "work", nil); err != nil {
+		t.Fatal(err)
+	}
+	found, err := s.FindThread(ctx, "claude:live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tid := found.ID
+	if _, err := s.Messages(ctx, tid, MessagesOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	th = thread("claude", "live", "Live", Message{Role: "user", Text: "первое"}, Message{Role: "assistant", Text: "второе, длиннее первого"})
+	if err := s.Put(ctx, th, th.Cwd, "work", nil); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := s.Messages(ctx, tid, MessagesOpts{})
+	if err != nil || len(msgs) != 2 || msgs[1].Text != "второе, длиннее первого" {
+		t.Fatalf("msgs=%v err=%v", msgs, err)
+	}
+}

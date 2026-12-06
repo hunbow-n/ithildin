@@ -330,6 +330,30 @@ func NeedsApproval(cfg vault.Server, t *mcp.Tool) bool {
 }
 
 // ServerFor builds the MCP server an agent sees.
+// Settle waits, up to max, while any server is still connecting.
+func (h *Hub) Settle(ctx context.Context, max time.Duration) {
+	deadline := time.Now().Add(max)
+	for time.Now().Before(deadline) {
+		h.mu.RLock()
+		busy := false
+		for _, u := range h.ups {
+			if u.State == "connecting" {
+				busy = true
+				break
+			}
+		}
+		h.mu.RUnlock()
+		if !busy {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
 func (h *Hub) ServerFor(agent vault.Agent) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "ithildin", Title: "Ithildin", Version: Version}, &mcp.ServerOptions{
 		Instructions: "Ithildin: one endpoint for the user's integrations. Tool names are <server>__<tool>. " +
