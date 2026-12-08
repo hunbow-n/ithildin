@@ -130,6 +130,7 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 		for _, s := range d.Store.Snapshot().Servers {
 			v := live[s.Name]
 			s.Env, s.Headers = redact(s.Env), redact(s.Headers)
+			s.Approval = s.ApprovalMode()
 			v.Server = s
 			out = append(out, v)
 		}
@@ -195,10 +196,44 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 		changed()
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
+	// Approval mode of one server: "none" (default) never asks, "writes" asks
+	// before tools that change state, "all" before every call.
+	h("POST /api/servers/{name}/approval", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Mode string `json:"mode"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		if !vault.ValidApproval(in.Mode) {
+			fail(w, 400, fmt.Errorf("approval mode must be writes, all or none, got %q", in.Mode))
+			return
+		}
+		name := r.PathValue("name")
+		err := d.Store.Update(func(st *vault.State) error {
+			for i := range st.Servers {
+				if st.Servers[i].Name == name {
+					st.Servers[i].Approval = in.Mode
+					if in.Mode == vault.DefaultApproval {
+						st.Servers[i].Approval = ""
+					}
+					return nil
+				}
+			}
+			return fmt.Errorf("no server %q", name)
+		})
+		if err != nil {
+			fail(w, 404, err)
+			return
+		}
+		changed()
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
 	h("POST /api/servers/{name}/{action}", func(w http.ResponseWriter, r *http.Request) {
 		name, action := r.PathValue("name"), r.PathValue("action")
 		if action == "reconnect" {
-			d.Hub.Reconnect(r.Context(), name)
+			d.Hub.Reconnect(name)
 			writeJSON(w, 200, map[string]bool{"ok": true})
 			return
 		}
@@ -369,6 +404,8 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 		writeJSON(w, 200, it)
 	})
 
+	d.registerClaudeProfiles(h)
+
 	// Chat archive.
 	chatsOn := func(w http.ResponseWriter) bool {
 		if d.Chats == nil {
@@ -390,7 +427,7 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 		if !chatsOn(w) {
 			return
 		}
-		ps, err := d.Chats.Projects(r.Context())
+		ps, err := d.Chats.ProjectsOf(r.Context(), r.URL.Query().Get("source"))
 		if err != nil {
 			fail(w, 500, err)
 			return

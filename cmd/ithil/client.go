@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -52,6 +53,10 @@ func (c *client) do(method, path string, in, out any) error {
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return fmt.Errorf("the daemon at %s did not answer %s %s in %s", c.base, method, path, c.http.Timeout)
+		}
 		return fmt.Errorf("daemon not reachable at %s: start it with `ithil serve` or `ithil install`", c.base)
 	}
 	defer resp.Body.Close()

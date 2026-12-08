@@ -116,6 +116,9 @@ struct OverviewView: View {
                 Metric(value: "\(store.agents.count)", label: T("agents", "агентов"))
             }
         }
+        Card(title: T("Chat archive", "Архив чатов")) {
+            ChatImportButton()
+        }
         Card(title: T("Protection", "Защита")) {
             TunlockBadge(box: box)
             if let m = box?.mask {
@@ -263,16 +266,29 @@ struct ServersView: View {
 
     @ViewBuilder private func controls(_ s: ServerInfo) -> some View {
         HStack(spacing: 6) {
+            if s.draft != true {
+                Picker(T("Ask", "Спрашивать"), selection: Binding(
+                    get: { s.approval?.isEmpty == false ? s.approval! : "none" },
+                    set: { mode in store.act { try await API.shared.send("POST", "/api/servers/\(API.segment(s.name))/approval", body: ["mode": mode]) } }
+                )) {
+                    Text(T("Before changes", "Перед изменениями")).tag("writes")
+                    Text(T("Before every call", "Перед каждым вызовом")).tag("all")
+                    Text(T("Never", "Никогда")).tag("none")
+                }
+                .pickerStyle(.menu)
+                .fixedSize()
+                .help(T("When this server's tools wait for your approval", "Когда инструменты этого сервера ждут вашего подтверждения"))
+            }
             if s.draft == true {
-                Button(T("Confirm", "Подтвердить")) { store.act { try await API.shared.send("POST", "/api/servers/\(s.name)/confirm") } }
+                Button(T("Confirm", "Подтвердить")) { store.act { try await API.shared.send("POST", "/api/servers/\(API.segment(s.name))/confirm") } }
                     .buttonStyle(.borderedProminent)
             } else if s.enabled == true {
-                Button(T("Reconnect", "Переподключить")) { store.act { try await API.shared.send("POST", "/api/servers/\(s.name)/reconnect") } }
-                Button(T("Turn off", "Выключить")) { store.act { try await API.shared.send("POST", "/api/servers/\(s.name)/disable") } }
+                Button(T("Reconnect", "Переподключить")) { store.act { try await API.shared.send("POST", "/api/servers/\(API.segment(s.name))/reconnect") } }
+                Button(T("Turn off", "Выключить")) { store.act { try await API.shared.send("POST", "/api/servers/\(API.segment(s.name))/disable") } }
             } else {
-                Button(T("Turn on", "Включить")) { store.act { try await API.shared.send("POST", "/api/servers/\(s.name)/enable") } }
+                Button(T("Turn on", "Включить")) { store.act { try await API.shared.send("POST", "/api/servers/\(API.segment(s.name))/enable") } }
             }
-            Button(role: .destructive) { store.act { try await API.shared.send("DELETE", "/api/servers/\(s.name)") } } label: {
+            Button(role: .destructive) { store.act { try await API.shared.send("DELETE", "/api/servers/\(API.segment(s.name))") } } label: {
                 Image(systemName: "trash")
             }
         }
@@ -371,7 +387,7 @@ struct SecretsView: View {
                     Spacer()
                     if let u = s.updated { Text(u.short).font(.caption).foregroundStyle(.tertiary) }
                     Button(role: .destructive) {
-                        store.act { try await API.shared.send("DELETE", "/api/secrets/\(s.name)") }
+                        store.act { try await API.shared.send("DELETE", "/api/secrets/\(API.segment(s.name))") }
                     } label: { Image(systemName: "trash") }
                     .buttonStyle(.borderless)
                 }
@@ -646,6 +662,7 @@ struct SettingsView: View {
                        "«Напрямую» выключает маскирование при штатной остановке Ithildin и включает при запуске. После сбоя агенты ждут, пока launchd перезапустит службу (секунды)."))
                     .font(.caption).foregroundStyle(.secondary)
             }
+            ClaudeProfilesView()
             Card(title: "Tunlock") {
                 Picker(T("When the exit is not verified", "Когда выход не подтверждён"), selection: bind(s, \.tunlockGate)) {
                     Text(T("Wait for Tunlock", "Ждать Tunlock")).tag("wait")

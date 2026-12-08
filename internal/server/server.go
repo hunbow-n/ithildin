@@ -46,8 +46,9 @@ type Daemon struct {
 	admin        string
 	start        time.Time
 
-	saveMu    sync.Mutex
-	saveTimer *time.Timer
+	claudeIntegrationMu sync.Mutex
+	saveMu              sync.Mutex
+	saveTimer           *time.Timer
 }
 
 // Info is written to daemon.json so the CLI and the app can find the
@@ -122,7 +123,7 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 			home = h
 		}
 		d.Chats = cs
-		d.Sync = &chats.Syncer{Store: cs, Home: home, Redact: d.redactSecrets}
+		d.Sync = &chats.Syncer{Store: cs, Home: home, Redact: d.redactSecrets, ClaudeProfilesDir: vault.ClaudeProfilesDir(dir)}
 		d.Hub.AddBuiltin(&builtin.Chats{Store: cs, Sync: d.Sync, Redact: d.redactSecrets})
 	}
 	d.Proxy = &proxy.Proxy{

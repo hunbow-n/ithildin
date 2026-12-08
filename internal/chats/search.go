@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -292,10 +294,10 @@ func (s *Store) thread(ctx context.Context, id int64) (Thread, error) {
 	var sub int
 	var proj sql.NullString
 	err := s.db.QueryRowContext(ctx, `SELECT t.id, t.source, t.source_id, t.title, t.cwd, t.branch, t.model, t.parent, t.subagent,
-		t.created_ms, t.updated_ms, t.messages, coalesce(t.project_id,0), p.name
+		t.created_ms, t.updated_ms, t.messages, coalesce(t.project_id,0), p.name, t.source_path
 		FROM threads t LEFT JOIN projects p ON p.id=t.project_id WHERE t.id=?`, id).
 		Scan(&t.ID, &t.Source, &t.SourceID, &t.Title, &t.Cwd, &t.Branch, &t.Model, &t.Parent, &sub,
-			&t.Created, &t.Updated, &t.Messages, &t.ProjectID, &proj)
+			&t.Created, &t.Updated, &t.Messages, &t.ProjectID, &proj, &t.SourcePath)
 	t.Subagent = sub == 1
 	t.Project = proj.String
 	return t, err
@@ -395,9 +397,15 @@ type Project struct {
 
 // Projects lists projects with thread counts, most recently active first.
 func (s *Store) Projects(ctx context.Context) ([]Project, error) {
+	return s.ProjectsOf(ctx, "")
+}
+
+// ProjectsOf is Projects counting only one agent's threads ("" for all);
+// projects without such threads are left out.
+func (s *Store) ProjectsOf(ctx context.Context, source string) ([]Project, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT p.id, p.name, p.key, count(t.id), coalesce(max(t.updated_ms),0)
-		FROM projects p JOIN threads t ON t.project_id=p.id AND t.subagent=0
-		GROUP BY p.id ORDER BY max(t.updated_ms) DESC`)
+		FROM projects p JOIN threads t ON t.project_id=p.id AND t.subagent=0 AND (?='' OR t.source=?)
+		GROUP BY p.id ORDER BY max(t.updated_ms) DESC, p.id`, source, source)
 	if err != nil {
 		return nil, err
 	}
@@ -428,7 +436,7 @@ func (s *Store) Threads(ctx context.Context, projectID int64, source string, lim
 		q += ` AND source=?`
 		args = append(args, source)
 	}
-	q += ` ORDER BY updated_ms DESC LIMIT ?`
+	q += ` ORDER BY updated_ms DESC, id DESC LIMIT ?`
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -459,7 +467,18 @@ func ResumeCommand(t Thread) string {
 	}
 	switch t.Source {
 	case "claude":
-		return cd + "claude --resume " + t.SourceID
+		if info, err := os.Stat(t.SourcePath); err != nil || !info.Mode().IsRegular() {
+			return ""
+		}
+		dir := filepath.Dir(filepath.Dir(filepath.Dir(t.SourcePath)))
+		if filepath.Base(dir) == "config" && filepath.Base(filepath.Dir(filepath.Dir(dir))) == "claude-profiles" {
+			return cd + "ithil claude use " + shellQuote(filepath.Base(filepath.Dir(dir))) + " -- --resume " + shellQuote(t.SourceID)
+		}
+		id := t.SourceID
+		if id == "" || strings.Trim(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != "" {
+			id = shellQuote(id)
+		}
+		return cd + "claude --resume " + id
 	case "codex":
 		return cd + "codex resume " + t.SourceID
 	case "qwen":

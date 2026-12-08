@@ -62,7 +62,7 @@ func TestClaudeMaskingEnvRoundTrip(t *testing.T) {
 	e := home(t)
 	p := e.path(".claude", "settings.json")
 	write(t, p, `{"theme":"dark","env":{"FOO":"1"},"permissions":{"allow":["Bash(ls)"]}}`)
-	c := &claude{e}
+	c := &claude{e: e}
 	base := "http://127.0.0.1:47390/anthropic/" + tok
 	if err := c.EnableMasking(base); err != nil {
 		t.Fatal(err)
@@ -116,7 +116,7 @@ func TestStatusReadsClaudeJSON(t *testing.T) {
 	e := home(t)
 	write(t, e.path(".claude.json"), `{"mcpServers":{"ithildin":{"type":"http","url":"http://127.0.0.1:47390/mcp","headers":{"Authorization":"Bearer `+tok+`"}}}}`)
 	_ = os.MkdirAll(e.path(".claude"), 0o700)
-	st := (&claude{e}).Status()
+	st := (&claude{e: e}).Status()
 	if !st.Installed || !st.MCP || st.MCPToken != tok || !st.CanMask {
 		t.Fatalf("%+v", st)
 	}

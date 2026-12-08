@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/hunbow-n/ithildin/internal/vault"
@@ -50,7 +51,27 @@ type Upstream struct {
 
 	cfg     vault.Server
 	session *mcp.ClientSession
+	stop    func() // kills a stdio server's whole process group
 	tools   []*mcp.Tool
+	pending bool // queued by Reconnect, not yet picked up by Sync
+}
+
+// close ends the session and kills any processes the server left behind
+// (npx starts the real server as a child that outlives npx itself).
+func (u *Upstream) close() {
+	if u.session != nil {
+		_ = u.session.Close()
+	}
+	if u.stop != nil {
+		u.stop()
+	}
+	u.session, u.stop = nil, nil
+}
+
+func closeAll(list []*Upstream) {
+	for _, u := range list {
+		u.close()
+	}
 }
 
 // Hub owns upstream sessions.
@@ -92,18 +113,24 @@ func (h *Hub) Sync(ctx context.Context) {
 		want[s.Name] = s
 	}
 	h.mu.Lock()
+	var stale []*Upstream
 	for name, u := range h.ups {
 		cfg, ok := want[name]
 		if !ok || !sameConfig(cfg, u.cfg) {
-			if u.session != nil {
-				_ = u.session.Close()
-			}
+			stale = append(stale, u)
 			delete(h.ups, name)
+			continue
 		}
+		// Approval settings change without reconnecting the server.
+		u.cfg = cfg
 	}
 	var todo []*Upstream
 	for _, cfg := range st.Servers {
-		if _, ok := h.ups[cfg.Name]; ok {
+		if u, ok := h.ups[cfg.Name]; ok {
+			if u.pending {
+				u.pending = false
+				todo = append(todo, u)
+			}
 			continue
 		}
 		u := &Upstream{Name: cfg.Name, Kind: cfg.Kind, cfg: cfg, Since: time.Now().UTC()}
@@ -119,6 +146,7 @@ func (h *Hub) Sync(ctx context.Context) {
 		h.ups[cfg.Name] = u
 	}
 	h.mu.Unlock()
+	closeAll(stale)
 
 	var wg sync.WaitGroup
 	for _, u := range todo {
@@ -127,16 +155,23 @@ func (h *Hub) Sync(ctx context.Context) {
 			defer wg.Done()
 			cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 			defer cancel()
-			sess, tools, err := h.connect(cctx, u.cfg)
+			sess, stop, tools, err := h.connect(cctx, u.cfg)
 			h.mu.Lock()
 			defer h.mu.Unlock()
+			if h.ups[u.Name] != u {
+				// Removed or reconnected while connecting: nobody owns this session.
+				if err == nil {
+					go (&Upstream{session: sess, stop: stop}).close()
+				}
+				return
+			}
 			u.Since = time.Now().UTC()
 			if err != nil {
 				u.State, u.Error = "error", err.Error()
 				h.Audit.Add(Event{Kind: "system", Server: u.Name, Outcome: "error", Error: err.Error()})
 				return
 			}
-			u.session, u.tools, u.State, u.Error = sess, tools, "ready", ""
+			u.session, u.stop, u.tools, u.State, u.Error = sess, stop, tools, "ready", ""
 			u.Tools = len(tools)
 			u.ToolNames = nil
 			for _, t := range tools {
@@ -147,34 +182,59 @@ func (h *Hub) Sync(ctx context.Context) {
 	wg.Wait()
 }
 
+// sameConfig reports whether two configs open the same connection; approval
+// settings and the note do not need a reconnect.
 func sameConfig(a, b vault.Server) bool {
+	a.Approval, a.WriteTools, a.ReadTools, a.Note = "", nil, nil, ""
+	b.Approval, b.WriteTools, b.ReadTools, b.Note = "", nil, nil, ""
 	x, _ := json.Marshal(a)
 	y, _ := json.Marshal(b)
 	return string(x) == string(y)
 }
 
-// Reconnect drops and re-opens one server.
-func (h *Hub) Reconnect(ctx context.Context, name string) {
-	h.mu.Lock()
-	if u, ok := h.ups[name]; ok {
-		if u.session != nil {
-			_ = u.session.Close()
-		}
-		delete(h.ups, name)
+// Reconnect drops one server and re-opens it in the background, so the
+// caller is not held while a slow server (an OAuth sign-in) connects.
+// Status shows the new attempt as "connecting".
+func (h *Hub) Reconnect(name string) {
+	if old := h.requeue(name); old != nil {
+		go old.close()
 	}
-	h.mu.Unlock()
+	go h.Sync(context.Background())
+}
+
+// reconnectNow is Reconnect that waits for the new session.
+func (h *Hub) reconnectNow(ctx context.Context, name string) {
+	if old := h.requeue(name); old != nil {
+		old.close()
+	}
 	h.Sync(ctx)
+}
+
+// requeue swaps a server for a fresh entry that the next Sync connects,
+// and returns the old entry for the caller to close.
+func (h *Hub) requeue(name string) *Upstream {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	u, ok := h.ups[name]
+	if !ok {
+		return nil
+	}
+	delete(h.ups, name)
+	if u.State != "disabled" && u.State != "draft" {
+		h.ups[name] = &Upstream{Name: u.Name, Kind: u.Kind, cfg: u.cfg, State: "connecting", Since: time.Now().UTC(), pending: true}
+	}
+	return u
 }
 
 // Close ends all sessions.
 func (h *Hub) Close() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	list := make([]*Upstream, 0, len(h.ups))
 	for _, u := range h.ups {
-		if u.session != nil {
-			_ = u.session.Close()
-		}
+		list = append(list, u)
 	}
+	h.mu.Unlock()
+	closeAll(list)
 }
 
 // Status lists upstreams and builtins.
@@ -207,15 +267,16 @@ func childPath(command string) string {
 	return strings.Join(dirs, ":")
 }
 
-func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession, []*mcp.Tool, error) {
+func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession, func(), []*mcp.Tool, error) {
 	var transport mcp.Transport
+	var stop func()
 	switch cfg.Kind {
 	case "stdio":
 		args := make([]string, len(cfg.Args))
 		for i, a := range cfg.Args {
 			v, err := h.Store.Resolve(a)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			args[i] = v
 		}
@@ -227,7 +288,7 @@ func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession
 		for k, v := range cfg.Env {
 			rv, err := h.Store.Resolve(v)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			env = append(env, k+"="+rv)
 		}
@@ -237,13 +298,22 @@ func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession
 				cmd.Stderr = f
 			}
 		}
+		// Own process group: closing the session signals only the direct
+		// child, so `npx mcp-remote` would leave node running and holding
+		// its OAuth callback port.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		stop = func() {
+			if cmd.Process != nil {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+		}
 		transport = &mcp.CommandTransport{Command: cmd}
 	case "http":
 		headers := map[string]string{}
 		for k, v := range cfg.Headers {
 			rv, err := h.Store.Resolve(v)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			headers[k] = rv
 		}
@@ -253,22 +323,25 @@ func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession
 			MaxRetries: 1,
 		}
 	default:
-		return nil, nil, fmt.Errorf("unsupported server kind %q", cfg.Kind)
+		return nil, nil, nil, fmt.Errorf("unsupported server kind %q", cfg.Kind)
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "ithildin", Version: Version}, nil)
 	sess, err := client.Connect(ctx, transport, nil)
 	if err != nil {
-		return nil, nil, err
+		if stop != nil {
+			stop()
+		}
+		return nil, nil, nil, err
 	}
 	var tools []*mcp.Tool
 	for t, err := range sess.Tools(ctx, nil) {
 		if err != nil {
-			_ = sess.Close()
-			return nil, nil, err
+			(&Upstream{session: sess, stop: stop}).close()
+			return nil, nil, nil, err
 		}
 		tools = append(tools, t)
 	}
-	return sess, tools, nil
+	return sess, stop, tools, nil
 }
 
 type headerRT struct {
@@ -312,7 +385,7 @@ func NeedsApproval(cfg vault.Server, t *mcp.Tool) bool {
 			return true
 		}
 	}
-	switch cfg.Approval {
+	switch cfg.ApprovalMode() {
 	case "none":
 		return false
 	case "all":
@@ -432,6 +505,17 @@ func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool strin
 	return err
 }
 
+// liveConfig returns the server's current config: an agent session keeps the
+// config it was built with, but approval changes must apply at once.
+func (h *Hub) liveConfig(cfg vault.Server) vault.Server {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if u := h.ups[cfg.Name]; u != nil {
+		return u.cfg
+	}
+	return cfg
+}
+
 func ms(t time.Time) float64 { return float64(time.Since(t).Microseconds()) / 1000 }
 
 func (h *Hub) callBuiltin(ctx context.Context, agent vault.Agent, b Builtin, tool string, args json.RawMessage) (*mcp.CallToolResult, error) {
@@ -474,7 +558,7 @@ func (h *Hub) callUpstream(ctx context.Context, agent vault.Agent, cfg vault.Ser
 			return errResult(err.Error()), nil
 		}
 	}
-	if NeedsApproval(cfg, t) {
+	if NeedsApproval(h.liveConfig(cfg), t) {
 		if err := h.approve(ctx, agent, cfg.Name, t.Name, args); err != nil {
 			return errResult(err.Error()), nil
 		}
@@ -495,7 +579,7 @@ func (h *Hub) callUpstream(ctx context.Context, agent vault.Agent, cfg vault.Ser
 	}
 	res, err := sess.CallTool(ctx, params)
 	if err != nil && errors.Is(err, mcp.ErrConnectionClosed) {
-		h.Reconnect(context.WithoutCancel(ctx), cfg.Name)
+		h.reconnectNow(context.WithoutCancel(ctx), cfg.Name)
 		h.mu.RLock()
 		if u := h.ups[cfg.Name]; u != nil && u.session != nil {
 			sess = u.session

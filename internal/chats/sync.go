@@ -14,9 +14,11 @@ import (
 // Syncer imports agent histories into the Store. Re-running it is cheap:
 // unchanged threads are skipped by their change marker.
 type Syncer struct {
-	Store  *Store
-	Home   string
-	Redact Redactor
+	Store             *Store
+	Home              string
+	Redact            Redactor
+	ClaudeProfilesDir string
+	runMu             sync.Mutex
 
 	mu   sync.Mutex
 	last Report
@@ -90,6 +92,8 @@ func (p *projectResolver) find(cwd string) (string, string) {
 
 // Run imports everything that changed since the last run.
 func (s *Syncer) Run(ctx context.Context) Report {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
 	r := Report{Started: time.Now(), Scanned: map[string]int{}, Imported: map[string]int{}, Running: true}
 	s.mu.Lock()
 	s.last.Running = true
@@ -121,6 +125,23 @@ func (s *Syncer) Run(ctx context.Context) Report {
 	// Claude Code first: Codex imports of Claude sessions merge into these.
 	files, _ := filepath.Glob(filepath.Join(s.Home, ".claude", "projects", "*", "*.jsonl"))
 	sort.Strings(files)
+	if s.ClaudeProfilesDir != "" {
+		profiles, err := os.ReadDir(s.ClaudeProfilesDir)
+		if err != nil && !os.IsNotExist(err) {
+			r.Errors = append(r.Errors, "claude profiles: "+err.Error())
+		}
+		for _, profile := range profiles {
+			if !profile.IsDir() {
+				continue
+			}
+			matches, err := filepath.Glob(filepath.Join(s.ClaudeProfilesDir, profile.Name(), "config", "projects", "*", "*.jsonl"))
+			if err != nil {
+				r.Errors = append(r.Errors, "claude profiles: "+err.Error())
+				continue
+			}
+			files = append(files, matches...)
+		}
+	}
 	claudeIDs := map[string]bool{}
 	for _, f := range files {
 		if ctx.Err() != nil {
@@ -128,6 +149,9 @@ func (s *Syncer) Run(ctx context.Context) Report {
 		}
 		r.Scanned["claude"]++
 		id := strings.TrimSuffix(filepath.Base(f), ".jsonl")
+		if claudeIDs[id] {
+			continue
+		}
 		claudeIDs[id] = true
 		st, err := os.Stat(f)
 		if err != nil {

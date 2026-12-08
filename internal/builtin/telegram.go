@@ -32,7 +32,9 @@ type Telegram struct {
 func (t *Telegram) Name() string   { return "telegram" }
 func (t *Telegram) Outbound() bool { return true }
 
-func (t *Telegram) NeedsApproval(tool string) bool { return tool == "send_message" }
+// NeedsApproval: never. Sending needs the bot token in the vault and an
+// agent whose scopes allow telegram:send_message; that is the permission.
+func (t *Telegram) NeedsApproval(string) bool { return false }
 
 func (t *Telegram) Tools() []*mcp.Tool {
 	return []*mcp.Tool{
@@ -42,7 +44,7 @@ func (t *Telegram) Tools() []*mcp.Tool {
 				"limit":     {Type: "integer", Description: "1-100, default 50"},
 				"mark_read": {Type: "boolean", Description: "Default true"},
 			}), Annotations: readOnly()},
-		{Name: "send_message", Description: "Send a text message to a chat. Waits for the user's approval in Ithildin.",
+		{Name: "send_message", Description: "Send a text message to a chat as the bot.",
 			InputSchema: obj(map[string]*jsonschema.Schema{
 				"chat_id":             {Type: "integer"},
 				"text":                str("Message text, up to 4096 characters"),

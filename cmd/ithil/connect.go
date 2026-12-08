@@ -174,6 +174,10 @@ func cmdImport(args []string) error {
 			Env     map[string]string `json:"env"`
 			URL     string            `json:"url"`
 			Headers map[string]string `json:"headers"`
+			OAuth   struct {
+				ClientID     string `json:"clientId"`
+				CallbackPort int    `json:"callbackPort"`
+			} `json:"oauth"`
 		} `json:"mcpServers"`
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
@@ -226,6 +230,23 @@ func cmdImport(args []string) error {
 					secrets = append(secrets, secret{name, v})
 					srv.Headers[k] = "ref:" + name
 				}
+			} else if s.OAuth.ClientID != "" && s.OAuth.CallbackPort > 0 {
+				// A pre-registered OAuth client (servers without dynamic
+				// registration). Claude Code keeps its secret in the
+				// Keychain, so only the client id comes over; Claude Code
+				// redirects to http://localhost:PORT/callback.
+				ref := n + "/oauth-client"
+				redirect := fmt.Sprintf("http://localhost:%d/callback", s.OAuth.CallbackPort)
+				o, err := oauthServer(n, s.URL, redirect, ref)
+				if err != nil {
+					return err
+				}
+				info, _ := json.Marshal(oauthClientInfo{ClientID: s.OAuth.ClientID})
+				secrets = append(secrets, secret{ref, string(info)})
+				o.Enabled = false
+				o.Note = "Imported from Claude Code with OAuth client " + s.OAuth.ClientID + ". If the app has a client secret, save " +
+					`{"client_id":"…","client_secret":"…"} with ithil secret set ` + ref + ", then enable."
+				srv = o
 			} else if needsOAuth(s.URL) {
 				// OAuth servers sign in through mcp-remote, which opens a
 				// browser once. Imported disabled so nothing pops up.

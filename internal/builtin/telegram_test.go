@@ -81,7 +81,7 @@ func TestTelegramReadsAndSends(t *testing.T) {
 	if strings.Contains(resultText(r), token) {
 		t.Fatal("token in result")
 	}
-	if !tg.NeedsApproval("send_message") || tg.NeedsApproval("get_updates") {
-		t.Fatal("approval policy")
+	if tg.NeedsApproval("send_message") || tg.NeedsApproval("get_updates") {
+		t.Fatal("a configured bot must send without asking")
 	}
 }

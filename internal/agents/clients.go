@@ -3,26 +3,58 @@ package agents
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
 
 // --- Claude Code -------------------------------------------------------------
 
-type claude struct{ e Env }
+type claude struct {
+	e            Env
+	profile, dir string
+	// mcpOnly: the global config of a machine with per-account Claude.
+	mcpOnly bool
+}
 
-func (c *claude) Name() string  { return "claude" }
+// ClaudeProfile configures only Ithildin's entries in a Claude Code profile.
+func (e Env) ClaudeProfile(name, dir string) Agent {
+	return &claude{e: e, profile: name, dir: dir}
+}
+
+func (c *claude) Name() string {
+	if c.profile != "" {
+		return "ccp-" + c.profile
+	}
+	return "claude"
+}
 func (c *claude) Title() string { return "Claude Code" }
 func (c *claude) Installed() bool {
-	_, err := os.Stat(c.e.path(".claude"))
+	dir := c.dir
+	if dir == "" {
+		dir = c.e.path(".claude")
+	}
+	_, err := os.Stat(dir)
 	return err == nil || c.e.look("claude") != ""
 }
 
-func (c *claude) settings() string { return c.e.path(".claude", "settings.json") }
+func (c *claude) settings() string {
+	if c.dir != "" {
+		return filepath.Join(c.dir, "settings.json")
+	}
+	return c.e.path(".claude", "settings.json")
+}
+
+func (c *claude) mcpConfig() string {
+	if c.dir != "" {
+		return filepath.Join(c.dir, ".claude.json")
+	}
+	return c.e.path(".claude.json")
+}
 
 func (c *claude) Status() Status {
-	s := Status{Name: c.Name(), Title: c.Title(), Installed: c.Installed(), CanMask: true, Archive: true}
-	s.MCP, s.MCPToken = mcpEntryJSON(c.e.path(".claude.json"))
+	s := Status{Name: c.Name(), Title: c.Title(), Installed: c.Installed(), CanMask: !c.mcpOnly, Archive: true}
+	s.MCP, s.MCPToken = mcpEntryJSON(c.mcpConfig())
 	if m, err := readJSON(c.settings()); err == nil {
 		if env, ok := m["env"].(map[string]any); ok {
 			if u, _ := env["ANTHROPIC_BASE_URL"].(string); strings.Contains(u, ProxyMarker) {
@@ -34,22 +66,57 @@ func (c *claude) Status() Status {
 }
 
 func (c *claude) EnableMCP(url, token string) error {
+	if c.dir != "" || c.mcpOnly {
+		return c.setProfileMCP(map[string]any{
+			"type": "http", "url": url,
+			"headers": map[string]string{"Authorization": "Bearer " + token},
+		})
+	}
 	_ = c.e.run("claude", "mcp", "remove", "ithildin", "-s", "user")
 	return c.e.run("claude", "mcp", "add", "--transport", "http", "--scope", "user", "ithildin", url,
 		"--header", "Authorization: Bearer "+token)
 }
 
 func (c *claude) DisableMCP() error {
-	if ok, _ := mcpEntryJSON(c.e.path(".claude.json")); !ok {
+	if c.dir != "" || c.mcpOnly {
+		return c.setProfileMCP(nil)
+	}
+	if ok, _ := mcpEntryJSON(c.mcpConfig()); !ok {
 		return nil
 	}
 	return c.e.run("claude", "mcp", "remove", "ithildin", "-s", "user")
+}
+
+func (c *claude) setProfileMCP(entry map[string]any) error {
+	path := c.mcpConfig()
+	cfg, err := readJSON(path)
+	if err != nil {
+		return err
+	}
+	servers, _ := cfg["mcpServers"].(map[string]any)
+	if entry == nil {
+		if _, ok := servers["ithildin"]; !ok {
+			return nil
+		}
+		delete(servers, "ithildin")
+	} else {
+		if servers == nil {
+			servers = map[string]any{}
+			cfg["mcpServers"] = servers
+		}
+		servers["ithildin"] = entry
+	}
+	backup(path)
+	return writeJSON(path, cfg)
 }
 
 // EnableMasking sets env.ANTHROPIC_BASE_URL in ~/.claude/settings.json, so
 // every Claude Code session (CLI, IDE, desktop) sends model traffic
 // through Ithildin. Other settings are kept.
 func (c *claude) EnableMasking(base string) error {
+	if c.mcpOnly {
+		return nil
+	}
 	p := c.settings()
 	m, err := readJSON(p)
 	if err != nil {

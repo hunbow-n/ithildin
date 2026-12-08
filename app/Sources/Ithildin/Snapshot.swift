@@ -21,12 +21,16 @@ enum Snapshot {
                            to: dir.appendingPathComponent("\(theme)-\(section.rawValue).png"))
                 }
                 // Chats with data loaded: the project tree, then a search with a thread open.
-                let tree = ChatsModel()
+                let flat = ChatsModel(layout: .flat)
+                await flat.load()
+                render(ChatsView(model: flat).environmentObject(store), size: NSSize(width: 980, height: 680), appearance: a,
+                       to: dir.appendingPathComponent("\(theme)-chats-flat.png"))
+                let tree = ChatsModel(layout: .folders)
                 await tree.load()
                 if let p = tree.projects.dropFirst().first { await tree.toggle(p) }
                 render(ChatsView(model: tree).environmentObject(store), size: NSSize(width: 980, height: 680), appearance: a,
                        to: dir.appendingPathComponent("\(theme)-chats-tree.png"))
-                let found = ChatsModel()
+                let found = ChatsModel(layout: .folders)
                 await found.load()
                 found.query = "вклады банков на две недели"
                 await found.search()

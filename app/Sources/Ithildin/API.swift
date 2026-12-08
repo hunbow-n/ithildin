@@ -60,6 +60,7 @@ struct ChatStatus: Codable {
     var enabled: Bool
     var threads: Int?
     var projects: Int?
+    var bySource: [String: Int]?
 }
 
 struct ServerInfo: Codable, Identifiable, Hashable {
@@ -220,6 +221,14 @@ final class API {
     func call<T: Decodable>(_ method: String, _ path: String, body: Encodable? = nil, timeout: TimeInterval = 15) async throws -> T {
         let data = try await raw(method, path, body: body, timeout: timeout)
         return try decoder.decode(T.self, from: data)
+    }
+
+    /// One URL path segment: a name like "aiant/momentbook" must not turn
+    /// into two segments, or the daemon reads its second half as an action.
+    static func segment(_ value: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 
     func send(_ method: String, _ path: String, body: Encodable? = nil) async throws {

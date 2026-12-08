@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hunbow-n/ithildin/internal/chats"
 	"github.com/hunbow-n/ithildin/internal/vault"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -59,4 +60,46 @@ func TestChatArchiveSearchOverMCP(t *testing.T) {
 		t.Fatal("archive not encrypted")
 	}
 	_ = vault.ValidName
+}
+
+func TestClaudeProfileHistorySurvivesRemovalOfOriginal(t *testing.T) {
+	// This is a separate profile directory under Ithildin, not the legacy Claude home.
+	dir := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("ITHIL_CHATS_HOME", home)
+	env := setup(t)
+	env.d.Sync.ClaudeProfilesDir = filepath.Join(dir, "claude-profiles")
+	session := filepath.Join(env.d.Sync.ClaudeProfilesDir, "work", "config", "projects", "-work", "s-profile.jsonl")
+	if err := os.MkdirAll(filepath.Dir(session), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	transcript := `{"type":"user","sessionId":"s-profile","timestamp":"2025-03-01T10:00:00Z","cwd":"/work","message":{"role":"user","content":"Claude profile history fixture"}}`
+	if err := os.WriteFile(session, []byte(transcript+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if report := env.d.Sync.Run(context.Background()); report.Imported["claude"] != 1 || len(report.Errors) != 0 {
+		t.Fatalf("sync failed: %+v", report)
+	}
+	thread, err := env.d.Chats.FindThread(context.Background(), "claude:s-profile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := chats.ResumeCommand(thread); !strings.Contains(got, "ithil claude use 'work' -- --resume 's-profile'") {
+		t.Fatalf("wrong resume command: %s", got)
+	}
+	if err := os.Remove(session); err != nil {
+		t.Fatal(err)
+	}
+	env.d.Sync.Run(context.Background())
+	thread, err = env.d.Chats.FindThread(context.Background(), "claude:s-profile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := chats.ResumeCommand(thread); got != "" {
+		t.Fatalf("archived-only chat exposes resume: %s", got)
+	}
+	messages, err := env.d.Chats.Messages(context.Background(), thread.ID, chats.MessagesOpts{})
+	if err != nil || len(messages) != 1 || messages[0].Text != "Claude profile history fixture" {
+		t.Fatalf("could not read archived messages: %v, count %d", err, len(messages))
+	}
 }

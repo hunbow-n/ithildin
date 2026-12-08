@@ -2,9 +2,12 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/hunbow-n/ithildin/internal/agents"
@@ -39,7 +42,13 @@ func (d *Daemon) Integrations() []Integration {
 	enabled := d.Store.Snapshot().Settings.Integrations
 	var out []Integration
 	for _, a := range d.agentEnv().All() {
+		if a.Name() == "claude" {
+			if p, ok := d.activeClaudeIntegration(); ok {
+				a = p
+			}
+		}
 		st := a.Status()
+		st.Name = integrationName(st.Name)
 		st.MCP = st.MCP && d.validToken(st.MCPToken)
 		st.Masking = st.Masking && d.validToken(st.MaskingToken)
 		out = append(out, Integration{Status: st, Enabled: enabled[a.Name()]})
@@ -67,13 +76,29 @@ func (d *Daemon) SetIntegration(name string, on bool) (Integration, error) {
 	}); err != nil {
 		return Integration{}, err
 	}
-	if on {
+	profile, perAccount := d.activeClaudeProfile()
+	switch {
+	case name == "claude" && perAccount:
+		// Claude runs per account: only the active profile is configured,
+		// and the global config Claude no longer reads must not come back.
+		if on {
+			err = d.configureClaudeProfileIntegration(profile)
+		} else {
+			d.revokeClaudeProfileIntegrations()
+		}
+		err = errors.Join(err, d.keepGlobalClaudeMCP(on))
+		a = d.claudeProfileIntegration(profile)
+	case on:
 		err = d.applyIntegration(a, true)
-	} else {
+	default:
 		err = d.removeIntegration(a)
+		if name == "claude" {
+			d.revokeClaudeProfileIntegrations()
+		}
 	}
 	d.Audit.Add(hub.Event{Kind: "system", Server: name, Tool: map[bool]string{true: "agent.on", false: "agent.off"}[on], Outcome: outcome(err), Error: errString(err)})
 	st := a.Status()
+	st.Name = integrationName(st.Name)
 	st.MCP = st.MCP && d.validToken(st.MCPToken)
 	st.Masking = st.Masking && d.validToken(st.MaskingToken)
 	if err != nil {
@@ -108,6 +133,81 @@ func (d *Daemon) issue(name string, scopes []string) (string, error) {
 	return tok, err
 }
 
+func (d *Daemon) validIntegrationToken(name, token string) bool {
+	a, err := d.Store.Authenticate(token)
+	return err == nil && a.Name == name
+}
+
+// activeClaudeProfile is the account Claude Code runs under, set by the
+// CLI on a switch; false before accounts are split.
+func (d *Daemon) activeClaudeProfile() (string, bool) {
+	data, err := os.ReadFile(filepath.Join(d.Dir, "claude-active-profile"))
+	if err != nil {
+		return "", false
+	}
+	name := strings.TrimSpace(string(data))
+	_, ok := d.Store.Snapshot().ClaudeProfiles[name]
+	return name, ok
+}
+
+func (d *Daemon) activeClaudeIntegration() (agents.Agent, bool) {
+	name, ok := d.activeClaudeProfile()
+	if !ok {
+		return nil, false
+	}
+	return d.claudeProfileIntegration(name), true
+}
+
+// integrationName keeps the app's key "claude" for a profile's agent.
+func integrationName(name string) string {
+	if strings.HasPrefix(name, "ccp-") {
+		return "claude"
+	}
+	return name
+}
+
+// keepGlobalClaudeMCP leaves ~/.claude.json with nothing but its MCP
+// servers once accounts are split: tools outside a profile keep reaching
+// Ithildin's MCP, while the old login state, settings and Ithildin's proxy
+// entry are gone.
+func (d *Daemon) keepGlobalClaudeMCP(on bool) error {
+	a := d.agentEnv().ClaudeGlobalMCP()
+	var err error
+	if on {
+		err = d.applyIntegration(a, false)
+	} else {
+		err = d.removeIntegration(a)
+	}
+	if err := errors.Join(err, d.agentEnv().TrimGlobalClaude()); err != nil {
+		return fmt.Errorf("global Claude MCP config: %w", err)
+	}
+	return nil
+}
+
+func (d *Daemon) claudeProfileIntegration(name string) agents.Agent {
+	return d.agentEnv().ClaudeProfile(name, vault.ClaudeProfileDir(d.Dir, name))
+}
+
+func (d *Daemon) configureClaudeProfileIntegration(name string) error {
+	d.claudeIntegrationMu.Lock()
+	defer d.claudeIntegrationMu.Unlock()
+	a := d.claudeProfileIntegration(name)
+	if d.Store.Snapshot().Settings.Integrations["claude"] {
+		return d.applyIntegration(a, false)
+	}
+	return d.removeIntegration(a)
+}
+
+func (d *Daemon) revokeClaudeProfileIntegrations() {
+	d.claudeIntegrationMu.Lock()
+	defer d.claudeIntegrationMu.Unlock()
+	// Remove the entries too: a profile left pointing at the proxy with a
+	// revoked token gets 401 on every model request.
+	for name := range d.Store.Snapshot().ClaudeProfiles {
+		_ = d.removeIntegration(d.claudeProfileIntegration(name))
+	}
+}
+
 // applyIntegration makes the agent's config match "on", repairing only
 // what is missing or invalid unless force is set.
 func (d *Daemon) applyIntegration(a agents.Agent, force bool) error {
@@ -115,7 +215,7 @@ func (d *Daemon) applyIntegration(a agents.Agent, force bool) error {
 		return fmt.Errorf("%s is not installed", a.Title())
 	}
 	st := a.Status()
-	if force || !st.MCP || !d.validToken(st.MCPToken) {
+	if force || !st.MCP || !d.validIntegrationToken(a.Name(), st.MCPToken) {
 		tok, err := d.issue(a.Name(), []string{"*"})
 		if err != nil {
 			return err
@@ -124,7 +224,7 @@ func (d *Daemon) applyIntegration(a agents.Agent, force bool) error {
 			return err
 		}
 	}
-	if st.CanMask && (force || !st.Masking || !d.validToken(st.MaskingToken)) {
+	if st.CanMask && (force || !st.Masking || !d.validIntegrationToken(a.Name()+"-proxy", st.MaskingToken)) {
 		tok, err := d.issue(a.Name()+"-proxy", []string{"proxy"})
 		if err != nil {
 			return err
@@ -162,6 +262,13 @@ func (d *Daemon) keepIntegrations(ctx context.Context) {
 			if !on {
 				continue
 			}
+			if profile, ok := d.activeClaudeProfile(); ok && name == "claude" {
+				err := errors.Join(d.configureClaudeProfileIntegration(profile), d.keepGlobalClaudeMCP(true))
+				if err != nil {
+					d.Audit.Add(hub.Event{Kind: "system", Server: name, Tool: "agent.repair", Outcome: "error", Error: err.Error()})
+				}
+				continue
+			}
 			a, err := d.agentEnv().Get(name)
 			if err != nil || !a.Installed() {
 				continue
@@ -183,6 +290,10 @@ func (d *Daemon) onShutdown() {
 	}
 	for name, on := range st.Integrations {
 		if !on {
+			continue
+		}
+		if p, ok := d.activeClaudeIntegration(); ok && name == "claude" {
+			_ = p.DisableMasking()
 			continue
 		}
 		if a, err := d.agentEnv().Get(name); err == nil {

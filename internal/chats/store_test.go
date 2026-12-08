@@ -193,3 +193,38 @@ func TestRereadAfterGrowth(t *testing.T) {
 		t.Fatalf("msgs=%v err=%v", msgs, err)
 	}
 }
+
+func TestProjectsOfOneAgentNewestFirst(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := context.Background()
+	put := func(src, id, project string, updated int64) {
+		th := thread(src, id, id)
+		th.Cwd, th.Updated = "/work/"+project, updated
+		if err := s.Put(ctx, th, th.Cwd, project, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("claude", "a", "old", 1000)
+	put("codex", "b", "old", 5000)
+	put("claude", "c", "new", 3000)
+	names := func(source string) string {
+		ps, err := s.ProjectsOf(ctx, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, p := range ps {
+			out = append(out, p.Name+":"+string(rune('0'+p.Threads)))
+		}
+		return strings.Join(out, " ")
+	}
+	if got := names(""); got != "old:2 new:1" {
+		t.Fatalf("all agents: %s", got)
+	}
+	if got := names("claude"); got != "new:1 old:1" {
+		t.Fatalf("claude only: %s", got)
+	}
+	if got := names("qwen"); got != "" {
+		t.Fatalf("an agent without chats lists projects: %s", got)
+	}
+}

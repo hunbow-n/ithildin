@@ -28,6 +28,7 @@ MCP servers
   ithil server add-stdio NAME [--env K=ref:secret]... -- COMMAND [ARGS...]
   ithil server add-http NAME URL [--header K=ref:secret]...
   ithil server confirm|enable|disable|reconnect|rm NAME
+  ithil server approval NAME none|writes|all   when to ask (default none)
   ithil import claude [--apply]       move MCP servers and their keys from Claude Code
 
 Agents
@@ -37,6 +38,9 @@ Agents
   ithil agents                        which agents work through Ithildin
   ithil connect claude|codex|qwen|cursor      MCP, masking and archive for that agent
   ithil disconnect claude|codex|qwen|cursor
+  ithil claude add NAME EMAIL CONFIG | list | use NAME [--reinstall] [-- ARGS...]
+  ithil claude reinstall | restore [NAME]
+  ithil claude copy-config FROM TO    copy rules and memory (FROM: an account or legacy)
   ithil run [--] COMMAND [ARGS...]    run an agent with masked model traffic
 
 Chat archive (Claude Code, Codex, Qwen)
@@ -74,6 +78,8 @@ func main() {
 		err = cmdDisconnect(args)
 	case "agents":
 		err = cmdAgents()
+	case "claude":
+		err = cmdClaude(args)
 	case "run":
 		err = cmdRun(args)
 	case "approvals":

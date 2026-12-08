@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -188,9 +189,40 @@ type serverJSON struct {
 	Tools    int               `json:"tools,omitempty"`
 }
 
+type oauthClientInfo struct {
+	ClientID     string `json:"client_id"`
+	ClientSecret string `json:"client_secret,omitempty"`
+}
+
+// oauthServer runs an OAuth-only HTTP server through mcp-remote with a
+// pre-registered client, for servers without dynamic client registration
+// (Asana v2). The redirect must match one registered in the OAuth app
+// exactly; clientRef names a vault secret holding oauthClientInfo JSON.
+func oauthServer(name, serverURL, redirect, clientRef string) (serverJSON, error) {
+	u, err := url.Parse(redirect)
+	if err != nil || u.Scheme != "http" || u.Port() == "" || u.RawQuery != "" || u.Fragment != "" {
+		return serverJSON{}, fmt.Errorf("--oauth-redirect must look like http://localhost:PORT/callback, got %q", redirect)
+	}
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	npx := "npx"
+	if p, err := lookPath(npx); err == nil {
+		npx = p
+	}
+	return serverJSON{
+		Name: name, Kind: "stdio", Command: npx, Enabled: true,
+		Args: []string{"-y", "mcp-remote", serverURL, u.Port(),
+			"--host", u.Hostname(), "--callback-path", path,
+			"--static-oauth-client-info", "ref:" + clientRef},
+		Note: "OAuth through mcp-remote; redirect " + redirect,
+	}, nil
+}
+
 func cmdServer(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: ithil server ls|add-stdio|add-http|confirm|enable|disable|reconnect|rm")
+		return errors.New("usage: ithil server ls|add-stdio|add-http|approval|confirm|enable|disable|reconnect|rm")
 	}
 	c := mustClient()
 	switch args[0] {
@@ -242,9 +274,32 @@ func cmdServer(args []string) error {
 		}
 		return c.do("POST", "/api/servers", serverJSON{Name: rest[0], Kind: "stdio", Command: cmd, Args: rest[sep+2:], Env: env, Enabled: true}, nil)
 	case "add-http":
+		const usage = "usage: ithil server add-http NAME URL [--header K=ref:secret]... | [--oauth-client-id ID --oauth-redirect URL]  (client secret from stdin or prompt; empty for a public client)"
 		hdrs, rest := flagValues(args[1:], "--header")
-		if len(rest) != 2 {
-			return errors.New("usage: ithil server add-http NAME URL [--header K=ref:secret]...")
+		clientID, rest := flagValue(rest, "--oauth-client-id", "")
+		redirect, rest := flagValue(rest, "--oauth-redirect", "")
+		if len(rest) != 2 || (clientID == "") != (redirect == "") || (clientID != "" && len(hdrs) > 0) {
+			return errors.New(usage)
+		}
+		if clientID != "" {
+			ref := rest[0] + "/oauth-client"
+			secret, err := readSecretValue(ref + " client secret")
+			if err != nil {
+				return err
+			}
+			srv, err := oauthServer(rest[0], rest[1], redirect, ref)
+			if err != nil {
+				return err
+			}
+			info, _ := json.Marshal(oauthClientInfo{ClientID: clientID, ClientSecret: secret})
+			if err := c.do("PUT", "/api/secrets/"+ref, map[string]string{"value": string(info), "note": "OAuth client for " + rest[0]}, nil); err != nil {
+				return err
+			}
+			if err := c.do("POST", "/api/servers", srv, nil); err != nil {
+				return err
+			}
+			fmt.Printf("Added %s. Sign in once in the browser that opens; the redirect URL %s must be registered in the OAuth app.\n", rest[0], redirect)
+			return nil
 		}
 		h, err := kv(hdrs)
 		if err != nil {
@@ -255,12 +310,17 @@ func cmdServer(args []string) error {
 		if len(args) != 2 {
 			return errors.New("usage: ithil server rm NAME")
 		}
-		return c.do("DELETE", "/api/servers/"+args[1], nil, nil)
+		return c.do("DELETE", "/api/servers/"+url.PathEscape(args[1]), nil, nil)
+	case "approval":
+		if len(args) != 3 {
+			return errors.New("usage: ithil server approval NAME none|writes|all")
+		}
+		return c.do("POST", "/api/servers/"+url.PathEscape(args[1])+"/approval", map[string]string{"mode": args[2]}, nil)
 	case "confirm", "enable", "disable", "reconnect":
 		if len(args) != 2 {
 			return fmt.Errorf("usage: ithil server %s NAME", args[0])
 		}
-		return c.do("POST", "/api/servers/"+args[1]+"/"+args[0], nil, nil)
+		return c.do("POST", "/api/servers/"+url.PathEscape(args[1])+"/"+args[0], nil, nil)
 	}
 	return fmt.Errorf("unknown server command %q", args[0])
 }

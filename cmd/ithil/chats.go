@@ -72,7 +72,9 @@ func cmdChats(args []string) error {
 			}
 			fmt.Printf("[%d] %s: %s\n\n", m.Seq, m.Role, t)
 		}
-		fmt.Println("Continue: " + r.Resume)
+		if r.Resume != "" {
+			fmt.Println("Continue: " + r.Resume)
+		}
 		return nil
 	case "sync":
 		var r map[string]any

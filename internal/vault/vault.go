@@ -48,8 +48,8 @@ type Server struct {
 	// Draft servers were proposed through MCP and wait for confirmation
 	// in the app. They never start.
 	Draft bool `json:"draft,omitempty"`
-	// Approval: "writes" (default) asks before tools that change state,
-	// "all" asks before every call, "none" never asks.
+	// Approval: "none" (default) never asks, "writes" asks before tools
+	// that change state, "all" asks before every call. Empty means default.
 	Approval   string   `json:"approval,omitempty"`
 	WriteTools []string `json:"write_tools,omitempty"` // force approval
 	ReadTools  []string `json:"read_tools,omitempty"`  // never ask
@@ -93,14 +93,30 @@ type MaskSettings struct {
 	DemaskSecrets bool     `json:"demask_secrets"`
 }
 
+// ClaudeProfile holds a reference to a network profile. Claude Code owns login state.
+type ClaudeProfile struct {
+	DisplayName       string `json:"display_name,omitempty"`
+	Name              string `json:"name"`
+	Email             string `json:"email"`
+	TunlockConfig     string `json:"tunlock_config,omitempty"`
+	TunlockConfigText string `json:"tunlock_config_text,omitempty"`
+}
+
+func ClaudeProfilesDir(dir string) string { return filepath.Join(dir, "claude-profiles") }
+
+func ClaudeProfileDir(dir, name string) string {
+	return filepath.Join(ClaudeProfilesDir(dir), name, "config")
+}
+
 // State is everything the vault stores.
 type State struct {
-	Version  int               `json:"version"`
-	Secrets  map[string]Secret `json:"secrets"`
-	Servers  []Server          `json:"servers"`
-	Agents   []Agent           `json:"agents"`
-	Settings Settings          `json:"settings"`
-	Mask     json.RawMessage   `json:"mask,omitempty"`
+	Version        int                      `json:"version"`
+	Secrets        map[string]Secret        `json:"secrets"`
+	Servers        []Server                 `json:"servers"`
+	Agents         []Agent                  `json:"agents"`
+	Settings       Settings                 `json:"settings"`
+	Mask           json.RawMessage          `json:"mask,omitempty"`
+	ClaudeProfiles map[string]ClaudeProfile `json:"claude_profiles,omitempty"`
 }
 
 func defaultState() *State {
@@ -270,6 +286,23 @@ func (s *Store) DeriveKey(label string) []byte {
 func (s *Store) Path() string { return s.path }
 
 // --- secrets ---------------------------------------------------------------
+
+// DefaultApproval is the approval mode of a server that has none set: tool
+// calls run without waiting for the user.
+const DefaultApproval = "none"
+
+// ApprovalMode is the server's effective approval mode.
+func (s Server) ApprovalMode() string {
+	if s.Approval == "" {
+		return DefaultApproval
+	}
+	return s.Approval
+}
+
+// ValidApproval reports whether mode is a server approval mode.
+func ValidApproval(mode string) bool {
+	return mode == "writes" || mode == "all" || mode == "none"
+}
 
 // ValidName reports whether a secret or server name is usable in refs and
 // tool names: letters, digits, '-', '_', '.', '/'.

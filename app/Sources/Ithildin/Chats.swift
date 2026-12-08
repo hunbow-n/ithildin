@@ -46,6 +46,59 @@ struct ChatHit: Codable, Identifiable, Hashable {
     var partial: Bool?
 }
 
+struct ChatImportReport: Decodable {
+    let imported: [String: Int]
+    let unchanged: Int
+    let errors: [String]?
+}
+
+struct ChatImportButton: View {
+    @EnvironmentObject var store: Store
+    var didImport: () async -> Void = {}
+    @State private var importing = false
+    @State private var result: String?
+    @State private var warning = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                Task { await run() }
+            } label: {
+                Label(importing ? T("Importing chats…", "Импортирую чаты…")
+                    : T("Import chats from this Mac", "Импортировать чаты с компьютера"),
+                    systemImage: "square.and.arrow.down")
+            }
+            .disabled(importing)
+            Text("Claude Code · Codex · Qwen Code").font(.caption).foregroundStyle(.secondary)
+            if let result {
+                Text(result).font(.caption).foregroundStyle(warning ? Color.orange : Color.secondary)
+                    .textSelection(.enabled)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func run() async {
+        importing = true
+        result = nil
+        defer { importing = false }
+        do {
+            let report: ChatImportReport = try await API.shared.call("POST", "/api/chats/sync", timeout: 180)
+            let count = ["claude", "codex", "qwen"].reduce(0) { $0 + (report.imported[$1] ?? 0) }
+            let errors = report.errors ?? []
+            warning = !errors.isEmpty
+            let summary = T("Imported: \(count). Already up to date: \(report.unchanged).",
+                            "Импортировано: \(count). Уже в архиве: \(report.unchanged).")
+            result = errors.isEmpty ? summary : summary + "\n" + errors.prefix(3).joined(separator: "\n")
+            await didImport()
+            await store.refresh()
+        } catch {
+            warning = true
+            result = error.localizedDescription
+        }
+    }
+}
+
 struct ChatSearch: Codable { var hits: [ChatHit]; var ms: Double }
 struct ThreadDetail: Codable { var thread: ChatThread; var resume: String; var messages: [ChatMessage] }
 
@@ -62,10 +115,83 @@ func agentLabel(_ s: String) -> String {
     }
 }
 
+/// The agents the archive knows, in the order the filter shows them.
+let chatAgents = ["claude", "codex", "qwen"]
+
+func agentShortLabel(_ s: String) -> String {
+    switch s {
+    case "claude": return "Claude"
+    case "codex": return "Codex"
+    case "qwen": return "Qwen"
+    default: return s
+    }
+}
+
+func agentColor(_ s: String) -> Color {
+    switch s {
+    case "claude": return .orange
+    case "codex": return .teal
+    case "qwen": return .purple
+    default: return .gray
+    }
+}
+
+/// A small agent badge for chat rows.
+struct AgentTag: View {
+    var source: String
+
+    var body: some View {
+        Text(agentShortLabel(source))
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(agentColor(source))
+            .padding(.horizontal, 5).padding(.vertical, 1)
+            .background(Capsule().fill(agentColor(source).opacity(0.15)))
+            .fixedSize()
+    }
+}
+
+/// A toggle chip for the agent filter.
+struct FilterChip: View {
+    var title: String
+    var count: Int?
+    var color: Color = .accentColor
+    var on: Bool
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Text(title)
+                if let count { Text("\(count)").foregroundStyle(on ? color.opacity(0.8) : Color.secondary.opacity(0.7)) }
+            }
+            .font(.caption.weight(on ? .semibold : .regular))
+            .foregroundStyle(on ? color : .secondary)
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(Capsule().fill(on ? color.opacity(0.16) : Color.primary.opacity(0.05)))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+enum ChatLayout: String {
+    case folders, flat
+}
+
 // MARK: - View
 
 @MainActor
 final class ChatsModel: ObservableObject {
+    private static let layoutKey = "chatsLayout"
+    private static let page = 200
+
+    /// Folders (newest active first) or one list of every chat, newest first.
+    @Published private(set) var layout: ChatLayout
+    /// Only this agent's chats (claude, codex, qwen); nil for all.
+    @Published private(set) var agent: String?
+    @Published var flat: [ChatThread] = []
+    @Published var flatHasMore = false
+    private var flatLimit = ChatsModel.page
     @Published var projects: [ChatProject] = []
     @Published var threads: [Int64: [ChatThread]] = [:]
     @Published var expanded: Set<Int64> = []
@@ -77,11 +203,63 @@ final class ChatsModel: ObservableObject {
     @Published var focusSeq: Int?
     @Published var showTools = false
     @Published var loading = false
-    @Published var syncing = false
+
+    /// layout nil: the one the user picked last time.
+    init(layout: ChatLayout? = nil) {
+        self.layout = layout
+            ?? UserDefaults.standard.string(forKey: Self.layoutKey).flatMap(ChatLayout.init(rawValue:))
+            ?? .folders
+    }
+
+    private var sourceParam: String {
+        agent.map { "source=" + ($0.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? $0) } ?? ""
+    }
+
+    private func path(_ base: String, _ params: String...) -> String {
+        let q = (params + [sourceParam]).filter { !$0.isEmpty }.joined(separator: "&")
+        return q.isEmpty ? base : base + "?" + q
+    }
 
     func load() async {
-        projects = (try? await API.shared.call("GET", "/api/chats/projects")) ?? projects
-        if expanded.isEmpty, let first = projects.first { await toggle(first) }
+        switch layout {
+        case .folders:
+            projects = (try? await API.shared.call("GET", path("/api/chats/projects"))) ?? projects
+            if expanded.isEmpty, let first = projects.first { await toggle(first) }
+        case .flat:
+            await loadFlat()
+        }
+    }
+
+    private func loadFlat() async {
+        // One extra row tells whether there is more to show.
+        guard let list: [ChatThread] = try? await API.shared.call("GET", path("/api/chats/threads", "limit=\(flatLimit + 1)")) else { return }
+        flatHasMore = list.count > flatLimit
+        flat = Array(list.prefix(flatLimit))
+    }
+
+    func showMore() async {
+        flatLimit += Self.page
+        await loadFlat()
+    }
+
+    func setLayout(_ l: ChatLayout) async {
+        guard l != layout else { return }
+        layout = l
+        UserDefaults.standard.set(l.rawValue, forKey: Self.layoutKey)
+        await load()
+    }
+
+    /// Filters the folders, the flat list and the search by agent.
+    func setAgent(_ a: String?) async {
+        guard a != agent else { return }
+        agent = a
+        projects = []
+        threads = [:]
+        expanded = []
+        flat = []
+        flatLimit = Self.page
+        await load()
+        if hits != nil { await search() }
     }
 
     func toggle(_ p: ChatProject) async {
@@ -91,7 +269,7 @@ final class ChatsModel: ObservableObject {
         }
         expanded.insert(p.id)
         if threads[p.id] == nil {
-            threads[p.id] = (try? await API.shared.call("GET", "/api/chats/threads?project=\(p.id)&limit=200")) ?? []
+            threads[p.id] = (try? await API.shared.call("GET", path("/api/chats/threads", "project=\(p.id)", "limit=\(Self.page)"))) ?? []
         }
     }
 
@@ -99,7 +277,7 @@ final class ChatsModel: ObservableObject {
         let q = query.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { hits = nil; return }
         let enc = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
-        if let r: ChatSearch = try? await API.shared.call("GET", "/api/chats/search?limit=30&q=\(enc)") {
+        if let r: ChatSearch = try? await API.shared.call("GET", path("/api/chats/search", "limit=30", "q=\(enc)")) {
             hits = r.hits
             searchMs = r.ms
         }
@@ -113,29 +291,27 @@ final class ChatsModel: ObservableObject {
         detail = try? await API.shared.call("GET", "/api/chats/threads/\(t.id)?tools=\(showTools ? 1 : 0)")
     }
 
-    func sync() async {
-        syncing = true
-        defer { syncing = false }
-        try? await API.shared.send("POST", "/api/chats/sync")
+    func reloadAfterImport() async {
         threads = [:]
         let open = expanded
         expanded = []
         await load()
-        for p in projects where open.contains(p.id) { await toggle(p) }
+        guard layout == .folders else { return }
+        for p in projects where open.contains(p.id) && !expanded.contains(p.id) { await toggle(p) }
     }
+}
 
-    /// Opens Terminal with the resume command.
-    func continueInTerminal(_ cmd: String) {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ithildin-resume-\(UUID().uuidString.prefix(8)).command")
-        let script = "#!/bin/zsh -l\n\(cmd)\nexec zsh -l\n"
-        do {
-            try script.write(to: url, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
-            NSWorkspace.shared.open(url)
-        } catch {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(cmd, forType: .string)
-        }
+/// Opens Terminal with an interactive Ithildin command.
+func continueInTerminal(_ cmd: String) {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("ithildin-resume-\(UUID().uuidString.prefix(8)).command")
+    let script = "#!/bin/zsh -l\n\(cmd)\nexec zsh -l\n"
+    do {
+        try script.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        NSWorkspace.shared.open(url)
+    } catch {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
     }
 }
 
@@ -151,8 +327,15 @@ struct ChatsView: View {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
                 searchBar
+                controls
                 Divider()
-                if let hits = m.hits { hitList(hits) } else { projectList }
+                if let hits = m.hits {
+                    hitList(hits)
+                } else if m.layout == .folders {
+                    projectList
+                } else {
+                    flatList
+                }
                 Divider()
                 footer
             }
@@ -160,7 +343,7 @@ struct ChatsView: View {
             Divider()
             viewer.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .task { if m.projects.isEmpty { await m.load() } }
+        .task { if m.projects.isEmpty && m.flat.isEmpty { await m.load() } }
     }
 
     private var searchBar: some View {
@@ -177,8 +360,51 @@ struct ChatsView: View {
         .padding(10)
     }
 
+    /// The view switch and the agent filter.
+    private var controls: some View {
+        let counts = store.status?.box.chats?.bySource ?? [:]
+        let agents = chatAgents.filter { counts.isEmpty || (counts[$0] ?? 0) > 0 }
+        return HStack(spacing: 8) {
+            Picker("", selection: Binding(get: { m.layout }, set: { l in Task { await m.setLayout(l) } })) {
+                Image(systemName: "folder").help(T("By folder", "По папкам")).tag(ChatLayout.folders)
+                Image(systemName: "list.bullet").help(T("All chats, newest first", "Все чаты, сначала новые")).tag(ChatLayout.flat)
+            }
+            .pickerStyle(.segmented).labelsHidden().fixedSize()
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    FilterChip(title: T("All", "Все"), on: m.agent == nil) { Task { await m.setAgent(nil) } }
+                    ForEach(agents, id: \.self) { a in
+                        FilterChip(title: agentShortLabel(a), count: counts[a], color: agentColor(a), on: m.agent == a) {
+                            Task { await m.setAgent(m.agent == a ? nil : a) }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 10).padding(.bottom, 8)
+    }
+
+    private var emptyFilter: some View {
+        Text(m.agent.map { T("No \(agentLabel($0)) chats yet.", "Чатов \(agentLabel($0)) пока нет.") }
+             ?? T("No chats yet. Import them below.", "Чатов пока нет. Импортируйте их ниже."))
+            .foregroundStyle(.secondary)
+    }
+
+    private var flatList: some View {
+        List {
+            if m.flat.isEmpty { emptyFilter }
+            ForEach(m.flat) { t in threadRow(t, showFolder: true) }
+            if m.flatHasMore {
+                Button(T("Show more", "Показать ещё")) { Task { await m.showMore() } }
+                    .buttonStyle(.link).font(.caption)
+            }
+        }
+        .listStyle(.sidebar)
+    }
+
     private var projectList: some View {
         List {
+            if m.projects.isEmpty { emptyFilter }
             ForEach(m.projects) { p in
                 Button { Task { await m.toggle(p) } } label: {
                     HStack(spacing: 6) {
@@ -193,7 +419,7 @@ struct ChatsView: View {
                 .buttonStyle(.plain)
                 if m.expanded.contains(p.id) {
                     ForEach(m.threads[p.id] ?? []) { t in
-                        threadRow(t).padding(.leading, 20)
+                        threadRow(t, showFolder: false).padding(.leading, 20)
                     }
                 }
             }
@@ -201,11 +427,12 @@ struct ChatsView: View {
         .listStyle(.sidebar)
     }
 
-    private func threadRow(_ t: ChatThread) -> some View {
+    /// showFolder: in the flat list, the chat's folder, faint, after the agent tag.
+    private func threadRow(_ t: ChatThread, showFolder: Bool) -> some View {
         Button { Task { await m.open(t) } } label: {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(t.title).lineLimit(1)
-                Text("\(agentLabel(t.source)) · \(t.updatedMs.date.short)").font(.caption).foregroundStyle(.secondary)
+                tags(source: t.source, project: showFolder ? t.project : nil, cwd: t.cwd, date: t.updatedMs)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 3).padding(.horizontal, 6)
@@ -213,6 +440,22 @@ struct ChatsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private func tags(source: String, project: String?, cwd: String?, date: Int64) -> some View {
+        HStack(spacing: 5) {
+            AgentTag(source: source)
+            if let project, !project.isEmpty {
+                Label(project, systemImage: "folder")
+                    .labelStyle(.titleAndIcon)
+                    .font(.caption)
+                    .foregroundStyle(.secondary.opacity(0.6))
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(cwd ?? project)
+            }
+            Spacer(minLength: 4)
+            Text(date.date.short).font(.caption).foregroundStyle(.secondary).fixedSize()
+        }
     }
 
     private func hitList(_ hits: [ChatHit]) -> some View {
@@ -227,8 +470,7 @@ struct ChatsView: View {
                 Button { Task { await m.open(h.thread, seq: h.seq) } } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(h.thread.title).font(.body.weight(.medium)).lineLimit(2)
-                        Text("\(h.thread.project ?? "") · \(agentLabel(h.thread.source)) · \(h.tsMs.date.short)")
-                            .font(.caption).foregroundStyle(.secondary)
+                        tags(source: h.thread.source, project: h.thread.project, cwd: h.thread.cwd, date: h.tsMs)
                         Text(highlight(h.snippet)).font(.caption).lineLimit(4)
                         if h.partial == true {
                             Text(T("some words matched", "совпали не все слова")).font(.caption2).foregroundStyle(.orange)
@@ -245,19 +487,13 @@ struct ChatsView: View {
     }
 
     private var footer: some View {
-        HStack {
+        VStack(alignment: .leading, spacing: 6) {
+            ChatImportButton(didImport: { await m.reloadAfterImport() })
             if let c = store.status?.box.chats {
-                Text(T("\(c.threads ?? 0) chats · \(c.projects ?? 0) projects", "Чатов: \(c.threads ?? 0) · проектов: \(c.projects ?? 0)"))
+                Text(T("\(c.threads ?? 0) chats · \(c.projects ?? 0) projects",
+                       "Чатов: \(c.threads ?? 0) · проектов: \(c.projects ?? 0)"))
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Spacer()
-            Button {
-                Task { await m.sync() }
-            } label: {
-                if m.syncing { ProgressView().controlSize(.small) } else { Image(systemName: "arrow.triangle.2.circlepath") }
-            }
-            .buttonStyle(.borderless)
-            .help(T("Import new chats now", "Импортировать новые чаты сейчас"))
         }
         .padding(8)
     }
@@ -270,13 +506,17 @@ struct ChatsView: View {
                     Text([agentLabel(d.thread.source), d.thread.model, d.thread.project, d.thread.cwd].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1).textSelection(.enabled)
                     HStack {
-                        Button {
-                            m.continueInTerminal(d.resume)
-                        } label: { Label(T("Continue in Terminal", "Продолжить в Терминале"), systemImage: "terminal") }
-                            .buttonStyle(.borderedProminent)
-                        Button(T("Copy command", "Скопировать команду")) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(d.resume, forType: .string)
+                        if !d.resume.isEmpty {
+                            Button {
+                                continueInTerminal(d.resume)
+                            } label: { Label(T("Continue in Terminal", "Продолжить в Терминале"), systemImage: "terminal") }
+                                .buttonStyle(.borderedProminent)
+                            Button(T("Copy command", "Скопировать команду")) {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(d.resume, forType: .string)
+                            }
+                        } else {
+                            Text(T("Archived copy", "Архивная копия")).foregroundStyle(.secondary)
                         }
                         Spacer()
                         Toggle(T("Tools", "Инструменты"), isOn: $m.showTools)

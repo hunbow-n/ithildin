@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -163,8 +164,30 @@ func TestAgentSeesScopedToolsAndCallsThem(t *testing.T) {
 	}
 }
 
+func TestServersDoNotAskByDefault(t *testing.T) {
+	e := setup(t)
+	var created struct {
+		Token string `json:"token"`
+	}
+	e.api(t, "POST", "/api/agents", map[string]any{"name": "claude"}, &created)
+	r, err := e.client(t, created.Token).CallTool(context.Background(), &mcp.CallToolParams{Name: "fake__send_message", Arguments: map[string]any{"q": "hi"}})
+	if err != nil || resultText(r) != "sent hi" {
+		t.Fatalf("write tool did not run without approval: %v %q", err, resultText(r))
+	}
+	var list []struct {
+		Approval string `json:"approval"`
+	}
+	e.api(t, "GET", "/api/servers", nil, &list)
+	if len(list) == 0 || list[0].Approval != "none" {
+		t.Fatalf("default mode not reported: %+v", list)
+	}
+}
+
 func TestWriteToolWaitsForApproval(t *testing.T) {
 	e := setup(t)
+	if code := e.api(t, "POST", "/api/servers/fake/approval", map[string]string{"mode": "writes"}, nil); code != 200 {
+		t.Fatalf("set writes: %d", code)
+	}
 	var created struct {
 		Token string `json:"token"`
 	}
@@ -206,6 +229,61 @@ func TestWriteToolWaitsForApproval(t *testing.T) {
 		if !allow && (!r.IsError || !strings.Contains(resultText(r), "denied")) {
 			t.Fatalf("denied call: %q", resultText(r))
 		}
+	}
+}
+
+func TestApprovalModeNoneAppliesToOpenSession(t *testing.T) {
+	e := setup(t)
+	var created struct {
+		Token string `json:"token"`
+	}
+	e.api(t, "POST", "/api/agents", map[string]any{"name": "claude"}, &created)
+	s := e.client(t, created.Token) // session built before the change
+	e.d.Hub.Approvals.Timeout = 200 * time.Millisecond
+
+	if code := e.api(t, "POST", "/api/servers/fake/approval", map[string]string{"mode": "sometimes"}, nil); code != 400 {
+		t.Fatalf("bad mode accepted: %d", code)
+	}
+	if code := e.api(t, "POST", "/api/servers/nope/approval", map[string]string{"mode": "none"}, nil); code != 404 {
+		t.Fatalf("unknown server: %d", code)
+	}
+	if code := e.api(t, "POST", "/api/servers/fake/approval", map[string]string{"mode": "none"}, nil); code != 200 {
+		t.Fatalf("set none: %d", code)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	var text string
+	for time.Now().Before(deadline) {
+		r, err := s.CallTool(context.Background(), &mcp.CallToolParams{Name: "fake__send_message", Arguments: map[string]any{"q": "hi"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if text = resultText(r); text == "sent hi" {
+			break
+		}
+	}
+	if text != "sent hi" {
+		t.Fatalf("write tool still waits for approval: %q", text)
+	}
+	var list []struct {
+		Name     string `json:"name"`
+		Approval string `json:"approval"`
+	}
+	e.api(t, "GET", "/api/servers", nil, &list)
+	if len(list) == 0 || list[0].Name != "fake" || list[0].Approval != "none" {
+		t.Fatalf("servers: %+v", list)
+	}
+
+	// Back to asking before changes: writes wait again.
+	e.api(t, "POST", "/api/servers/fake/approval", map[string]string{"mode": "writes"}, nil)
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		r, _ := s.CallTool(context.Background(), &mcp.CallToolParams{Name: "fake__send_message", Arguments: map[string]any{"q": "hi"}})
+		if text = resultText(r); text != "sent hi" {
+			break
+		}
+	}
+	if !strings.Contains(text, "timeout") {
+		t.Fatalf("writes mode did not ask: %q", text)
 	}
 }
 
@@ -266,6 +344,30 @@ func TestProposeServerIsDraft(t *testing.T) {
 	for _, sv := range servers {
 		if sv.Name == "newsrv" && (!sv.Draft || sv.Enabled) {
 			t.Fatalf("proposal is live: %+v", sv)
+		}
+	}
+}
+
+func TestServerNameWithSlashCanBeTurnedOffAndRemoved(t *testing.T) {
+	e := setup(t)
+	const name = "aiant/momentbook"
+	if status := e.api(t, "POST", "/api/servers", map[string]any{"name": name, "kind": "http", "url": "http://127.0.0.1:1/mcp", "enabled": true}, nil); status != 200 {
+		t.Fatalf("add: HTTP %d", status)
+	}
+	path := "/api/servers/" + url.PathEscape(name)
+	if status := e.api(t, "POST", path+"/disable", nil, nil); status != 200 {
+		t.Fatalf("disable: HTTP %d", status)
+	}
+	if status := e.api(t, "DELETE", path, nil, nil); status != 200 {
+		t.Fatalf("delete: HTTP %d", status)
+	}
+	var servers []struct {
+		Name string `json:"name"`
+	}
+	e.api(t, "GET", "/api/servers", nil, &servers)
+	for _, s := range servers {
+		if s.Name == name {
+			t.Fatal("server still listed")
 		}
 	}
 }

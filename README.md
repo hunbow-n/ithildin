@@ -10,7 +10,7 @@ Named after the moon-letters on the Doors of Durin: writing only the right eyes 
 
 - **Keys vault.** API keys and tokens live in one file encrypted with XChaCha20-Poly1305; the data key is in the macOS Keychain. Servers reference keys as `ref:<name>`; agents never see them.
 - **One MCP endpoint.** Ithildin connects to your MCP servers (stdio and HTTP) and serves all their tools at `http://127.0.0.1:47390/mcp` as `<server>__<tool>`. Each agent gets its own scoped, expiring token.
-- **Approvals.** Tools that change something (send, create, delete…) wait for *Allow* in the menu bar. Agents can propose new servers; they stay drafts until you confirm.
+- **Approvals.** By default tool calls run without asking. Per server you can ask before tools that change something (send, create, delete…) or before every call; such calls wait for *Allow* in the menu bar. Agents can propose new servers; they stay drafts until you confirm.
 - **Masking proxy.** `ithil run claude` routes Claude Code's model traffic through Ithildin. Names, phones, emails, passports, INN, SNILS, cards and keys become placeholders such as `{{PERSON_1}}`; answers and tool calls get the real values back on your Mac. Rule-based, about 1.5 ms per 100 KB uncached, sub-millisecond for re-sent history.
 - **Per-agent switch.** Turn an agent on (Claude Code, Codex, Qwen, Cursor) and it gets everything: every MCP server and key, masking of its model traffic where the agent allows it, and the chat archive. Ithildin checks the setup every minute and repairs it; turning the agent off restores its config. Agents are told to look up how you did a task before (`chats__search`) when they start one.
 - **Chat archive.** Every Claude Code, Codex and Qwen conversation is imported into one encrypted archive, grouped by project, and kept even after the agent deletes it. Search it from the app, the CLI or any agent over MCP (`chats__search`): Russian and English word forms match, a half-remembered query still finds the thread, and each result comes with the command that resumes it.
@@ -46,7 +46,7 @@ Secret values are read from stdin or a hidden prompt, never from argv.
 | --- | --- |
 | Keys in plaintext MCP configs | Imported into the encrypted vault; configs hold an agent token instead |
 | Agent leaks a key to the model | Vault values and key formats are masked in model requests |
-| Prompt injection sends data or messages | Write tools wait for approval; secrets are not restored into tool calls by default |
+| Prompt injection sends data or messages | Servers that can send or change data can be set to ask before writes; secrets are not restored into tool calls by default |
 | Personal data sent to a foreign model | Masked before it leaves the Mac, restored in the answer |
 | Tunnel drops | With Tunlock protected but unverified, outbound calls wait until the exit is verified |
 | Stolen agent token | Scoped, expiring, revocable; works only on loopback |
@@ -62,3 +62,25 @@ build/Ithildin.app/Contents/MacOS/Ithildin --snapshot /tmp/shots   # render ever
 ```
 
 See [docs/PLAN.md](docs/PLAN.md) for decisions and status, [docs/CHATS.md](docs/CHATS.md) for the chat archive design and measurements.
+
+### Claude Code profiles
+
+In **Settings → Switch Claude account**, add a profile name and Claude sign-in email. Choose a Tunlock configuration file, save a copy of the current configuration, or enter your own. The manual editor can start from your current SSH cascade. Select it and click **Switch profile**. The same actions are available from the terminal:
+
+```sh
+ithil claude add work developer@example.com /path/to/work.conf
+ithil claude list
+ithil claude use work
+```
+
+Close running Claude Code sessions before switching. Ithildin syncs the archive, moves aside the selected profile's cache, and shows the configuration in Tunlock for **Apply and Turn On**. An already active configuration skips that prompt. Protection must be on before changing to a different configuration. Ithildin uses `tunlock run` to verify the exit before launching Claude Code or installing it via Homebrew if missing.
+
+Profiles have separate Claude Code directories and share the Ithildin archive. For a first sign-in, type `/login` and open the URL from the terminal manually. Claude Code manages each profile’s login. Ithildin archives default local data and removes the default Keychain login when a profile is activated. To reopen the active profile, run `ithil claude launch`. Switching installs a launcher for the plain `claude` command in new zsh, Bash, and fish sessions. For another shell use `ithil claude launch`.
+
+The **Switch Claude account** sheet offers a choice between switching only and switching with a confirmed reinstall. A separate action restores sessions. Reinstall syncs the archive,
+keeps a native JSONL backup, moves old local data into Ithildin's private
+recovery directory, and reinstalls the CLI with Homebrew. It recognizes
+Homebrew casks, npm installs, and the native CLI. Restore can target either
+`~/.claude/projects` or the selected profile, without overwriting existing sessions.
+
+Each profile keeps its own global rules (`CLAUDE.md`, `rules/`), memory, skills, agents, commands, output styles and chats; a new account starts empty. **Export…** in the same sheet copies them from another account or from Claude Code as it was before accounts, with a checkbox for each part (everything but chats is checked by default). Nothing is copied unless you ask, existing files are never overwritten (a project memory index `MEMORY.md` both accounts have gets the missing lines appended, so copied notes are loaded), and sign-in, settings and prompt history stay with their account. From the terminal: `ithil claude copy-config FROM TO [--only PARTS | --all]` (`FROM` is an account or `legacy`; `PARTS` is a comma list of `instructions,rules,memory,skills,agents,commands,output-styles,chats`; without flags everything but chats).
