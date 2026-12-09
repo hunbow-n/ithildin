@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -126,5 +127,17 @@ func TestRestoreGlobalClaudeMCPKeepsNewerEntry(t *testing.T) {
 	}
 	if !strings.Contains(read(t, e.path(".claude.json")), `"new"`) {
 		t.Fatal("restore replaced an entry the file still had")
+	}
+}
+
+// Per-account Claude leaves no ~/.claude and may have no claude binary
+// on the search path; ~/.claude.json alone still needs its MCP entry.
+func TestClaudeGlobalMCPInstalledWithOnlyClaudeJSON(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !(Env{Home: home}).ClaudeGlobalMCP().Installed() {
+		t.Fatal("global MCP config with only ~/.claude.json counts as not installed")
 	}
 }

@@ -31,7 +31,11 @@ func (c *claude) Name() string {
 func (c *claude) Title() string { return "Claude Code" }
 func (c *claude) Installed() bool {
 	dir := c.dir
-	if dir == "" {
+	switch {
+	case c.mcpOnly:
+		// Per-account Claude leaves no ~/.claude, only ~/.claude.json.
+		dir = c.e.path(".claude.json")
+	case dir == "":
 		dir = c.e.path(".claude")
 	}
 	_, err := os.Stat(dir)
