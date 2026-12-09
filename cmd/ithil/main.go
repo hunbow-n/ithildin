@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/hunbow-n/ithildin/internal/hub"
 	"github.com/hunbow-n/ithildin/internal/server"
 	"github.com/hunbow-n/ithildin/internal/vault"
 )
@@ -97,7 +98,7 @@ func main() {
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 	case "version", "--version":
-		fmt.Println("ithil 0.1.0")
+		fmt.Println("ithil " + hub.Version)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", os.Args[1], usage)
 		os.Exit(2)

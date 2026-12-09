@@ -16,7 +16,11 @@ Named after the moon-letters on the Doors of Durin: writing only the right eyes 
 - **Chat archive.** Every Claude Code, Codex and Qwen conversation is imported into one encrypted archive, grouped by project, and kept even after the agent deletes it. Search it from the app, the CLI or any agent over MCP (`chats__search`): Russian and English word forms match, a half-remembered query still finds the thread, and each result comes with the command that resumes it.
 - **Tunlock aware.** If [Tunlock](https://github.com/hunbow-n/tunlock) is in protected mode but its exit is not verified, Ithildin holds agent requests until it is (up to 3 minutes), so agents see a pause, not an error; without Tunlock, model requests wait out a lost network the same way. Settings can switch this to refusing at once or ignoring Tunlock. It only reads Tunlock's status.
 
-## Quick start
+## Install
+
+Download [Ithildin.dmg](https://ithildin.ru/download/Ithildin.dmg), drag Ithildin to Applications and open it. On first launch the app installs and starts its daemon (launchd); it then starts at login. The app is signed ad hoc, not with an Apple Developer ID, so macOS asks once to allow it in System Settings → Privacy & Security. How releases are built: [docs/RELEASES.md](docs/RELEASES.md).
+
+## Quick start from source
 
 ```bash
 bash build-app.sh                       # builds build/Ithildin.app and build/ithil
@@ -65,7 +69,7 @@ See [docs/PLAN.md](docs/PLAN.md) for decisions and status, [docs/CHATS.md](docs/
 
 ### Claude Code profiles
 
-In **Settings → Switch Claude account**, add a profile name and Claude sign-in email. Choose a Tunlock configuration file, save a copy of the current configuration, or enter your own. The manual editor can start from your current SSH cascade. Select it and click **Switch profile**. The same actions are available from the terminal:
+In **Settings → Switch Claude account**, add a profile name and Claude sign-in email. Tunlock is optional: **No Tunlock** (preselected when Tunlock is not installed) runs Claude on the Mac's normal network, and `ithil claude add NAME EMAIL` without a config does the same from the terminal. Otherwise choose a Tunlock configuration file, save a copy of the current configuration, or enter your own. The manual editor can start from your current SSH cascade. Select it and click **Switch profile**. The same actions are available from the terminal:
 
 ```sh
 ithil claude add work developer@example.com /path/to/work.conf
@@ -84,3 +88,5 @@ Homebrew casks, npm installs, and the native CLI. Restore can target either
 `~/.claude/projects` or the selected profile, without overwriting existing sessions.
 
 Each profile keeps its own global rules (`CLAUDE.md`, `rules/`), memory, skills, agents, commands, output styles and chats; a new account starts empty. **Export…** in the same sheet copies them from another account or from Claude Code as it was before accounts, with a checkbox for each part (everything but chats is checked by default). Nothing is copied unless you ask, existing files are never overwritten (a project memory index `MEMORY.md` both accounts have gets the missing lines appended, so copied notes are loaded), and sign-in, settings and prompt history stay with their account. From the terminal: `ithil claude copy-config FROM TO [--only PARTS | --all]` (`FROM` is an account or `legacy`; `PARTS` is a comma list of `instructions,rules,memory,skills,agents,commands,output-styles,chats`; without flags everything but chats).
+
+The **Status line with limits and context** checkbox in the same sheet (on by default) shows a line under the Claude CLI prompt: model, effort, whether Claude is working or waiting for you, what is left of the 5-hour and weekly limits with the time until they reset, tokens and context use, for example `Opus 5.5 | effort: medium | waiting for you | 5h left: 77% (4h20m) | week left: 80% (3d9h) | in: 64.2k | out: 632 | ctx: 6%`. Ithildin adds it to every account's `settings.json` on each switch and start; a status line you set up yourself and your own hooks are kept. The scripts live in `~/Library/Application Support/Ithildin/claude-statusline` and need `jq`.

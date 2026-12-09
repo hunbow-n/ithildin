@@ -85,7 +85,16 @@ type Settings struct {
 	// "block" (default): model calls fail until it is back. "direct":
 	// masking is switched off on shutdown and back on at start.
 	Fallback string `json:"fallback,omitempty"`
+	// ClaudeStatusLine: Ithildin's status line (limits, context) in every
+	// Claude account. Nil means on.
+	ClaudeStatusLine *bool `json:"claude_status_line,omitempty"`
 }
+
+// ClaudeStatusLineOn reports whether Ithildin's status line is wanted.
+func (s Settings) ClaudeStatusLineOn() bool { return s.ClaudeStatusLine == nil || *s.ClaudeStatusLine }
+
+// ClaudeStatusLineDir holds the status line scripts shared by all accounts.
+func ClaudeStatusLineDir(dir string) string { return filepath.Join(dir, "claude-statusline") }
 
 type MaskSettings struct {
 	Enabled       bool     `json:"enabled"`
@@ -101,6 +110,10 @@ type ClaudeProfile struct {
 	TunlockConfig     string `json:"tunlock_config,omitempty"`
 	TunlockConfigText string `json:"tunlock_config_text,omitempty"`
 }
+
+// Direct reports whether the profile has no Tunlock configuration: Claude
+// then runs on the Mac's own network, for people who do not use Tunlock.
+func (p ClaudeProfile) Direct() bool { return p.TunlockConfig == "" && p.TunlockConfigText == "" }
 
 func ClaudeProfilesDir(dir string) string { return filepath.Join(dir, "claude-profiles") }
 

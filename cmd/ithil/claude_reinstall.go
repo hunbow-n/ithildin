@@ -70,14 +70,20 @@ func reinstallClaude(c *client) error {
 	if err != nil || strings.TrimSpace(answer) != "REINSTALL" {
 		return errors.New("Claude reinstall cancelled")
 	}
+	// Without Tunlock on this Mac the reinstall runs on the normal network.
+	if _, err := os.Stat(tunlockCLI); errors.Is(err, fs.ErrNotExist) {
+		return reinstallClaudeUnderTunlock(c, nil)
+	}
 	effective, err := configValues(tunlockCLI, installedTunlockConfig)
 	if err != nil {
 		return err
 	}
-	return reinstallClaudeUnderTunlock(c, effective)
+	return reinstallClaudeUnderTunlock(c, &effective)
 }
 
-func reinstallClaudeUnderTunlock(c *client, effective tunlock.EffectiveConfig) error {
+// reinstallClaudeUnderTunlock reinstalls Claude Code; with a nil effective
+// configuration (a direct profile, or no Tunlock) it does not use Tunlock.
+func reinstallClaudeUnderTunlock(c *client, effective *tunlock.EffectiveConfig) error {
 	if err := requireClaudeClosed(); err != nil {
 		return err
 	}

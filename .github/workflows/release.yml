@@ -1,0 +1,172 @@
+name: Build and release Ithildin
+
+# Every push and pull request: tests and a DMG build.
+# Every push to main with new commits is a release: a tag, a GitHub release (the
+# repository is private) and the DMG on the website server, where
+# https://ithildin.ru/download/Ithildin.dmg serves it. The commits decide how
+# far the version moves: feat → minor, anything else → patch, breaking → major.
+# Running the workflow by hand on main does the same.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'ithildin-release' || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+    outputs:
+      previous_tag: ${{ steps.release.outputs.previous_tag }}
+      release_tag: ${{ steps.release.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name != 'pull_request' && '0' || '1' }}
+
+      # Pin to a commit SHA once verified, like the other actions here.
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Determine release version and notes
+        id: release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          previous_tag=$(git tag --list 'v*' --sort=-v:refname | head -1)
+          if [[ -n "$previous_tag" ]]; then
+            if [[ ! "$previous_tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "Cannot increment release tag $previous_tag" >&2
+              exit 1
+            fi
+            major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
+            previous_commit=$(git rev-parse "refs/tags/${previous_tag}^{commit}")
+            if git merge-base --is-ancestor "$GITHUB_SHA" "$previous_commit"; then
+              echo "This commit is already covered by $previous_tag."
+              exit 0
+            fi
+            range="$previous_commit..$GITHUB_SHA"
+          else
+            # First release: the version the app already reports.
+            version=$(sed -n 's/^var Version = "\(.*\)"$/\1/p' internal/hub/hub.go)
+            range="$GITHUB_SHA"
+          fi
+
+          breaking_header='^[a-z][a-z0-9-]*(\([^)]+\))?!:[[:blank:]]+'
+          breaking_footer=$'(^|\n)BREAKING[ -]CHANGE:[[:blank:]]+([^[:space:]][^\n]*)'
+          feature_header='^feat(\([^)]+\))?:[[:blank:]]+'
+          fix_header='^(fix|perf)(\([^)]+\))?:[[:blank:]]+'
+          notes="$RUNNER_TEMP/release-notes.md"
+          : > "$notes"
+          bump=$(git log -z --no-merges --format='%s%x00%b' "$range" | {
+            level=0
+            while IFS= read -r -d '' subject && IFS= read -r -d '' body; do
+              printf -- '- %s\n' "$subject" >> "$notes"
+              if [[ "$body" =~ $breaking_footer ]]; then
+                printf '  - **Breaking change:** %s\n' "${BASH_REMATCH[2]}" >> "$notes"
+                level=3
+              elif [[ "$subject" =~ $breaking_header ]]; then
+                level=3
+              elif [[ $level -lt 2 && "$subject" =~ $feature_header ]]; then
+                level=2
+              elif [[ $level -eq 0 && "$subject" =~ $fix_header ]]; then
+                level=1
+              fi
+            done
+            printf '%s\n' "$level"
+          })
+          # A push to main is a release even with only docs or chore commits.
+          if [[ $bump -eq 0 ]]; then bump=1; fi
+          if [[ -n "$previous_tag" ]]; then
+            if [[ $bump -eq 3 && $major -gt 0 ]]; then version="$((major + 1)).0.0"
+            elif [[ $bump -ge 2 ]]; then version="$major.$((minor + 1)).0"
+            else version="$major.$minor.$((patch + 1))"; fi
+          fi
+          mkdir -p build
+          cp "$notes" build/release-notes.md
+          echo "previous_tag=$previous_tag" >> "$GITHUB_OUTPUT"
+          echo "release_tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "ITHIL_BUILD_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Go tests
+        run: go test ./...
+
+      - name: Build universal macOS app
+        run: |
+          bash build-app.sh
+          architectures=$(lipo -archs build/Ithildin.app/Contents/MacOS/Ithildin)
+          echo "Built architectures: $architectures"
+          [[ " $architectures " == *" arm64 "* && " $architectures " == *" x86_64 "* ]]
+          codesign --verify --deep --strict build/Ithildin.app
+          build/ithil version
+
+      - name: Package DMG
+        run: bash tools/make-dmg.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Ithildin-macOS
+          path: |
+            build/Ithildin.dmg
+            build/SHA256SUMS.txt
+            build/release-notes.md
+          if-no-files-found: warn
+
+  release:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.build.outputs.release_tag != ''
+    runs-on: ubuntu-latest
+    # Deployment secrets live in this environment, which only main may use
+    # (Settings > Environments > release > Deployment branches: main).
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: Ithildin-macOS
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+        run: |
+          sha256sum --check SHA256SUMS.txt
+          gh release create "$RELEASE_TAG" Ithildin.dmg SHA256SUMS.txt --target "$GITHUB_SHA" \
+            --title "Ithildin ${RELEASE_TAG#v}" --notes-file release-notes.md --latest
+
+      # The repository is private, so the public download is served by the website.
+      # The key can only run ithildin-receive on the server (tools/deploy/): it takes
+      # the tar, checks SHA256SUMS.txt and swaps the files in /srv/ithildin-releases.
+      # Set up once with tools/setup-release-deploy.sh.
+      - name: Upload the DMG to the website
+        shell: bash
+        env:
+          DEPLOY_KEY: ${{ secrets.ITHILDIN_DEPLOY_KEY }}
+          DEPLOY_HOST: ${{ secrets.ITHILDIN_DEPLOY_HOST }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.ITHILDIN_DEPLOY_KNOWN_HOSTS }}
+        run: |
+          if [[ -z "$DEPLOY_KEY" || -z "$DEPLOY_HOST" || -z "$DEPLOY_KNOWN_HOSTS" ]]; then
+            echo "::warning::Website deploy secrets are not set: the release is on GitHub only. Run tools/setup-release-deploy.sh."
+            exit 0
+          fi
+          key=$(mktemp) kh=$(mktemp)
+          trap 'rm -f "$key" "$kh"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$key" && chmod 600 "$key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$kh"
+          tar -c Ithildin.dmg SHA256SUMS.txt | ssh -i "$key" -o IdentitiesOnly=yes \
+            -o UserKnownHostsFile="$kh" -o StrictHostKeyChecking=yes "$DEPLOY_HOST"

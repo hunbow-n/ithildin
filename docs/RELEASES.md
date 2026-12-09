@@ -1,0 +1,43 @@
+# Releases
+
+`.github/workflows/release.yml` runs on every push and pull request: Go tests,
+the universal app (`build-app.sh`) and the DMG (`tools/make-dmg.sh`).
+
+Every push to `main` with new commits is a release (running the workflow by
+hand on `main` too). The commits decide the version: `feat:` → minor,
+anything else → patch, `!` or `BREAKING CHANGE:` → major; the first release
+takes `internal/hub.Version`. The build stamps that version into the app and
+`ithil`, so `ithil version` and the About box agree. After an update the app
+sees an older daemon running and reinstalls the bundled one.
+
+## Where users download it
+
+The repository is private, so the public link is the website:
+`https://ithildin.ru/download/Ithildin.dmg`. The release job streams a tar of
+the DMG and `SHA256SUMS.txt` over SSH to the server. The key can run nothing
+but `ithildin-receive` (`tools/deploy/`): it checks the checksum and swaps the
+files in `/srv/ithildin-releases`, which the website container serves as is.
+
+## Set up once
+
+```bash
+bash tools/setup-release-deploy.sh      # asks for the server's sudo password once
+```
+
+It creates a release-only SSH key, the `ithildin-deploy` user and
+`/srv/ithildin-releases` on the server, uploads `build/Ithildin.dmg` if present
+to test the path, and stores the key, host and host key as secrets of the
+GitHub environment `release` (limited to `main`, so pull requests never see
+them). The private key is then deleted from the Mac. Without these secrets the
+release stays on GitHub only, with a warning in the run.
+
+## Without CI
+
+```bash
+ITHIL_BUILD_VERSION=0.2.0 bash build-app.sh && tools/make-dmg.sh
+# then, on the server from aintegration (as a user that can write /srv/ithildin-releases):
+ITHILDIN_DMG=/path/Ithildin.dmg make ithildin-release
+```
+
+The app is signed ad hoc, not with an Apple Developer ID, so on first launch
+macOS asks the user to allow it once in System Settings → Privacy & Security.

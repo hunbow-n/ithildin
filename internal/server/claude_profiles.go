@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/mail"
@@ -16,6 +17,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/hunbow-n/ithildin/internal/agents"
 	"github.com/hunbow-n/ithildin/internal/tunlock"
 	"github.com/hunbow-n/ithildin/internal/vault"
 )
@@ -24,10 +26,16 @@ var claudeProfileName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
 
 func (d *Daemon) registerClaudeProfiles(handle func(string, func(http.ResponseWriter, *http.Request))) {
 	handle("GET /api/claude-profiles", func(w http.ResponseWriter, _ *http.Request) {
-		profiles := []vault.ClaudeProfile{}
+		// The saved Tunlock text stays on the daemon; "direct" tells whether there is any.
+		type listed struct {
+			vault.ClaudeProfile
+			Direct bool `json:"direct"`
+		}
+		profiles := []listed{}
 		for _, p := range d.Store.Snapshot().ClaudeProfiles {
+			direct := p.Direct()
 			p.TunlockConfigText = ""
-			profiles = append(profiles, p)
+			profiles = append(profiles, listed{p, direct})
 		}
 		sort.Slice(profiles, func(i, j int) bool { return profiles[i].Name < profiles[j].Name })
 		writeJSON(w, http.StatusOK, profiles)
@@ -47,6 +55,9 @@ func (d *Daemon) registerClaudeProfiles(handle func(string, func(http.ResponseWr
 		current, err := tunlock.ConfigValues(r.Context(), tunlock.InstalledCLI, tunlock.InstalledConfig)
 		if err == nil {
 			for name, p := range d.Store.Snapshot().ClaudeProfiles {
+				if p.Direct() {
+					continue
+				}
 				if cfg, err := configuredTunlock(r.Context(), p); err == nil && cfg == current {
 					active = append(active, name)
 				}
@@ -152,6 +163,48 @@ func (d *Daemon) registerClaudeProfiles(handle func(string, func(http.ResponseWr
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+	handle("GET /api/claude-statusline", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]bool{"enabled": d.Store.Snapshot().Settings.ClaudeStatusLineOn()})
+	})
+	// The user's switch: applies to every account at once.
+	handle("PUT /api/claude-statusline", func(w http.ResponseWriter, r *http.Request) {
+		var input struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := readJSON(r, &input); err != nil {
+			fail(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := d.Store.Update(func(s *vault.State) error {
+			s.Settings.ClaudeStatusLine = &input.Enabled
+			return nil
+		}); err != nil {
+			fail(w, http.StatusInternalServerError, err)
+			return
+		}
+		var errs []error
+		for name := range d.Store.Snapshot().ClaudeProfiles {
+			errs = append(errs, d.syncClaudeStatusLine(name))
+		}
+		if err := errors.Join(errs...); err != nil {
+			fail(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"enabled": input.Enabled})
+	})
+	// Called on every account switch and Claude start.
+	handle("POST /api/claude-profiles/{name}/statusline", func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		if _, ok := d.Store.Snapshot().ClaudeProfiles[name]; !ok || !claudeProfileName.MatchString(name) {
+			fail(w, http.StatusNotFound, fmt.Errorf("Claude profile not found"))
+			return
+		}
+		if err := d.syncClaudeStatusLine(name); err != nil {
+			fail(w, http.StatusInternalServerError, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	handle("GET /api/claude-profiles/{name}", func(w http.ResponseWriter, r *http.Request) {
 		p, ok := d.Store.Snapshot().ClaudeProfiles[r.PathValue("name")]
 		if !ok {
@@ -239,7 +292,9 @@ func (d *Daemon) registerClaudeProfiles(handle func(string, func(http.ResponseWr
 			fail(w, http.StatusBadRequest, err)
 			return
 		}
-		if path == "" {
+		// No configuration at all: a direct profile, for a Mac without Tunlock.
+		direct := path == "" && p.TunlockConfigText == ""
+		if path == "" && !direct {
 			path, err = tunlock.StageConfig(p.TunlockConfigText)
 			if err != nil {
 				fail(w, http.StatusBadRequest, err)
@@ -247,9 +302,11 @@ func (d *Daemon) registerClaudeProfiles(handle func(string, func(http.ResponseWr
 			}
 			defer os.Remove(path)
 		}
-		if _, err := tunlock.ConfigValues(r.Context(), tunlock.InstalledCLI, path); err != nil {
-			fail(w, http.StatusBadRequest, err)
-			return
+		if !direct {
+			if _, err := tunlock.ConfigValues(r.Context(), tunlock.InstalledCLI, path); err != nil {
+				fail(w, http.StatusBadRequest, err)
+				return
+			}
 		}
 		err = d.Store.Update(func(s *vault.State) error {
 			if prev, ok := s.ClaudeProfiles[p.Name]; ok {
@@ -292,4 +349,21 @@ func configuredTunlock(ctx context.Context, p vault.ClaudeProfile) (tunlock.Effe
 	}
 	defer os.Remove(path)
 	return tunlock.ConfigValues(ctx, tunlock.InstalledCLI, path)
+}
+
+// syncClaudeStatusLine makes the account's settings.json match the user's
+// choice. Only Ithildin's own entries are added or removed.
+func (d *Daemon) syncClaudeStatusLine(name string) error {
+	scripts := vault.ClaudeStatusLineDir(d.Dir)
+	on := d.Store.Snapshot().Settings.ClaudeStatusLineOn()
+	if on {
+		if err := agents.InstallClaudeStatusLineScripts(scripts, agents.SystemLanguageRussian()); err != nil {
+			return fmt.Errorf("install status line: %w", err)
+		}
+	}
+	settings := filepath.Join(vault.ClaudeProfileDir(d.Dir, name), "settings.json")
+	if err := agents.SetClaudeStatusLine(settings, scripts, on); err != nil {
+		return fmt.Errorf("status line for %s: %w", name, err)
+	}
+	return nil
 }

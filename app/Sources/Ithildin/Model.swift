@@ -45,7 +45,20 @@ final class Store: ObservableObject {
 
     /// Starts the daemon through launchd if it is not answering.
     func ensureDaemon() async {
-        if await API.shared.healthy() { return }
+        if await API.shared.healthy() {
+            // After an update the old daemon keeps running: replace it with the bundled one.
+            let bundled = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            guard let bundled, let cli = Paths.bundledCLI?.path,
+                  let st: StatusResponse = try? await API.shared.call("GET", "/api/status"),
+                  st.box.version != bundled else { return }
+            _ = await CLI.run(["install"], using: cli)
+            for _ in 0..<20 {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                if await API.shared.healthy() { break }
+            }
+            await refresh()
+            return
+        }
         guard let cli = Paths.bundledCLI?.path ?? CLI.path else { return }
         _ = await CLI.run(["install"], using: cli)
         for _ in 0..<20 {

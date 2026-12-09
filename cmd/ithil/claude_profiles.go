@@ -21,7 +21,7 @@ const tunlockApp = "/Applications/Tunlock.app/Contents/MacOS/Tunlock"
 const installedTunlockConfig = tunlock.InstalledConfig
 
 func cmdClaude(args []string) error {
-	const usage = "usage: ithil claude add NAME EMAIL CONFIG | list | use NAME [--reinstall] [-- ARGS...] | launch [ARGS...] | setup-shell | adopt NAME | reinstall | restore [NAME] | copy-config FROM TO [--only PARTS | --all]"
+	const usage = "usage: ithil claude add NAME EMAIL [CONFIG] | list | use NAME [--reinstall] [-- ARGS...] | launch [ARGS...] | setup-shell | adopt NAME | reinstall | restore [NAME] | copy-config FROM TO [--only PARTS | --all]"
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
@@ -37,24 +37,35 @@ func cmdClaude(args []string) error {
 	}
 	switch args[0] {
 	case "add":
-		if len(args) != 4 {
+		// Without CONFIG the profile is direct: Claude runs without Tunlock.
+		if len(args) != 3 && len(args) != 4 {
 			return errors.New(usage)
 		}
-		path, err := filepath.Abs(args[3])
-		if err != nil {
-			return err
+		profile := vault.ClaudeProfile{Name: args[1], Email: args[2]}
+		if len(args) == 4 {
+			path, err := filepath.Abs(args[3])
+			if err != nil {
+				return err
+			}
+			profile.TunlockConfig = path
 		}
-		return c.do(http.MethodPut, "/api/claude-profiles", vault.ClaudeProfile{Name: args[1], Email: args[2], TunlockConfig: path}, nil)
+		return c.do(http.MethodPut, "/api/claude-profiles", profile, nil)
 	case "list":
 		if len(args) != 1 {
 			return errors.New(usage)
 		}
-		var profiles []vault.ClaudeProfile
+		var profiles []struct {
+			vault.ClaudeProfile
+			Direct bool `json:"direct"`
+		}
 		if err := c.do(http.MethodGet, "/api/claude-profiles", nil, &profiles); err != nil {
 			return err
 		}
 		for _, p := range profiles {
 			source := p.TunlockConfig
+			if p.Direct {
+				source = "(no Tunlock)"
+			}
 			if source == "" {
 				source = "(saved Tunlock configuration)"
 			}
@@ -154,35 +165,9 @@ func useClaudeProfile(c *client, profile vault.ClaudeProfile, args []string, rei
 	if err := syncClaudeArchive(c); err != nil {
 		return err
 	}
-	candidate, err := stageClaudeTunlockConfig(profile)
+	selected, err := switchTunlockFor(profile)
 	if err != nil {
 		return err
-	}
-	defer os.Remove(candidate)
-	selected, err := configValues(tunlockCLI, candidate)
-	if err != nil {
-		return err
-	}
-	current, err := configValues(tunlockCLI, installedTunlockConfig)
-	if err != nil {
-		return err
-	}
-	if selected.Anchor() == "" || selected.Anchor() != current.Anchor() {
-		return errors.New("profile cannot change the active Tunlock firewall anchor")
-	}
-
-	if selected != current {
-		original, err := exec.Command(tunlockCLI, "status", "--porcelain").Output()
-		if err != nil || !strings.Contains("\n"+string(original)+"\n", "\nverdict=protected\n") {
-			return errors.New("turn on the current Tunlock profile before switching to a different configuration")
-		}
-		if err := reviewTunlockProfile(candidate); err != nil {
-			return err
-		}
-		fmt.Fprintln(os.Stderr, "Review the profile in Tunlock and choose Apply and Turn On.")
-		if err := waitTunlockConfig(selected); err != nil {
-			return err
-		}
 	}
 	if err := requireClaudeClosed(); err != nil {
 		return err
@@ -192,6 +177,48 @@ func useClaudeProfile(c *client, profile vault.ClaudeProfile, args []string, rei
 			return err
 		}
 	}
+	return finishClaudeSwitch(c, lock, profile, dir, selected, args)
+}
+
+// switchTunlockFor makes Tunlock use the profile's configuration, asking the
+// user to confirm it in Tunlock when it differs. Nil for a direct profile.
+func switchTunlockFor(profile vault.ClaudeProfile) (*tunlock.EffectiveConfig, error) {
+	if profile.Direct() {
+		return nil, nil
+	}
+	candidate, err := stageClaudeTunlockConfig(profile)
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(candidate)
+	selected, err := configValues(tunlockCLI, candidate)
+	if err != nil {
+		return nil, err
+	}
+	current, err := configValues(tunlockCLI, installedTunlockConfig)
+	if err != nil {
+		return nil, err
+	}
+	if selected.Anchor() == "" || selected.Anchor() != current.Anchor() {
+		return nil, errors.New("profile cannot change the active Tunlock firewall anchor")
+	}
+	if selected != current {
+		original, err := exec.Command(tunlockCLI, "status", "--porcelain").Output()
+		if err != nil || !strings.Contains("\n"+string(original)+"\n", "\nverdict=protected\n") {
+			return nil, errors.New("turn on the current Tunlock profile before switching to a different configuration")
+		}
+		if err := reviewTunlockProfile(candidate); err != nil {
+			return nil, err
+		}
+		fmt.Fprintln(os.Stderr, "Review the profile in Tunlock and choose Apply and Turn On.")
+		if err := waitTunlockConfig(selected); err != nil {
+			return nil, err
+		}
+	}
+	return &selected, nil
+}
+
+func finishClaudeSwitch(c *client, lock *os.File, profile vault.ClaudeProfile, dir string, selected *tunlock.EffectiveConfig, args []string) error {
 	if err := cleanClaudeCache(dir); err != nil {
 		return err
 	}
@@ -330,7 +357,14 @@ func reviewTunlockProfile(path string) error {
 	return nil
 }
 
-func runUnderTunlock(want tunlock.EffectiveConfig, bin string, args ...string) error {
+// runUnderTunlock runs bin through tunlock run after checking that the active
+// Tunlock configuration is want. A nil want is a direct profile: no Tunlock.
+func runUnderTunlock(want *tunlock.EffectiveConfig, bin string, args ...string) error {
+	if want == nil {
+		cmd := exec.Command(bin, args...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		return cmd.Run()
+	}
 	// Give tunlock run the exact bytes that we matched. Its fresh check binds
 	// the approved launch to the guard's hash of the active configuration.
 	config, err := tunlock.ReadConfig(installedTunlockConfig)
@@ -346,7 +380,7 @@ func runUnderTunlock(want tunlock.EffectiveConfig, bin string, args ...string) e
 	if err != nil {
 		return err
 	}
-	if got != want {
+	if got != *want {
 		return errors.New("Tunlock configuration changed before launch")
 	}
 	cmd := exec.Command(tunlockCLI, append([]string{"run", "--", bin}, args...)...)

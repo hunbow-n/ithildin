@@ -24,7 +24,7 @@ fi
 
 echo "Building ithil ${VERSION}..."
 for arch in arm64 amd64; do
-  GOOS=darwin GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$TMP/ithil-$arch" ./cmd/ithil
+  GOOS=darwin GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/hunbow-n/ithildin/internal/hub.Version=${VERSION}" -o "$TMP/ithil-$arch" ./cmd/ithil
 done
 
 echo "Compiling Ithildin.app..."

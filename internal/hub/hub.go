@@ -23,7 +23,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const Version = "0.1.0"
+// Version is set at build time: -ldflags "-X github.com/hunbow-n/ithildin/internal/hub.Version=1.2.3".
+var Version = "0.2.0"
 
 // Builtin is an in-process tool provider.
 type Builtin interface {

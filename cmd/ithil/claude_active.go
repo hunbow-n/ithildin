@@ -69,6 +69,31 @@ func stageClaudeTunlockConfig(profile vault.ClaudeProfile) (string, error) {
 	return tunlock.StageConfig(config)
 }
 
+// activeTunlockFor checks that Tunlock runs the profile's configuration.
+// Nil for a direct profile, which does not use Tunlock.
+func activeTunlockFor(profile vault.ClaudeProfile) (*tunlock.EffectiveConfig, error) {
+	if profile.Direct() {
+		return nil, nil
+	}
+	candidate, err := stageClaudeTunlockConfig(profile)
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(candidate)
+	effective, err := configValues(tunlockCLI, candidate)
+	if err != nil {
+		return nil, err
+	}
+	current, err := configValues(tunlockCLI, installedTunlockConfig)
+	if err != nil {
+		return nil, err
+	}
+	if effective != current {
+		return nil, errors.New("Tunlock does not match the selected Claude account; switch accounts in Ithildin")
+	}
+	return &effective, nil
+}
+
 func runActiveClaude(c *client, name string, args []string, adopt bool) error {
 	authChange := len(args) >= 2 && args[0] == "auth" && (args[1] == "login" || args[1] == "logout")
 	acquire := lockClaudeSession
@@ -90,21 +115,9 @@ func runActiveClaude(c *client, name string, args []string, adopt bool) error {
 	if err := c.do(http.MethodGet, "/api/claude-profiles/"+url.PathEscape(name), nil, &profile); err != nil {
 		return err
 	}
-	candidate, err := stageClaudeTunlockConfig(profile)
+	effective, err := activeTunlockFor(profile)
 	if err != nil {
 		return err
-	}
-	defer os.Remove(candidate)
-	effective, err := configValues(tunlockCLI, candidate)
-	if err != nil {
-		return err
-	}
-	current, err := configValues(tunlockCLI, installedTunlockConfig)
-	if err != nil {
-		return err
-	}
-	if effective != current {
-		return errors.New("Tunlock does not match the selected Claude account; switch accounts in Ithildin")
 	}
 	bin, err := exec.LookPath("claude")
 	if err != nil {
@@ -121,6 +134,7 @@ func runActiveClaude(c *client, name string, args []string, adopt bool) error {
 			if err := configureClaudeProfileIntegration(c, profile.Name); err != nil {
 				return err
 			}
+			syncClaudeStatusLine(c, profile.Name)
 		}
 		return runUnderTunlock(effective, "/usr/bin/env", claudeEnvironment(dir, bin, args)...)
 	}
@@ -142,7 +156,11 @@ func runActiveClaude(c *client, name string, args []string, adopt bool) error {
 	if err := installClaudeShell(); err != nil {
 		return err
 	}
-	return writeActiveClaudeProfile(profile.Name)
+	if err := writeActiveClaudeProfile(profile.Name); err != nil {
+		return err
+	}
+	syncClaudeStatusLine(c, profile.Name)
+	return nil
 }
 
 func claudeProfileLogin(dir, bin, email string) (bool, error) {
@@ -233,4 +251,12 @@ func configureClaudeProfileIntegration(c *client, name string) error {
 		return fmt.Errorf("configure Ithildin integration for Claude profile: %w", err)
 	}
 	return nil
+}
+
+// syncClaudeStatusLine applies the status line choice to the account. A
+// failure is only reported: Claude works without its status line.
+func syncClaudeStatusLine(c *client, name string) {
+	if err := c.do(http.MethodPost, "/api/claude-profiles/"+url.PathEscape(name)+"/statusline", nil, nil); err != nil {
+		fmt.Fprintf(os.Stderr, "ithil: status line not updated: %v\n", err)
+	}
 }

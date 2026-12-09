@@ -371,6 +371,9 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			if s.Integrations == nil {
 				s.Integrations = st.Settings.Integrations
 			}
+			if s.ClaudeStatusLine == nil {
+				s.ClaudeStatusLine = st.Settings.ClaudeStatusLine
+			}
 			st.Settings = s
 			return nil
 		})

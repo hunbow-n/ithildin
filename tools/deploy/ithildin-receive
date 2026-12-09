@@ -1,0 +1,18 @@
+#!/bin/sh
+# Forced command of the release key on the website server (authorized_keys:
+# restrict,command="/usr/local/bin/ithildin-receive"). The key can do nothing
+# but this: read a tar with Ithildin.dmg and SHA256SUMS.txt from stdin, check
+# the checksum and replace the published files. The website serves the folder
+# as /download/ (aintegration: ithildin-site).
+set -eu
+dest=/srv/ithildin-releases
+tmp=$(mktemp -d "$dest/.incoming.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+# At most 500 MB, only the two expected names.
+head -c 500000000 | tar -x -C "$tmp" -f - Ithildin.dmg SHA256SUMS.txt
+cd "$tmp"
+sha256sum -c --status SHA256SUMS.txt
+chmod 644 Ithildin.dmg SHA256SUMS.txt
+mv -f Ithildin.dmg "$dest/Ithildin.dmg"
+mv -f SHA256SUMS.txt "$dest/SHA256SUMS.txt"
+echo "published $(cut -c1-12 "$dest/SHA256SUMS.txt")"

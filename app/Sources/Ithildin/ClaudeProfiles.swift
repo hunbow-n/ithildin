@@ -120,6 +120,7 @@ struct ClaudeProfilesView: View {
 private struct ClaudeAccountsSheet: View {
     private enum Page { case accounts, add, restore, rules }
     private struct RecoveryStatus: Decodable { let available: Bool }
+    private struct StatusLine: Codable { let enabled: Bool }
     private struct NetworkStatus: Decodable {
         let configuredProfiles: [String]
         let verdict: String
@@ -142,6 +143,7 @@ private struct ClaudeAccountsSheet: View {
     @State private var copying = false
     @State private var copyResult: String?
     @State private var copyItems = PortableItem.defaults
+    @State private var statusLine: Bool?
 
     var body: some View {
         Group {
@@ -258,6 +260,7 @@ private struct ClaudeAccountsSheet: View {
             }
 
             Divider()
+            statusLineToggle
             rulesHint
             Button(T("Restore sessions", "Восстановить сессии")) { page = .restore }
                 .buttonStyle(.link)
@@ -269,6 +272,36 @@ private struct ClaudeAccountsSheet: View {
                          "Копия сессий появится после переустановки Claude. Старые чаты доступны в Ithildin."))
                     .font(.caption).foregroundStyle(.secondary)
             }
+        }
+    }
+
+    /// Ithildin's status line in every account; on unless the user turns it off.
+    @ViewBuilder private var statusLineToggle: some View {
+        if let statusLine {
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle(T("Status line with limits and context", "Строка состояния с лимитами и контекстом"), isOn: Binding(
+                    get: { statusLine },
+                    set: { on in Task { await setStatusLine(on) } }
+                ))
+                .toggleStyle(.checkbox)
+                Text(T("Shows the model, effort, what is left of the 5-hour and weekly limits, tokens and context use in the Claude CLI. Applied to every account and on each switch; your own status line is kept.",
+                       "Показывает в Claude CLI модель, effort, остаток 5-часового и недельного лимитов, токены и заполнение контекста. Ставится во все аккаунты и при каждом переключении; свою строку состояния Ithildin не трогает."))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func setStatusLine(_ on: Bool) async {
+        let previous = statusLine
+        statusLine = on
+        do {
+            let r: StatusLine = try await API.shared.call("PUT", "/api/claude-statusline", body: StatusLine(enabled: on))
+            statusLine = r.enabled
+            error = nil
+        } catch {
+            statusLine = previous
+            self.error = error.localizedDescription
         }
     }
 
@@ -428,6 +461,7 @@ private struct ClaudeAccountsSheet: View {
         }
         network = try? await API.shared.call("GET", "/api/claude-profiles/network/status")
         sources = (try? await API.shared.call("GET", "/api/claude-profiles/config/sources")) ?? []
+        statusLine = (try? await API.shared.call("GET", "/api/claude-statusline") as StatusLine)?.enabled
     }
 
     private func sortProfiles() {
@@ -464,13 +498,15 @@ private struct ClaudeAccountsSheet: View {
 }
 
 private struct ClaudeAccountForm: View {
-    private enum Source: Hashable { case file, current, manual }
+    private enum Source: Hashable { case none, file, current, manual }
+    /// Tunlock's CLI; without it the account runs on the Mac's own network.
+    private static let tunlockInstalled = FileManager.default.isExecutableFile(atPath: "/usr/local/bin/tunlock")
     private struct ConfigPreview: Decodable { let text: String }
 
     var cancel: () -> Void
     var didSave: (ClaudeProfile) -> Void
 
-    @State private var source: Source = .file
+    @State private var source: Source = Self.tunlockInstalled ? .file : .none
     @State private var name = ""
     @State private var email = ""
     @State private var config = ""
@@ -497,8 +533,9 @@ private struct ClaudeAccountForm: View {
             }
 
             Divider()
-            Text(T("Tunlock connection", "Подключение Tunlock")).font(.headline)
+            Text(T("Tunlock connection (optional)", "Подключение Tunlock (необязательно)")).font(.headline)
             Picker(T("Configuration source", "Источник конфига"), selection: $source) {
+                Text(T("No Tunlock", "Без Tunlock")).tag(Source.none)
                 Text(T("File", "Файл")).tag(Source.file)
                 Text(T("Current", "Текущий")).tag(Source.current)
                 Text(T("Manual", "Вручную")).tag(Source.manual)
@@ -527,6 +564,14 @@ private struct ClaudeAccountForm: View {
 
     @ViewBuilder private var configOptions: some View {
         switch source {
+        case .none:
+            Text(Self.tunlockInstalled
+                 ? T("Claude will use this Mac's normal network connection.",
+                     "Claude будет работать через обычное подключение этого Mac.")
+                 : T("Tunlock is not installed, so Claude will use this Mac's normal network connection. You can add a Tunlock configuration later.",
+                     "Tunlock не установлен, поэтому Claude будет работать через обычное подключение этого Mac. Конфиг Tunlock можно добавить позже."))
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         case .file:
             HStack {
                 Button(T("Choose .conf file", "Выбрать файл .conf"), action: chooseConfig)
@@ -574,6 +619,7 @@ private struct ClaudeAccountForm: View {
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         switch source {
+        case .none: return true
         case .file: return !config.isEmpty
         case .current: return currentConfig != nil && !loadingCurrent
         case .manual: return !configText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

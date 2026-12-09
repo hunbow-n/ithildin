@@ -15,6 +15,7 @@ enum Snapshot {
             await store.refresh()
             for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", NSAppearance.Name.aqua)] {
                 let a = NSAppearance(named: appearance)
+                NSApp.appearance = a
                 for section in Section.allCases {
                     MainSelection.shared.section = section
                     render(MainWindow().environmentObject(store), size: NSSize(width: 980, height: 680), appearance: a,
@@ -32,7 +33,7 @@ enum Snapshot {
                        to: dir.appendingPathComponent("\(theme)-chats-tree.png"))
                 let found = ChatsModel(layout: .folders)
                 await found.load()
-                found.query = "вклады банков на две недели"
+                found.query = ProcessInfo.processInfo.environment["SNAPSHOT_QUERY"] ?? "вклады банков на две недели"
                 await found.search()
                 if let h = found.hits?.first { await found.open(h.thread, seq: h.seq) }
                 render(ChatsView(model: found).environmentObject(store), size: NSSize(width: 980, height: 680), appearance: a,
@@ -45,15 +46,30 @@ enum Snapshot {
         return true
     }
 
+    /// Reports the scale SNAPSHOT_SCALE asks for (default 1), so text and controls
+    /// draw sharp for the website even with no Retina screen attached.
+    private final class ScaledWindow: NSWindow {
+        var scale: CGFloat = 1
+        override var backingScaleFactor: CGFloat { scale }
+    }
+
     @MainActor private static func render<V: View>(_ view: V, size: NSSize, appearance: NSAppearance?, to url: URL) {
-        let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
+        let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height)
+            .background(Color(nsColor: .windowBackgroundColor)))
         host.frame = NSRect(origin: .zero, size: size)
-        let window = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        let window = ScaledWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.scale = CGFloat(max(1, Int(ProcessInfo.processInfo.environment["SNAPSHOT_SCALE"] ?? "") ?? 1))
         window.appearance = appearance
         host.appearance = appearance
         window.contentView = host
+        // AppKit-backed controls (fields, pickers) only draw in a window that is on screen:
+        // show it far outside the visible area.
+        window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+        window.orderFrontRegardless()
         host.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        host.display()
+        defer { window.orderOut(nil) }
         guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
         host.cacheDisplay(in: host.bounds, to: rep)
         try? rep.representation(using: .png, properties: [:])?.write(to: url)

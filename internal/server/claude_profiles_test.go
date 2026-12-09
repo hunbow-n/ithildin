@@ -237,3 +237,25 @@ func TestClaudeIntegrationWithActiveAccountRemovesGlobalConfig(t *testing.T) {
 		t.Fatalf("turning off must drop only Ithildin's MCP entry, got %s", raw)
 	}
 }
+
+// A Mac without Tunlock: an account with no configuration is saved without
+// asking Tunlock anything and is listed as direct.
+func TestClaudeProfileWithoutTunlock(t *testing.T) {
+	env := setup(t)
+	const path = "/api/claude-profiles"
+	input := vault.ClaudeProfile{Name: "home", DisplayName: "Home", Email: "home@example.org"}
+	if status := env.api(t, http.MethodPut, path, input, nil); status != http.StatusOK {
+		t.Fatalf("save: HTTP %d", status)
+	}
+	var listed []struct {
+		vault.ClaudeProfile
+		Direct bool `json:"direct"`
+	}
+	if status := env.api(t, http.MethodGet, path, nil, &listed); status != http.StatusOK || len(listed) != 1 || !listed[0].Direct {
+		t.Fatalf("list: HTTP %d %+v", status, listed)
+	}
+	var saved vault.ClaudeProfile
+	if status := env.api(t, http.MethodGet, path+"/home", nil, &saved); status != http.StatusOK || !saved.Direct() {
+		t.Fatalf("fetch: HTTP %d %+v", status, saved)
+	}
+}
