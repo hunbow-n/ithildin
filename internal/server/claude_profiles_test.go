@@ -209,6 +209,9 @@ func TestClaudeIntegrationWithActiveAccountRemovesGlobalConfig(t *testing.T) {
 	if got.Name != "claude" || !got.MCP || !got.Masking {
 		t.Fatalf("active account not configured: %+v", got.Status)
 	}
+	if !claudeSwitchOn(env.d) {
+		t.Fatal("the agents list shows Claude off while it is on")
+	}
 	var cfg map[string]map[string]any
 	raw, err := os.ReadFile(global)
 	if err != nil {
@@ -231,6 +234,9 @@ func TestClaudeIntegrationWithActiveAccountRemovesGlobalConfig(t *testing.T) {
 
 	if _, err := env.d.SetIntegration("claude", false); err != nil {
 		t.Fatal(err)
+	}
+	if claudeSwitchOn(env.d) {
+		t.Fatal("the agents list shows Claude on after it was turned off")
 	}
 	raw, _ = os.ReadFile(global)
 	if strings.Contains(string(raw), "ithildin") || !strings.Contains(string(raw), "other.test") {
@@ -258,4 +264,13 @@ func TestClaudeProfileWithoutTunlock(t *testing.T) {
 	if status := env.api(t, http.MethodGet, path+"/home", nil, &saved); status != http.StatusOK || !saved.Direct() {
 		t.Fatalf("fetch: HTTP %d %+v", status, saved)
 	}
+}
+
+func claudeSwitchOn(d *Daemon) bool {
+	for _, it := range d.Integrations() {
+		if it.Name == "claude" {
+			return it.Enabled
+		}
+	}
+	return false
 }

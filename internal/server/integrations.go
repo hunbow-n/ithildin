@@ -51,7 +51,8 @@ func (d *Daemon) Integrations() []Integration {
 		st.Name = integrationName(st.Name)
 		st.MCP = st.MCP && d.validToken(st.MCPToken)
 		st.Masking = st.Masking && d.validToken(st.MaskingToken)
-		out = append(out, Integration{Status: st, Enabled: enabled[a.Name()]})
+		// The switch is stored under the app's key, also for a profile's agent.
+		out = append(out, Integration{Status: st, Enabled: enabled[st.Name]})
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Installed && !out[j].Installed })
 	return out
