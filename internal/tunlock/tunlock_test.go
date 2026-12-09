@@ -120,3 +120,18 @@ func TestNormPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestCommandIgnoresInheritedSnapshot(t *testing.T) {
+	t.Setenv("TUNLOCK_CONF", "/gone/ithil-tunlock-1.conf")
+	p := filepath.Join(t.TempDir(), "tunlock")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\necho \"conf=${TUNLOCK_CONF-unset}\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := Command(context.Background(), p, "status").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(out); got != "conf=unset\n" {
+		t.Fatalf("Tunlock saw an inherited configuration: %q", got)
+	}
+}

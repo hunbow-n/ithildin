@@ -63,11 +63,32 @@ func StageConfig(config string) (string, error) {
 
 type EffectiveConfig string
 
+// Command runs the Tunlock CLI against its installed configuration. A
+// TUNLOCK_CONF inherited from an earlier `tunlock run` names a snapshot that
+// is gone by now; with it every status and config call fails.
+func Command(ctx context.Context, bin string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = InstalledEnv()
+	return cmd
+}
+
+// InstalledEnv is this process's environment without TUNLOCK_CONF.
+func InstalledEnv() []string {
+	env := os.Environ()
+	out := env[:0:0]
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, "TUNLOCK_CONF=") {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
 func ConfigValues(ctx context.Context, bin, path string) (EffectiveConfig, error) {
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "config")
-	cmd.Env = append(os.Environ(), "TUNLOCK_CONF="+path)
+	cmd.Env = append(InstalledEnv(), "TUNLOCK_CONF="+path)
 	data, err := cmd.Output()
 	if err != nil {
 		var status *exec.ExitError

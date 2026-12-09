@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,6 +20,7 @@ import (
 
 const tunlockCLI = tunlock.InstalledCLI
 const tunlockApp = "/Applications/Tunlock.app/Contents/MacOS/Tunlock"
+const tunlockApplyFlag = "--apply-ithildin-profile"
 const installedTunlockConfig = tunlock.InstalledConfig
 
 func cmdClaude(args []string) error {
@@ -202,20 +205,52 @@ func switchTunlockFor(profile vault.ClaudeProfile) (*tunlock.EffectiveConfig, er
 	if selected.Anchor() == "" || selected.Anchor() != current.Anchor() {
 		return nil, errors.New("profile cannot change the active Tunlock firewall anchor")
 	}
-	if selected != current {
-		original, err := exec.Command(tunlockCLI, "status", "--porcelain").Output()
-		if err != nil || !strings.Contains("\n"+string(original)+"\n", "\nverdict=protected\n") {
-			return nil, errors.New("turn on the current Tunlock profile before switching to a different configuration")
-		}
-		if err := reviewTunlockProfile(candidate); err != nil {
+	if selected == current && tunlockProtected(context.Background()) {
+		return &selected, nil
+	}
+	if tunlockCanApply() {
+		fmt.Fprintln(os.Stderr, "Tunlock is switching to this profile. Enter your Mac password to confirm.")
+		if err := applyTunlockProfile(candidate); err != nil {
 			return nil, err
 		}
-		fmt.Fprintln(os.Stderr, "Review the profile in Tunlock and choose Apply and Turn On.")
-		if err := waitTunlockConfig(selected); err != nil {
+		if err := waitTunlockConfig(selected, time.Minute); err != nil {
 			return nil, err
 		}
+		return &selected, nil
+	}
+	// An older Tunlock: the profile waits in its settings for Apply and turn on.
+	if err := reviewTunlockProfile(candidate); err != nil {
+		return nil, err
+	}
+	fmt.Fprintln(os.Stderr, "Review the profile in Tunlock and choose Apply and turn on.")
+	if err := waitTunlockConfig(selected, 3*time.Minute); err != nil {
+		return nil, err
 	}
 	return &selected, nil
+}
+
+// tunlockCanApply reports whether the installed Tunlock applies a profile
+// itself. An older one would start its menu bar app on the unknown flag.
+func tunlockCanApply() bool {
+	binary, err := os.ReadFile(tunlockApp)
+	return err == nil && bytes.Contains(binary, []byte(tunlockApplyFlag))
+}
+
+func reviewTunlockProfile(path string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := tunlock.Command(ctx, tunlockApp, "--review-profile", path).Run(); err != nil {
+		return fmt.Errorf("prepare Tunlock profile for review: %w", err)
+	}
+	if err := exec.CommandContext(ctx, "/usr/bin/open", "-a", "/Applications/Tunlock.app").Run(); err != nil {
+		return fmt.Errorf("open Tunlock to review the saved profile: %w", err)
+	}
+	return nil
+}
+
+func tunlockProtected(ctx context.Context) bool {
+	out, err := tunlock.Command(ctx, tunlockCLI, "status", "--porcelain").Output()
+	return err == nil && strings.Contains("\n"+string(out)+"\n", "\nverdict=protected\n")
 }
 
 func finishClaudeSwitch(c *client, lock *os.File, profile vault.ClaudeProfile, dir string, selected *tunlock.EffectiveConfig, args []string) error {
@@ -273,6 +308,10 @@ func claudeEnvironment(dir, bin string, args []string) []string {
 		"-u", "CLAUDE_CODE_OAUTH_TOKEN", "-u", "CLAUDE_CODE_OAUTH_TOKEN_FILE",
 		"-u", "CLAUDE_CODE_USE_BEDROCK", "-u", "CLAUDE_CODE_USE_VERTEX",
 		"-u", "CLAUDE_CODE_USE_FOUNDRY",
+		// The snapshot `tunlock run` checked is removed once Claude starts.
+		// Left set, it breaks every Tunlock call from Claude's sessions and
+		// from any app, such as Terminal, first started from one.
+		"-u", "TUNLOCK_CONF",
 		"BROWSER=/usr/bin/false", "CLAUDE_CONFIG_DIR=" + dir, bin,
 	}
 	return append(env, args...)
@@ -299,7 +338,7 @@ func cleanClaudeCache(dir string) error {
 }
 
 func requireClaudeClosed() error {
-	out, err := exec.Command(tunlockCLI, "ai-clients").Output()
+	out, err := tunlock.Command(context.Background(), tunlockCLI, "ai-clients").Output()
 	if err != nil {
 		return fmt.Errorf("could not check running Claude clients: %w", err)
 	}
@@ -326,35 +365,45 @@ func configValues(bin, path string) (tunlock.EffectiveConfig, error) {
 	return tunlock.ConfigValues(context.Background(), bin, path)
 }
 
-func waitTunlockConfig(want tunlock.EffectiveConfig) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+func waitTunlockConfig(want tunlock.EffectiveConfig, limit time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
 		current, _ := configValues(tunlockCLI, installedTunlockConfig)
-		out, _ := exec.CommandContext(ctx, tunlockCLI, "status", "--porcelain").Output()
+		out, _ := tunlock.Command(ctx, tunlockCLI, "status", "--porcelain").Output()
 		if current == want && strings.Contains("\n"+string(out)+"\n", "\nverdict=protected\n") {
 			return nil
 		}
 		select {
 		case <-ctx.Done():
-			return errors.New("the selected Tunlock configuration was not confirmed; Claude was not launched")
+			return errors.New("Tunlock did not turn on with the selected profile; Claude was not launched")
 		case <-ticker.C:
 		}
 	}
 }
 
-func reviewTunlockProfile(path string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+// applyTunlockProfile has Tunlock install the profile and turn protection on.
+// Tunlock asks for the administrator password; that prompt is the confirmation.
+func applyTunlockProfile(path string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	if err := exec.CommandContext(ctx, tunlockApp, "--review-profile", path).Run(); err != nil {
-		return fmt.Errorf("prepare Tunlock profile for review: %w", err)
+	var stderr strings.Builder
+	cmd := tunlock.Command(ctx, tunlockApp, tunlockApplyFlag, path)
+	cmd.Stdout, cmd.Stderr = io.Discard, &stderr
+	err := cmd.Run()
+	if err == nil {
+		return nil
 	}
-	if err := exec.CommandContext(ctx, "/usr/bin/open", "-a", "/Applications/Tunlock.app").Run(); err != nil {
-		return fmt.Errorf("open Tunlock to review the saved profile: %w", err)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 2 {
+		return errors.New("the Mac password prompt was cancelled; Tunlock and Claude were not switched")
 	}
-	return nil
+	if why := strings.TrimSpace(stderr.String()); why != "" {
+		return fmt.Errorf("Tunlock did not apply the profile: %s", why)
+	}
+	return fmt.Errorf("Tunlock did not apply the profile: %w", err)
 }
 
 // runUnderTunlock runs bin through tunlock run after checking that the active
@@ -384,7 +433,7 @@ func runUnderTunlock(want *tunlock.EffectiveConfig, bin string, args ...string) 
 		return errors.New("Tunlock configuration changed before launch")
 	}
 	cmd := exec.Command(tunlockCLI, append([]string{"run", "--", bin}, args...)...)
-	cmd.Env = append(os.Environ(), "TUNLOCK_CONF="+tmp)
+	cmd.Env = append(tunlock.InstalledEnv(), "TUNLOCK_CONF="+tmp)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()
 }

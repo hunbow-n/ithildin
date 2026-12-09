@@ -74,7 +74,7 @@ func read(path string) Status {
 	st.Installed = true
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, path, "status", "--porcelain").Output()
+	out, err := Command(ctx, path, "status", "--porcelain").Output()
 	if err != nil && len(out) == 0 {
 		st.ReadError = err.Error()
 		return st

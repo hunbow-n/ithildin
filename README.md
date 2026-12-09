@@ -77,7 +77,7 @@ ithil claude list
 ithil claude use work
 ```
 
-Close running Claude Code sessions before switching. Ithildin syncs the archive, moves aside the selected profile's cache, and shows the configuration in Tunlock for **Apply and Turn On**. An already active configuration skips that prompt. Protection must be on before changing to a different configuration. Ithildin uses `tunlock run` to verify the exit before launching Claude Code or installing it via Homebrew if missing.
+Close running Claude Code sessions before switching. Ithildin syncs the archive, moves aside the selected profile's cache, and has Tunlock apply the profile's configuration and turn protection on; you only confirm with your Mac password. If that configuration is already active and protected, there is no prompt. An older Tunlock instead opens the configuration in its settings for **Apply and turn on**. Ithildin uses `tunlock run` to verify the exit before launching Claude Code or installing it via Homebrew if missing.
 
 Profiles have separate Claude Code directories and share the Ithildin archive. For a first sign-in, type `/login` and open the URL from the terminal manually. Claude Code manages each profile’s login. Ithildin archives default local data and removes the default Keychain login when a profile is activated. To reopen the active profile, run `ithil claude launch`. Switching installs a launcher for the plain `claude` command in new zsh, Bash, and fish sessions. For another shell use `ithil claude launch`.
 

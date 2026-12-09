@@ -39,6 +39,9 @@ func TestClaudeEnvironmentKeepsResumeArguments(t *testing.T) {
 	if !slices.Equal(args[len(args)-len(want):], want) {
 		t.Fatalf("unexpected launcher arguments: %q", args)
 	}
+	if !slices.Contains(args, "TUNLOCK_CONF") {
+		t.Fatalf("Claude would inherit the removed Tunlock snapshot: %q", args)
+	}
 }
 
 func TestClaudeSessionsShareProfileButBlockSwitching(t *testing.T) {
