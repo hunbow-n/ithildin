@@ -1,10 +1,11 @@
 name: Build and release Ithildin
 
 # Every push and pull request: tests and a DMG build.
-# Every push to main with new commits is a release: a tag, a GitHub release (the
-# repository is private) and the DMG on the website server, where
-# https://ithildin.ru/download/Ithildin.dmg serves it. The commits decide how
-# far the version moves: feat → minor, anything else → patch, breaking → major.
+# A push to main with feat, fix, perf or breaking commits is a release: a tag, a
+# GitHub release (the repository is private) and the DMG on the website server,
+# where https://ithildin.ru/download/Ithildin.dmg serves it. The commits decide
+# how far the version moves: fix/perf → patch, feat → minor, breaking → minor
+# on 0.x, major from 1.0.0. Other commits only build.
 # Running the workflow by hand on main does the same.
 
 on:
@@ -87,8 +88,10 @@ jobs:
             done
             printf '%s\n' "$level"
           })
-          # A push to main is a release even with only docs or chore commits.
-          if [[ $bump -eq 0 ]]; then bump=1; fi
+          if [[ $bump -eq 0 ]]; then
+            echo "No release-triggering commits."
+            exit 0
+          fi
           if [[ -n "$previous_tag" ]]; then
             if [[ $bump -eq 3 && $major -gt 0 ]]; then version="$((major + 1)).0.0"
             elif [[ $bump -ge 2 ]]; then version="$major.$((minor + 1)).0"
