@@ -122,8 +122,9 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 	})
 
 	h("GET /api/servers", func(w http.ResponseWriter, r *http.Request) {
+		status := d.Hub.Status()
 		live := map[string]serverView{}
-		for _, u := range d.Hub.Status() {
+		for _, u := range status {
 			live[u.Name] = serverView{State: u.State, Error: u.Error, Tools: u.Tools, ToolNames: u.ToolNames}
 		}
 		var out []serverView
@@ -134,7 +135,7 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			v.Server = s
 			out = append(out, v)
 		}
-		for _, u := range d.Hub.Status() {
+		for _, u := range status {
 			if u.Kind == "builtin" {
 				out = append(out, serverView{Server: vault.Server{Name: u.Name, Kind: "builtin", Enabled: true}, State: u.State, Tools: u.Tools, ToolNames: u.ToolNames})
 			}

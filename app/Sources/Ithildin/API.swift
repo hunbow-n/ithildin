@@ -22,7 +22,7 @@ enum Paths {
 
 // MARK: - Models
 
-struct TunlockStatus: Codable {
+struct TunlockStatus: Codable, Equatable {
     var installed: Bool
     var mode: String?
     var phase: String?
@@ -41,7 +41,7 @@ struct MaskSettings: Codable, Equatable {
     var demaskSecrets: Bool
 }
 
-struct Box: Codable {
+struct Box: Codable, Equatable {
     var version: String
     var listen: String
     var tunlock: TunlockStatus
@@ -56,7 +56,7 @@ struct Box: Codable {
     var chats: ChatStatus?
 }
 
-struct ChatStatus: Codable {
+struct ChatStatus: Codable, Equatable {
     var enabled: Bool
     var threads: Int?
     var projects: Int?
@@ -82,7 +82,7 @@ struct ServerInfo: Codable, Identifiable, Hashable {
     var toolNames: [String]?
 }
 
-struct StatusResponse: Codable {
+struct StatusResponse: Codable, Equatable {
     var box: Box
     var servers: [ServerInfo]
 }
