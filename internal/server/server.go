@@ -283,21 +283,36 @@ func bearer(r *http.Request) string {
 	return ""
 }
 
-// listsTools reports whether r is a tools/list call and leaves the body
-// for the MCP handler to read.
-func listsTools(r *http.Request) bool {
+// awaits reports whether r should wait for servers still connecting:
+// tools/list waits for all of them, tools/call only for the called tool's
+// server (tool is its agent-facing name). The body stays readable for the
+// MCP handler.
+func awaits(r *http.Request) (wait bool, tool string) {
 	if r.Method != http.MethodPost {
-		return false
+		return false, ""
 	}
 	body, err := io.ReadAll(r.Body)
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	if err != nil {
-		return false
+		return false, ""
 	}
 	var msg struct {
 		Method string `json:"method"`
+		Params struct {
+			Name string `json:"name"`
+		} `json:"params"`
 	}
-	return json.Unmarshal(body, &msg) == nil && msg.Method == "tools/list"
+	if json.Unmarshal(body, &msg) != nil {
+		return false, ""
+	}
+	switch msg.Method {
+	case "tools/list":
+		return true, ""
+	case "tools/call":
+		// An agent may call from a tool list cached before a restart.
+		return msg.Params.Name != "", msg.Params.Name
+	}
+	return false, ""
 }
 
 // Handler routes all endpoints.
@@ -314,11 +329,11 @@ func (d *Daemon) Handler() http.Handler {
 	})
 	settled := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Right after a restart, let servers finish connecting so the
-		// agent does not get a short tool list. Only the list waits:
-		// initialize, ping and tool calls answer at once.
-		if listsTools(r) {
+		// agent does not get a short tool list or an unknown tool. Only
+		// the list and calls wait: initialize and ping answer at once.
+		if wait, tool := awaits(r); wait {
 			a, _ := r.Context().Value(ctxKey{}).(vault.Agent)
-			d.Hub.Settle(r.Context(), a, 15*time.Second)
+			d.Hub.Settle(r.Context(), a, tool, 15*time.Second)
 		}
 		mcpHandler.ServeHTTP(w, r)
 	})

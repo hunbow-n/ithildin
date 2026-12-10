@@ -457,10 +457,15 @@ func NeedsApproval(cfg vault.Server, t *mcp.Tool) bool {
 
 // Settle waits while a server the agent can use makes its first connection,
 // but only during the first max after the hub started: later, or during a
-// reconnect, the agent gets the servers that are ready now.
-func (h *Hub) Settle(ctx context.Context, agent vault.Agent, max time.Duration) {
-	deadline := h.started.Add(max)
-	for time.Now().Before(deadline) && h.connecting(agent) {
+// reconnect, the agent gets the servers that are ready now. A non-empty tool
+// (an agent-facing name) narrows the wait to the server that owns it.
+func (h *Hub) Settle(ctx context.Context, agent vault.Agent, tool string, max time.Duration) {
+	waitWhile(ctx, h.started.Add(max), func() bool { return h.connecting(agent, tool) })
+}
+
+// waitWhile polls cond until it turns false, the deadline passes or ctx ends.
+func waitWhile(ctx context.Context, deadline time.Time, cond func() bool) {
+	for time.Now().Before(deadline) && cond() {
 		select {
 		case <-ctx.Done():
 			return
@@ -469,10 +474,13 @@ func (h *Hub) Settle(ctx context.Context, agent vault.Agent, max time.Duration) 
 	}
 }
 
-func (h *Hub) connecting(agent vault.Agent) bool {
+func (h *Hub) connecting(agent vault.Agent, tool string) bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for _, u := range h.ups {
+		if tool != "" && !strings.HasPrefix(tool, safeName(u.Name)+"__") {
+			continue
+		}
 		if u.State == "connecting" && !u.retry && usesServer(agent, u.Name) {
 			return true
 		}
@@ -491,7 +499,6 @@ func usesServer(agent vault.Agent, server string) bool {
 }
 
 // ServerFor builds the MCP server an agent sees.
-
 func (h *Hub) ServerFor(agent vault.Agent) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "ithildin", Title: "Ithildin", Version: Version}, &mcp.ServerOptions{
 		Instructions: "Ithildin: one endpoint for the user's integrations. Tool names are <server>__<tool>. " +

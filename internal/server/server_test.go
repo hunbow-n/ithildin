@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -415,5 +416,30 @@ func TestStuckServerDoesNotDelayRequests(t *testing.T) {
 	}
 	if d := time.Since(start); d > 3*time.Second {
 		t.Fatalf("requests took %s with a server stuck in connecting", d)
+	}
+}
+
+func TestAwaitsKeepsBody(t *testing.T) {
+	for _, c := range []struct {
+		method, body string
+		wait         bool
+		tool         string
+	}{
+		{"POST", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, true, ""},
+		{"POST", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fake__search"}}`, true, "fake__search"},
+		{"POST", `{"jsonrpc":"2.0","id":3,"method":"initialize","params":{}}`, false, ""},
+		{"POST", `not json`, false, ""},
+		{"GET", ``, false, ""},
+	} {
+		r := httptest.NewRequest(c.method, "/mcp", strings.NewReader(c.body))
+		wait, tool := awaits(r)
+		if wait != c.wait || tool != c.tool {
+			t.Errorf("%s %s: got %v %q, want %v %q", c.method, c.body, wait, tool, c.wait, c.tool)
+		}
+		if c.method == "POST" {
+			if rest, _ := io.ReadAll(r.Body); string(rest) != c.body {
+				t.Errorf("body after awaits: %q", rest)
+			}
+		}
 	}
 }
