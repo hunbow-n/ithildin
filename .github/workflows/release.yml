@@ -23,7 +23,9 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-26
+    # Intel: private-repo jobs on the arm64 macos-26 pool often time out
+    # unassigned. swiftc and Go still build both slices of the universal app.
+    runs-on: macos-26-intel
     timeout-minutes: 25
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer

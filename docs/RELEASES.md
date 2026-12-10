@@ -3,6 +3,13 @@
 `.github/workflows/release.yml` runs on every push and pull request: Go tests,
 the universal app (`build-app.sh`) and the DMG (`tools/make-dmg.sh`).
 
+The build runs on `macos-26-intel` with Xcode 26.5. The arm64 `macos-26` pool
+often left this private repository's jobs unassigned until GitHub cancelled
+them after 15 minutes; the public Tunlock repository does not hit this. The
+runner only picks the build tools: the app targets macOS 13 and later
+(`-target …-macos13.0`, `LSMinimumSystemVersion`), so a build from either
+architecture runs on the same Macs.
+
 A push to `main` with `fix:`, `perf:`, `feat:` or breaking commits is a release
 (running the workflow by hand on `main` too); other commits such as `docs:` or
 `chore:` only build. The commits decide the version: `fix:`/`perf:` → patch,
