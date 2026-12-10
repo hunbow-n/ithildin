@@ -27,7 +27,8 @@
    публикует issue и PR, создаёт или меняет коммиты, пушит, мержит,
    ставит теги и публикует релизы только по явному разрешению на каждое
    действие в рамках задачи. При разрешённом push укажите remote и ветку
-   явно. Каждый merge в `main` выпускает релиз и выкладывает DMG на сайт.
+   явно. Merge в `main` с `feat`, `fix`, `perf` или несовместимым изменением
+   выпускает релиз и выкладывает DMG на сайт.
 5. Для исследования (spike) зафиксируйте в issue варианты, результаты,
    ограничения и вывод. Если решение задаёт долговременное правило проекта,
    обновите соответствующий документ в `docs/`. Реализацию оформите
@@ -96,7 +97,7 @@ Choose the type based on what changes for users.
 | `fix:` | Fix behavior without breaking compatibility | Patch |
 | `perf:` | Improve performance without breaking compatibility | Patch |
 | `feat:` | Add a compatible feature | Minor |
-| `docs:`, `test:`, `ci:`, `build:`, `refactor:`, `chore:`, `style:` | Maintain the project without a user-facing change | Patch (every push to `main` is a release) |
+| `docs:`, `test:`, `ci:`, `build:`, `refactor:`, `chore:`, `style:` | Maintain the project without a user-facing release | None |
 
 Mark incompatible changes to the CLI, config, or MCP API with
 `BREAKING CHANGE: <what breaks and how to migrate>` on one line in the

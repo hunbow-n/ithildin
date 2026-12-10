@@ -3,10 +3,11 @@
 `.github/workflows/release.yml` runs on every push and pull request: Go tests,
 the universal app (`build-app.sh`) and the DMG (`tools/make-dmg.sh`).
 
-Every push to `main` with new commits is a release (running the workflow by
-hand on `main` too). The commits decide the version: `feat:` → minor,
-anything else → patch, `!` or `BREAKING CHANGE:` → major; the first release
-takes `internal/hub.Version`. The build stamps that version into the app and
+A push to `main` with `fix:`, `perf:`, `feat:` or breaking commits is a release
+(running the workflow by hand on `main` too); other commits such as `docs:` or
+`chore:` only build. The commits decide the version: `fix:`/`perf:` → patch,
+`feat:` → minor, `!` or `BREAKING CHANGE:` → minor on `0.x` and major from
+`1.0.0`; the first release takes `internal/hub.Version`. The build stamps that version into the app and
 `ithil`, so `ithil version` and the About box agree. After an update the app
 sees an older daemon running and reinstalls the bundled one.
 
