@@ -104,15 +104,21 @@ func TestSettleWaitsOnlyForFirstConnectsTheAgentUses(t *testing.T) {
 	h.ups["other"] = &Upstream{Name: "other", State: "connecting"}
 	h.mu.Unlock()
 	start := time.Now()
-	h.Settle(context.Background(), vault.Agent{Scopes: []string{"slow"}}, time.Minute)
+	h.Settle(context.Background(), vault.Agent{Scopes: []string{"slow"}}, "", time.Minute)
 	// The window after start is over, so even a server the agent uses is not awaited.
-	h.Settle(context.Background(), vault.Agent{Scopes: []string{"*"}}, 0)
+	h.Settle(context.Background(), vault.Agent{Scopes: []string{"*"}}, "", 0)
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("Settle waited %s", d)
 	}
+	// A call to another server's tool does not wait for "other".
+	start = time.Now()
+	h.Settle(context.Background(), vault.Agent{Scopes: []string{"*"}}, "slow__read", time.Minute)
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("Settle for slow__read waited %s on other", d)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	h.Settle(ctx, vault.Agent{Scopes: []string{"other:read"}}, time.Minute)
+	h.Settle(ctx, vault.Agent{Scopes: []string{"other:read"}}, "other__read", time.Minute)
 	if ctx.Err() == nil {
 		t.Fatal("Settle did not wait for the first connect of a server the agent uses")
 	}
