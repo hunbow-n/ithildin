@@ -55,6 +55,7 @@ type Upstream struct {
 	stop    func() // kills a stdio server's whole process group
 	tools   []*mcp.Tool
 	pending bool // queued by Reconnect, not yet picked up by Sync
+	retry   bool // a reconnect, not the first attempt: agents do not wait for it
 }
 
 // close ends the session and kills any processes the server left behind
@@ -86,8 +87,13 @@ type Hub struct {
 	mu       sync.RWMutex
 	ups      map[string]*Upstream
 	builtins map[string]Builtin
-	connMu   sync.Mutex // serialises (re)connects per hub
+	connMu   sync.Mutex // serialises Sync's diff of the config against ups
+	started  time.Time
 }
+
+// connectTimeout bounds one connection attempt, so a server leaves
+// "connecting" for "error" after it.
+const connectTimeout = 45 * time.Second
 
 func New(store *vault.Store, audit *Audit, gate Gate, logDir string) *Hub {
 	return &Hub{
@@ -95,6 +101,7 @@ func New(store *vault.Store, audit *Audit, gate Gate, logDir string) *Hub {
 		Approvals: NewApprovals(),
 		ups:       map[string]*Upstream{},
 		builtins:  map[string]Builtin{},
+		started:   time.Now(),
 	}
 }
 
@@ -105,9 +112,10 @@ func (h *Hub) AddBuiltin(b Builtin) {
 }
 
 // Sync connects new or changed servers and closes removed ones.
+// It returns once its own connections finish; connMu covers only the diff,
+// so a reconnect queued meanwhile does not wait behind a slow server.
 func (h *Hub) Sync(ctx context.Context) {
 	h.connMu.Lock()
-	defer h.connMu.Unlock()
 	st := h.Store.Snapshot()
 	want := map[string]vault.Server{}
 	for _, s := range st.Servers {
@@ -147,6 +155,7 @@ func (h *Hub) Sync(ctx context.Context) {
 		h.ups[cfg.Name] = u
 	}
 	h.mu.Unlock()
+	h.connMu.Unlock()
 	closeAll(stale)
 
 	var wg sync.WaitGroup
@@ -154,9 +163,12 @@ func (h *Hub) Sync(ctx context.Context) {
 		wg.Add(1)
 		go func(u *Upstream) {
 			defer wg.Done()
-			cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+			cctx, cancel := context.WithTimeout(ctx, connectTimeout)
 			defer cancel()
 			sess, stop, tools, err := h.connect(cctx, u.cfg)
+			if err != nil && errors.Is(cctx.Err(), context.DeadlineExceeded) {
+				err = fmt.Errorf("no answer within %s (a sign-in not finished or the host is unreachable): %w", connectTimeout, err)
+			}
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			if h.ups[u.Name] != u {
@@ -222,7 +234,7 @@ func (h *Hub) requeue(name string) *Upstream {
 	}
 	delete(h.ups, name)
 	if u.State != "disabled" && u.State != "draft" {
-		h.ups[name] = &Upstream{Name: u.Name, Kind: u.Kind, cfg: u.cfg, State: "connecting", Since: time.Now().UTC(), pending: true}
+		h.ups[name] = &Upstream{Name: u.Name, Kind: u.Kind, cfg: u.cfg, State: "connecting", Since: time.Now().UTC(), pending: true, retry: true}
 	}
 	return u
 }
@@ -403,23 +415,12 @@ func NeedsApproval(cfg vault.Server, t *mcp.Tool) bool {
 	return writeVerb.MatchString(t.Name)
 }
 
-// ServerFor builds the MCP server an agent sees.
-// Settle waits, up to max, while any server is still connecting.
-func (h *Hub) Settle(ctx context.Context, max time.Duration) {
-	deadline := time.Now().Add(max)
-	for time.Now().Before(deadline) {
-		h.mu.RLock()
-		busy := false
-		for _, u := range h.ups {
-			if u.State == "connecting" {
-				busy = true
-				break
-			}
-		}
-		h.mu.RUnlock()
-		if !busy {
-			return
-		}
+// Settle waits while a server the agent can use makes its first connection,
+// but only during the first max after the hub started: later, or during a
+// reconnect, the agent gets the servers that are ready now.
+func (h *Hub) Settle(ctx context.Context, agent vault.Agent, max time.Duration) {
+	deadline := h.started.Add(max)
+	for time.Now().Before(deadline) && h.connecting(agent) {
 		select {
 		case <-ctx.Done():
 			return
@@ -427,6 +428,29 @@ func (h *Hub) Settle(ctx context.Context, max time.Duration) {
 		}
 	}
 }
+
+func (h *Hub) connecting(agent vault.Agent) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, u := range h.ups {
+		if u.State == "connecting" && !u.retry && usesServer(agent, u.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// usesServer reports whether any of the agent's scopes reaches the server.
+func usesServer(agent vault.Agent, server string) bool {
+	for _, sc := range agent.Scopes {
+		if sc == "*" || sc == server || strings.HasPrefix(sc, server+":") {
+			return true
+		}
+	}
+	return false
+}
+
+// ServerFor builds the MCP server an agent sees.
 
 func (h *Hub) ServerFor(agent vault.Agent) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "ithildin", Title: "Ithildin", Version: Version}, &mcp.ServerOptions{

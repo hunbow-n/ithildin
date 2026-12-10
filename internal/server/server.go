@@ -3,12 +3,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -281,6 +283,23 @@ func bearer(r *http.Request) string {
 	return ""
 }
 
+// listsTools reports whether r is a tools/list call and leaves the body
+// for the MCP handler to read.
+func listsTools(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	body, err := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if err != nil {
+		return false
+	}
+	var msg struct {
+		Method string `json:"method"`
+	}
+	return json.Unmarshal(body, &msg) == nil && msg.Method == "tools/list"
+}
+
 // Handler routes all endpoints.
 func (d *Daemon) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -295,8 +314,12 @@ func (d *Daemon) Handler() http.Handler {
 	})
 	settled := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Right after a restart, let servers finish connecting so the
-		// agent does not get a short tool list.
-		d.Hub.Settle(r.Context(), 15*time.Second)
+		// agent does not get a short tool list. Only the list waits:
+		// initialize, ping and tool calls answer at once.
+		if listsTools(r) {
+			a, _ := r.Context().Value(ctxKey{}).(vault.Agent)
+			d.Hub.Settle(r.Context(), a, 15*time.Second)
+		}
 		mcpHandler.ServeHTTP(w, r)
 	})
 	mux.Handle("/mcp", d.agentAuth(settled))

@@ -96,3 +96,24 @@ func TestReconnectDoesNotWaitForSlowServer(t *testing.T) {
 		}
 	}
 }
+
+func TestSettleWaitsOnlyForFirstConnectsTheAgentUses(t *testing.T) {
+	h := newTestHub(t)
+	h.mu.Lock()
+	h.ups["slow"] = &Upstream{Name: "slow", State: "connecting", retry: true}
+	h.ups["other"] = &Upstream{Name: "other", State: "connecting"}
+	h.mu.Unlock()
+	start := time.Now()
+	h.Settle(context.Background(), vault.Agent{Scopes: []string{"slow"}}, time.Minute)
+	// The window after start is over, so even a server the agent uses is not awaited.
+	h.Settle(context.Background(), vault.Agent{Scopes: []string{"*"}}, 0)
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("Settle waited %s", d)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	h.Settle(ctx, vault.Agent{Scopes: []string{"other:read"}}, time.Minute)
+	if ctx.Err() == nil {
+		t.Fatal("Settle did not wait for the first connect of a server the agent uses")
+	}
+}
