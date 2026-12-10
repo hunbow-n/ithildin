@@ -86,7 +86,7 @@ final class Store: ObservableObject {
     }
 
     private func apply(pending list: [Pending]) {
-        pending = list
+        assign(\.pending, list)
         for p in list where !notified.contains(p.id) {
             notified.insert(p.id)
             Notifier.post(title: T("\(p.agent) wants to run \(p.server).\(p.tool)", "\(p.agent) хочет выполнить \(p.server).\(p.tool)"),
@@ -95,27 +95,33 @@ final class Store: ObservableObject {
     }
 
     func refresh() async {
-        do {
-            let st: StatusResponse = try await API.shared.call("GET", "/api/status")
-            status = st
-            online = true
-            async let s: [SecretInfo] = API.shared.call("GET", "/api/secrets")
-            async let a: [AgentInfo] = API.shared.call("GET", "/api/agents")
-            async let p: [Pending] = API.shared.call("GET", "/api/approvals")
-            async let e: [Event] = API.shared.call("GET", "/api/activity?n=200")
-            async let set: Settings = API.shared.call("GET", "/api/settings")
-            async let ints: [IntegrationInfo] = API.shared.call("GET", "/api/integrations")
-            let srv: [ServerInfo] = (try? await API.shared.call("GET", "/api/servers")) ?? st.servers
-            status?.servers = srv
-            secrets = (try? await s) ?? secrets
-            agents = (try? await a) ?? agents
-            apply(pending: (try? await p) ?? pending)
-            activity = (try? await e) ?? activity
-            if let x = try? await set, x != settings { settings = x }
-            integrations = (try? await ints) ?? integrations
-        } catch {
-            online = false
+        async let stReq: StatusResponse = API.shared.call("GET", "/api/status")
+        async let srv: [ServerInfo] = API.shared.call("GET", "/api/servers")
+        async let s: [SecretInfo] = API.shared.call("GET", "/api/secrets")
+        async let a: [AgentInfo] = API.shared.call("GET", "/api/agents")
+        async let p: [Pending] = API.shared.call("GET", "/api/approvals")
+        async let e: [Event] = API.shared.call("GET", "/api/activity?n=200")
+        async let set: Settings = API.shared.call("GET", "/api/settings")
+        async let ints: [IntegrationInfo] = API.shared.call("GET", "/api/integrations")
+        guard var st = try? await stReq else {
+            assign(\.online, false)
+            return
         }
+        // /api/status lists servers without their settings; showing that list makes the cards flicker.
+        st.servers = (try? await srv) ?? status?.servers ?? st.servers
+        assign(\.status, st)
+        assign(\.online, true)
+        assign(\.secrets, (try? await s) ?? secrets)
+        assign(\.agents, (try? await a) ?? agents)
+        apply(pending: (try? await p) ?? pending)
+        assign(\.activity, (try? await e) ?? activity)
+        assign(\.settings, (try? await set) ?? settings)
+        assign(\.integrations, (try? await ints) ?? integrations)
+    }
+
+    /// Publishes only changes: every write to a @Published property redraws the window.
+    private func assign<T: Equatable>(_ key: ReferenceWritableKeyPath<Store, T>, _ value: T) {
+        if self[keyPath: key] != value { self[keyPath: key] = value }
     }
 
     /// Runs an action and refreshes; errors go to `lastError`.
