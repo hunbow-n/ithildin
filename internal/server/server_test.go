@@ -371,3 +371,49 @@ func TestServerNameWithSlashCanBeTurnedOffAndRemoved(t *testing.T) {
 		}
 	}
 }
+
+// A server stuck in "connecting" (an OAuth sign-in nobody finished) must not
+// delay initialize or tool calls, nor the tool list of an agent that cannot use it.
+func TestStuckServerDoesNotDelayRequests(t *testing.T) {
+	e := setup(t)
+	_ = e.d.Store.Update(func(st *vault.State) error {
+		st.Servers = append(st.Servers, vault.Server{Name: "stuck", Kind: "stdio", Command: "/bin/sh", Args: []string{"-c", "exec sleep 300"}, Enabled: true})
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel) // kills the stuck process
+	go e.d.Hub.Sync(ctx)
+	connecting := func() bool {
+		for _, u := range e.d.Hub.Status() {
+			if u.Name == "stuck" && u.State == "connecting" {
+				return true
+			}
+		}
+		return false
+	}
+	for i := 0; !connecting(); i++ {
+		if i == 100 {
+			t.Fatal("stuck server never started connecting")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	var all, scoped struct {
+		Token string `json:"token"`
+	}
+	e.api(t, "POST", "/api/agents", map[string]any{"name": "claude", "scopes": []string{"*"}}, &all)
+	e.api(t, "POST", "/api/agents", map[string]any{"name": "ro", "scopes": []string{"fake:search"}}, &scoped)
+
+	start := time.Now()
+	s := e.client(t, all.Token) // initialize
+	r, err := s.CallTool(context.Background(), &mcp.CallToolParams{Name: "fake__search", Arguments: map[string]any{"q": "x"}})
+	if err != nil || resultText(r) != "found x" {
+		t.Fatalf("search: %v %q", err, resultText(r))
+	}
+	if names := strings.Join(toolNames(t, e.client(t, scoped.Token)), ","); names != "fake__search" {
+		t.Fatalf("scoped agent sees %s", names)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("requests took %s with a server stuck in connecting", d)
+	}
+}
