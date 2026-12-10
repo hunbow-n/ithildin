@@ -349,7 +349,13 @@ func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession
 	var tools []*mcp.Tool
 	for t, err := range sess.Tools(ctx, nil) {
 		if err != nil {
-			(&Upstream{session: sess, stop: stop}).close()
+			if stop != nil {
+				stop()
+			}
+			// Close sends an HTTP DELETE with no deadline; waiting for it
+			// would keep a server that went silent in "connecting" forever.
+			// shortcut: the goroutine lives until such a server drops the connection.
+			go sess.Close()
 			return nil, nil, nil, err
 		}
 		tools = append(tools, t)
