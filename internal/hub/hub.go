@@ -339,7 +339,14 @@ func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession
 		return nil, nil, nil, fmt.Errorf("unsupported server kind %q", cfg.Kind)
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "ithildin", Version: Version}, nil)
-	sess, err := client.Connect(ctx, transport, nil)
+	var sess *mcp.ClientSession
+	var err error
+	if cfg.Kind == "http" {
+		sess, err = connectBy(ctx, client, transport)
+	} else {
+		// stdio Connect honours ctx, and stop must see the process it starts.
+		sess, err = client.Connect(ctx, transport, nil)
+	}
 	if err != nil {
 		if stop != nil {
 			stop()
@@ -361,6 +368,33 @@ func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession
 		tools = append(tools, t)
 	}
 	return sess, stop, tools, nil
+}
+
+// connectBy is client.Connect bounded by ctx. go-sdk 1.8 opens the
+// standalone SSE stream and sends notifications/initialized without ctx, so
+// a server that goes silent there would hold Connect forever.
+// shortcut: the abandoned Connect lives until such a server drops the connection.
+func connectBy(ctx context.Context, client *mcp.Client, transport mcp.Transport) (*mcp.ClientSession, error) {
+	type result struct {
+		sess *mcp.ClientSession
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		sess, err := client.Connect(ctx, transport, nil)
+		ch <- result{sess, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.sess, r.err
+	case <-ctx.Done():
+		go func() {
+			if r := <-ch; r.sess != nil {
+				_ = r.sess.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	}
 }
 
 type headerRT struct {
