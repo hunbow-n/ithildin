@@ -221,6 +221,13 @@ func (h *Hub) reconnectNow(ctx context.Context, name string) {
 		old.close()
 	}
 	h.Sync(ctx)
+	// A concurrent Sync may have taken the queued entry; wait for its connect.
+	waitWhile(ctx, time.Now().Add(connectTimeout), func() bool {
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		u := h.ups[name]
+		return u != nil && u.State == "connecting"
+	})
 }
 
 // requeue swaps a server for a fresh entry that the next Sync connects,
