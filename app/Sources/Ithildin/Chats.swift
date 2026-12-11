@@ -69,7 +69,7 @@ struct ChatImportButton: View {
                     systemImage: "square.and.arrow.down")
             }
             .disabled(importing)
-            Text("Claude Code · Codex · Qwen Code").font(.caption).foregroundStyle(.secondary)
+            Text("Claude Code · Codex · Qwen Code · OpenCode").font(.caption).foregroundStyle(.secondary)
             if let result {
                 Text(result).font(.caption).foregroundStyle(warning ? Color.orange : Color.secondary)
                     .textSelection(.enabled)
@@ -84,7 +84,7 @@ struct ChatImportButton: View {
         defer { importing = false }
         do {
             let report: ChatImportReport = try await API.shared.call("POST", "/api/chats/sync", timeout: 180)
-            let count = ["claude", "codex", "qwen"].reduce(0) { $0 + (report.imported[$1] ?? 0) }
+            let count = chatAgents.reduce(0) { $0 + (report.imported[$1] ?? 0) }
             let errors = report.errors ?? []
             warning = !errors.isEmpty
             let summary = T("Imported: \(count). Already up to date: \(report.unchanged).",
@@ -111,18 +111,20 @@ func agentLabel(_ s: String) -> String {
     case "claude": return "Claude Code"
     case "codex": return "Codex"
     case "qwen": return "Qwen"
+    case "opencode": return "OpenCode"
     default: return s
     }
 }
 
 /// The agents the archive knows, in the order the filter shows them.
-let chatAgents = ["claude", "codex", "qwen"]
+let chatAgents = ["claude", "codex", "qwen", "opencode"]
 
 func agentShortLabel(_ s: String) -> String {
     switch s {
     case "claude": return "Claude"
     case "codex": return "Codex"
     case "qwen": return "Qwen"
+    case "opencode": return "OpenCode"
     default: return s
     }
 }
@@ -132,6 +134,7 @@ func agentColor(_ s: String) -> Color {
     case "claude": return .orange
     case "codex": return .teal
     case "qwen": return .purple
+    case "opencode": return .indigo
     default: return .gray
     }
 }

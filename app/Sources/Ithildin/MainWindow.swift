@@ -184,8 +184,8 @@ struct ConnectButtons: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                ForEach(["claude", "codex", "cursor", "qwen"], id: \.self) { a in
-                    Button(a.capitalized) { connect(a) }
+                ForEach(["claude", "codex", "cursor", "qwen", "opencode"], id: \.self) { a in
+                    Button(a == "opencode" ? "OpenCode" : a.capitalized) { connect(a) }
                 }
             }
             .disabled(store.busy || !store.online)
@@ -818,6 +818,7 @@ struct IntegrationRow: View {
         if n.contains("Cursor") { return "Трафик Cursor к модели идёт через серверы Cursor, локально его не замаскировать" }
         if n.contains("Codex") { return "Маскирование трафика Codex — в работе" }
         if n.contains("Qwen") { return "Маскирование трафика Qwen — в работе" }
+        if n.contains("OpenCode") { return "Трафик OpenCode пока не маскируется: прокси понимает только API Anthropic" }
         return n
     }
 }

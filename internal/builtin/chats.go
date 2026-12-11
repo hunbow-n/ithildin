@@ -27,7 +27,7 @@ func (c *Chats) Name() string { return "chats" }
 func (c *Chats) Tools() []*mcp.Tool {
 	return []*mcp.Tool{
 		{Name: "search", Annotations: readOnly(),
-			Description: "Search the user's past conversations with every AI agent (Claude Code, Codex, Qwen), across all projects. " +
+			Description: "Search the user's past conversations with every AI agent (Claude Code, Codex, Qwen, OpenCode), across all projects. " +
 				"Use it proactively at the start of a task the user may have done before (\"make the monthly report\"), to find how it was done, " +
 				"and whenever the user refers to an earlier discussion. " +
 				"Matching ignores word endings (Russian and English). For best recall pass the user's words as query and add 2-5 variants: " +
@@ -37,7 +37,7 @@ func (c *Chats) Tools() []*mcp.Tool {
 				"query":             str("What the user remembers, in their words"),
 				"variants":          {Type: "array", Items: &jsonschema.Schema{Type: "string"}, Description: "Alternative phrasings; any may match"},
 				"project":           str("Only projects whose name contains this"),
-				"source":            {Type: "string", Enum: []any{"claude", "codex", "qwen"}, Description: "Only this agent"},
+				"source":            {Type: "string", Enum: []any{"claude", "codex", "qwen", "opencode"}, Description: "Only this agent"},
 				"since":             str("Only after this date, YYYY-MM-DD"),
 				"until":             str("Only before this date, YYYY-MM-DD"),
 				"limit":             {Type: "integer", Description: "1-30, default 10"},
@@ -58,11 +58,11 @@ func (c *Chats) Tools() []*mcp.Tool {
 		{Name: "list_threads", Annotations: readOnly(), Description: "Threads of a project (or all), newest first.",
 			InputSchema: obj(map[string]*jsonschema.Schema{
 				"project": str("Project name or id; empty for all"),
-				"source":  {Type: "string", Enum: []any{"claude", "codex", "qwen"}},
+				"source":  {Type: "string", Enum: []any{"claude", "codex", "qwen", "opencode"}},
 				"limit":   {Type: "integer"},
 			})},
 		{Name: "resume", Annotations: readOnly(),
-			Description: "The shell command that reopens a thread in its own agent (claude --resume, codex resume, qwen --resume), with the right folder.",
+			Description: "The shell command that reopens a thread in its own agent (claude --resume, codex resume, qwen --resume, opencode --session), with the right folder.",
 			InputSchema: obj(map[string]*jsonschema.Schema{"thread": str("Thread id")}, "thread")},
 		{Name: "status", Annotations: readOnly(), Description: "Archive size, counts per agent and the last sync.", InputSchema: obj(nil)},
 		{Name: "active", Annotations: readOnly(),

@@ -240,6 +240,10 @@ func (s *Syncer) Run(ctx context.Context) Report {
 		}
 		put(t)
 	}
+
+	if ocPath := OpenCodeDB(s.Home); statOK(ocPath) {
+		s.syncOpenCode(ctx, ocPath, &r, put)
+	}
 	// Re-group threads whose project rule changed (cheap: cached per cwd).
 	if n, err := s.Store.Regroup(ctx, pr.resolve); err != nil {
 		r.Errors = append(r.Errors, "regroup: "+err.Error())
@@ -252,6 +256,45 @@ func (s *Syncer) Run(ctx context.Context) Report {
 		debug.FreeOSMemory()
 	}
 	return r
+}
+
+func statOK(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+// syncOpenCode imports changed OpenCode sessions.
+func (s *Syncer) syncOpenCode(ctx context.Context, path string, r *Report, put func(*Thread)) {
+	db, err := openRO(path)
+	if err != nil {
+		r.Errors = append(r.Errors, "opencode: "+err.Error())
+		return
+	}
+	defer closeRO(db)
+	metas, err := OpenCodeSessions(ctx, db)
+	if err != nil {
+		r.Errors = append(r.Errors, "opencode: "+err.Error())
+		return
+	}
+	for _, m := range metas {
+		if ctx.Err() != nil {
+			return
+		}
+		r.Scanned["opencode"]++
+		if s.Store.ThreadVersion("opencode", m.ID) == m.Version() {
+			r.Skipped++
+			continue
+		}
+		t, err := ParseOpenCode(ctx, db, m)
+		if err != nil {
+			r.Errors = append(r.Errors, "opencode "+m.ID+": "+err.Error())
+			continue
+		}
+		if len(t.Msgs) == 0 {
+			continue
+		}
+		put(t)
+	}
 }
 
 func versionOf(st os.FileInfo) string {
