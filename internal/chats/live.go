@@ -426,7 +426,7 @@ func procAlive(pid int, procStart string) bool {
 		return false
 	}
 	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
-	if err != nil || int(kp.Proc.P_pid) != pid {
+	if err != nil || int(kp.Proc.P_pid) != pid || exiting(kp.Proc.P_flag, kp.Proc.P_stat) {
 		return false
 	}
 	want, err := time.Parse("Mon Jan 2 15:04:05 2006", strings.Join(strings.Fields(procStart), " "))
@@ -438,6 +438,13 @@ func procAlive(pid int, procStart string) bool {
 	d := time.Unix(kp.Proc.P_starttime.Sec, 0).UTC().Sub(want).Abs()
 	r := d % (15 * time.Minute)
 	return d <= 14*time.Hour+2*time.Second && (r <= 2*time.Second || r >= 15*time.Minute-2*time.Second)
+}
+
+// exiting reports a process that is a zombie or stuck in exit (ps state E):
+// a closed terminal can leave Claude like that for weeks.
+func exiting(flag int32, stat int8) bool {
+	const pWexit, sZomb = 0x2000, 5 // P_WEXIT and SZOMB from <sys/proc.h>
+	return flag&pWexit != 0 || stat == sZomb
 }
 
 func msTime(ms int64) time.Time {
