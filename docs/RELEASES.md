@@ -15,8 +15,10 @@ A push to `main` with `fix:`, `perf:`, `feat:` or breaking commits is a release
 `chore:` only build. The commits decide the version: `fix:`/`perf:` → patch,
 `feat:` → minor, `!` or `BREAKING CHANGE:` → minor on `0.x` and major from
 `1.0.0`; the first release takes `internal/hub.Version`. The build stamps that version into the app and
-`ithil`, so `ithil version` and the About box agree. After an update the app
-sees an older daemon running and reinstalls the bundled one.
+`ithil`, so `ithil version` and the About box agree. It also stamps a build ID
+(commit and build time) into both. When the running daemon reports another
+version or build ID, the app reinstalls the bundled one, so two builds of the
+same version replace each other too.
 
 ## Where users download it
 

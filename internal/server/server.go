@@ -213,6 +213,7 @@ func (d *Daemon) boxStatus() map[string]any {
 	pending := d.Hub.Approvals.List()
 	return map[string]any{
 		"version":      hub.Version,
+		"build":        hub.Build,
 		"listen":       st.Settings.Listen,
 		"uptime_s":     int(time.Since(d.start).Seconds()),
 		"tunlock":      ts,
