@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -144,4 +145,23 @@ func TestParseLsof(t *testing.T) {
 	if got := parseLsof([]byte(out), dir); len(got) != 1 || got[0] != dir+"/a.jsonl" {
 		t.Fatalf("parseLsof = %v", got)
 	}
+}
+
+func TestProcAliveSkipsZombie(t *testing.T) {
+	cmd := exec.Command("true")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Wait()
+	pid := cmd.Process.Pid
+	for i := 0; i < 100; i++ { // not reaped, so it turns into a zombie once it exits
+		if kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid); err == nil && kp.Proc.P_stat == 5 {
+			if procAlive(pid, "") {
+				t.Fatal("a zombie counts as alive")
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the child never became a zombie")
 }
