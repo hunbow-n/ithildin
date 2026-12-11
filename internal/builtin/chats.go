@@ -19,6 +19,7 @@ type Chats struct {
 	Store  *chats.Store
 	Sync   *chats.Syncer
 	Redact chats.Redactor // removes secrets from returned text
+	Active func(ctx context.Context) []chats.Session
 }
 
 func (c *Chats) Name() string { return "chats" }
@@ -64,6 +65,11 @@ func (c *Chats) Tools() []*mcp.Tool {
 			Description: "The shell command that reopens a thread in its own agent (claude --resume, codex resume, qwen --resume), with the right folder.",
 			InputSchema: obj(map[string]*jsonschema.Schema{"thread": str("Thread id")}, "thread")},
 		{Name: "status", Annotations: readOnly(), Description: "Archive size, counts per agent and the last sync.", InputSchema: obj(nil)},
+		{Name: "active", Annotations: readOnly(),
+			Description: "Agent sessions running on this Mac now (Claude Code, Codex, Qwen), without message text. " +
+				"state: working (activity model or tool), waiting (activity user: the agent asks the user; approval: an Ithildin approval is pending), " +
+				"paused (the process is open but idle). thread is the archive id for get_thread; guessed means the process could not be checked.",
+			InputSchema: obj(nil)},
 	}
 }
 
@@ -222,6 +228,11 @@ func (c *Chats) Call(ctx context.Context, agent vault.Agent, tool string, args j
 			return nil, err
 		}
 		return text(chats.ResumeCommand(t)), nil
+	case "active":
+		if c.Active == nil {
+			return nil, fmt.Errorf("live sessions are not available")
+		}
+		return text(c.Active(ctx)), nil
 	case "status":
 		st, err := c.Store.Stats()
 		if err != nil {

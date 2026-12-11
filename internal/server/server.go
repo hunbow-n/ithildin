@@ -41,6 +41,7 @@ type Daemon struct {
 	Proxy   *proxy.Proxy
 	Chats   *chats.Store
 	Sync    *chats.Syncer
+	Live    *chats.Live
 
 	table        *mask.Table
 	masker       atomic.Pointer[mask.Masker]
@@ -126,7 +127,8 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 		}
 		d.Chats = cs
 		d.Sync = &chats.Syncer{Store: cs, Home: home, Redact: d.redactSecrets, ClaudeProfilesDir: vault.ClaudeProfilesDir(dir)}
-		d.Hub.AddBuiltin(&builtin.Chats{Store: cs, Sync: d.Sync, Redact: d.redactSecrets})
+		d.Live = &chats.Live{Home: home, ClaudeProfilesDir: vault.ClaudeProfilesDir(dir), Store: cs}
+		d.Hub.AddBuiltin(&builtin.Chats{Store: cs, Sync: d.Sync, Redact: d.redactSecrets, Active: d.sessions})
 	}
 	d.Proxy = &proxy.Proxy{
 		Upstream: st.Settings.Upstream,
@@ -387,6 +389,35 @@ func (d *Daemon) syncChats(ctx context.Context) {
 		}
 		t.Reset(time.Minute)
 	}
+}
+
+// sessions lists running agent sessions and marks those whose tool call
+// waits in the approval queue.
+func (d *Daemon) sessions(ctx context.Context) []chats.Session {
+	ss := markApprovals(d.Live.Sessions(ctx), d.Hub.Approvals.List())
+	chats.SortSessions(ss)
+	return ss
+}
+
+// markApprovals matches a session's running tool by its agent-facing name:
+// MCP calls carry no session id, but the agent names the tool
+// mcp__<ithildin alias>__<server>__<tool>.
+func markApprovals(ss []chats.Session, pending []hub.Pending) []chats.Session {
+	used := map[string]bool{}
+	for i := range ss {
+		s := &ss[i]
+		if s.Activity != chats.ActTool {
+			continue
+		}
+		for _, p := range pending {
+			if !used[p.ID] && strings.HasSuffix(s.Tool, "__"+hub.ToolName(p.Server, p.Tool)) {
+				used[p.ID] = true
+				s.State, s.Activity, s.Approval = "waiting", chats.ActApproval, p.ID
+				break
+			}
+		}
+	}
+	return ss
 }
 
 func (d *Daemon) chatStatus() map[string]any {

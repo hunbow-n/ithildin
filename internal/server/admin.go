@@ -421,6 +421,12 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 	h("GET /api/chats/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, d.chatStatus())
 	})
+	h("GET /api/sessions", func(w http.ResponseWriter, r *http.Request) {
+		if !chatsOn(w) {
+			return
+		}
+		writeJSON(w, 200, d.sessions(r.Context()))
+	})
 	h("POST /api/chats/sync", func(w http.ResponseWriter, r *http.Request) {
 		if !chatsOn(w) {
 			return
