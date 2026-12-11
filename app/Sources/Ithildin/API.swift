@@ -43,6 +43,7 @@ struct MaskSettings: Codable, Equatable {
 
 struct Box: Codable, Equatable {
     var version: String
+    var build: String?
     var listen: String
     var tunlock: TunlockStatus
     var tunlockGate: String

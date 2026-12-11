@@ -26,6 +26,10 @@ import (
 // Version is set at build time: -ldflags "-X github.com/hunbow-n/ithildin/internal/hub.Version=1.2.3".
 var Version = "0.2.0"
 
+// Build identifies one build of the app and its daemon (set like Version);
+// the app compares it to replace a daemon built from other code.
+var Build = ""
+
 // Builtin is an in-process tool provider.
 type Builtin interface {
 	Name() string

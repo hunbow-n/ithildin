@@ -98,7 +98,11 @@ func main() {
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 	case "version", "--version":
-		fmt.Println("ithil " + hub.Version)
+		if hub.Build != "" {
+			fmt.Println("ithil " + hub.Version + " (" + hub.Build + ")")
+		} else {
+			fmt.Println("ithil " + hub.Version)
+		}
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", os.Args[1], usage)
 		os.Exit(2)

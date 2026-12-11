@@ -7,6 +7,11 @@ ROOT=$PWD
 OUT=$ROOT/build
 APP=$OUT/Ithildin.app
 VERSION=${ITHIL_BUILD_VERSION:-0.1.0}
+# One ID per build, stamped into the app and ithil: the app replaces a daemon
+# whose ID differs, even when the version is the same.
+SHA=$(git rev-parse --short HEAD 2>/dev/null || echo nogit)
+git diff --quiet HEAD 2>/dev/null || SHA="$SHA-dirty"
+BUILD="$SHA.$(date -u +%Y%m%dT%H%M%SZ)"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
@@ -22,9 +27,9 @@ YAML
   FLAGS=(-vfsoverlay "$TMP/overlay.yaml" -Xcc -ivfsoverlay -Xcc "$TMP/overlay.yaml")
 fi
 
-echo "Building ithil ${VERSION}..."
+echo "Building ithil ${VERSION} (${BUILD})..."
 for arch in arm64 amd64; do
-  GOOS=darwin GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/hunbow-n/ithildin/internal/hub.Version=${VERSION}" -o "$TMP/ithil-$arch" ./cmd/ithil
+  GOOS=darwin GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/hunbow-n/ithildin/internal/hub.Version=${VERSION} -X github.com/hunbow-n/ithildin/internal/hub.Build=${BUILD}" -o "$TMP/ithil-$arch" ./cmd/ithil
 done
 
 echo "Compiling Ithildin.app..."
@@ -38,7 +43,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 lipo -create "$TMP/Ithildin-arm64" "$TMP/Ithildin-x86_64" -output "$APP/Contents/MacOS/Ithildin"
 lipo -create "$TMP/ithil-arm64" "$TMP/ithil-amd64" -output "$APP/Contents/Resources/ithil"
 lipo -create "$TMP/ithil-arm64" "$TMP/ithil-amd64" -output "$OUT/ithil"
-sed "s/@VERSION@/$VERSION/g" app/Info.plist > "$APP/Contents/Info.plist"
+sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD@/$BUILD/g" app/Info.plist > "$APP/Contents/Info.plist"
 if [[ -f app/Resources/AppIcon.icns ]]; then cp app/Resources/AppIcon.icns "$APP/Contents/Resources/"; fi
 chmod 755 "$APP/Contents/Resources/ithil"
 codesign --force --deep --sign - "$APP"
