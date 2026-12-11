@@ -226,7 +226,9 @@ struct SessionRow: View {
             } else {
                 Text(doing).foregroundStyle(.secondary).lineLimit(1)
             }
-            Text(s.last, style: .time).font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
+            // A session idle since an earlier day needs the date, not just the time.
+            Text(s.last, format: Calendar.current.isDateInToday(s.last) ? .dateTime.hour().minute() : .dateTime.day().month().hour().minute())
+                .font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
             if let t = s.thread, t > 0 {
                 Button { selection.thread = t; selection.section = .chats } label: { Image(systemName: "text.bubble") }
                     .buttonStyle(.borderless).help(T("Open in the chat archive", "Открыть в архиве чатов"))
