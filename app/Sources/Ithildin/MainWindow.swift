@@ -116,6 +116,20 @@ struct OverviewView: View {
                 Metric(value: "\(store.agents.count)", label: T("agents", "агентов"))
             }
         }
+        if !store.sessions.isEmpty {
+            Card(title: T("Now", "Сейчас")) {
+                let active = store.sessions.filter { $0.state != "paused" }
+                let paused = store.sessions.filter { $0.state == "paused" }
+                if !active.isEmpty {
+                    Text(T("Active", "Активна")).font(.caption.bold()).foregroundStyle(.secondary)
+                    ForEach(active) { SessionRow(s: $0) }
+                }
+                if !paused.isEmpty {
+                    Text(T("Paused", "На паузе")).font(.caption.bold()).foregroundStyle(.secondary)
+                    ForEach(paused) { SessionRow(s: $0) }
+                }
+            }
+        }
         Card(title: T("Chat archive", "Архив чатов")) {
             ChatImportButton()
         }
@@ -188,6 +202,46 @@ struct ConnectButtons: View {
             result = r.output
             store.busy = false
             await store.refresh()
+        }
+    }
+}
+
+struct SessionRow: View {
+    let s: LiveSession
+    @ObservedObject var selection = MainSelection.shared
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            StatusDot(color: s.approval != nil ? .orange : s.state == "paused" ? .secondary : .green)
+            VStack(alignment: .leading, spacing: 2) {
+                let head = s.title ?? s.project ?? agentLabel(s.source)
+                Text(head).lineLimit(1)
+                Text([agentLabel(s.source), s.profile, s.project].compactMap { $0 }.filter { !$0.isEmpty && $0 != head }.joined(separator: " · "))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if s.approval != nil {
+                Button(T("Waiting for approval", "Ждёт одобрения")) { selection.section = .approvals }
+                    .buttonStyle(.link).foregroundStyle(.orange)
+            } else {
+                Text(doing).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Text(s.last, style: .time).font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
+            if let t = s.thread, t > 0 {
+                Button { selection.thread = t; selection.section = .chats } label: { Image(systemName: "text.bubble") }
+                    .buttonStyle(.borderless).help(T("Open in the chat archive", "Открыть в архиве чатов"))
+            }
+        }
+        .font(.callout)
+    }
+
+    private var doing: String {
+        if s.state == "paused" { return T("paused", "на паузе") }
+        switch s.activity {
+        case "model": return T("thinking", "думает")
+        case "tool": return s.tool ?? T("running a tool", "выполняет инструмент")
+        case "user": return T("waiting for you", "ждёт вас")
+        default: return s.state == "waiting" ? T("waiting", "ждёт") : T("working", "работает")
         }
     }
 }

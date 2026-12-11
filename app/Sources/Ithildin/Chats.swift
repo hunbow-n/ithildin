@@ -344,6 +344,12 @@ struct ChatsView: View {
             viewer.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .task { if m.projects.isEmpty && m.flat.isEmpty { await m.load() } }
+        .task {
+            // The Chats section is rebuilt on every visit, so a thread picked on Overview is read once here.
+            guard let id = MainSelection.shared.thread else { return }
+            MainSelection.shared.thread = nil
+            if let d: ThreadDetail = try? await API.shared.call("GET", "/api/chats/threads/\(id)?tools=0") { await m.open(d.thread) }
+        }
     }
 
     private var searchBar: some View {

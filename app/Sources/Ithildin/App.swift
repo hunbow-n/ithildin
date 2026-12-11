@@ -76,4 +76,6 @@ enum Windows {
 final class MainSelection: ObservableObject {
     static let shared = MainSelection()
     @Published var section: Section = .overview
+    /// Archive thread to open when the Chats section appears.
+    @Published var thread: Int64?
 }
