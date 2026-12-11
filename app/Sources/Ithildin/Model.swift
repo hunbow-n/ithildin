@@ -12,6 +12,7 @@ final class Store: ObservableObject {
     @Published var agents: [AgentInfo] = []
     @Published var pending: [Pending] = []
     @Published var activity: [Event] = []
+    @Published var sessions: [LiveSession] = []
     @Published var settings: Settings?
     @Published var integrations: [IntegrationInfo] = []
     @Published var lastError: String?
@@ -106,6 +107,7 @@ final class Store: ObservableObject {
         async let e: [Event] = API.shared.call("GET", "/api/activity?n=200")
         async let set: Settings = API.shared.call("GET", "/api/settings")
         async let ints: [IntegrationInfo] = API.shared.call("GET", "/api/integrations")
+        async let live: [LiveSession] = API.shared.call("GET", "/api/sessions")
         guard var st = try? await stReq else {
             assign(\.online, false)
             return
@@ -120,6 +122,8 @@ final class Store: ObservableObject {
         assign(\.activity, (try? await e) ?? activity)
         assign(\.settings, (try? await set) ?? settings)
         assign(\.integrations, (try? await ints) ?? integrations)
+        // shortcut: a failed call keeps the last list, so a daemon restarted with the archive off shows stale rows until the app restarts.
+        assign(\.sessions, (try? await live) ?? sessions)
     }
 
     /// Publishes only changes: every write to a @Published property redraws the window.

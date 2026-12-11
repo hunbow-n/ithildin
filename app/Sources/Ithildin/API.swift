@@ -118,6 +118,28 @@ struct Pending: Codable, Identifiable, Hashable {
     var created: Date
 }
 
+/// A running agent session from /api/sessions.
+struct LiveSession: Codable, Identifiable, Hashable {
+    // One Claude session can be open in two processes.
+    var id: String { "\(source)-\(sid)-\(pid ?? 0)" }
+    var source: String
+    var sid: String
+    var profile: String?
+    var pid: Int?
+    var project: String?
+    var title: String?
+    var thread: Int64?
+    var state: String
+    var activity: String?
+    var tool: String?
+    var approval: String?
+    var last: Date
+
+    enum CodingKeys: String, CodingKey {
+        case source, sid = "id", profile, pid, project, title, thread, state, activity, tool, approval, last
+    }
+}
+
 struct Event: Codable, Identifiable, Hashable {
     var id: String { "\(time.timeIntervalSince1970)-\(kind)-\(tool ?? "")-\(server ?? "")" }
     var time: Date
