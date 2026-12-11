@@ -318,7 +318,20 @@ func plistPath() string {
 	return filepath.Join(home, "Library", "LaunchAgents", label+".plist")
 }
 
+// checkLaunchdHome refuses to touch the launchd job from a separate
+// ITHIL_HOME: the label and plist are shared, so a demo daemon would
+// replace the user's real one.
+func checkLaunchdHome() error {
+	if d := vault.Dir(); filepath.Clean(d) != filepath.Clean(vault.DefaultDir()) {
+		return fmt.Errorf("ITHIL_HOME=%s is not the standard vault; the login item serves only %s. Run this daemon with `ithil serve` instead", d, vault.DefaultDir())
+	}
+	return nil
+}
+
 func cmdInstall() error {
+	if err := checkLaunchdHome(); err != nil {
+		return err
+	}
 	self, err := os.Executable()
 	if err != nil {
 		return err
@@ -394,6 +407,9 @@ func cmdInstall() error {
 }
 
 func cmdUninstall() error {
+	if err := checkLaunchdHome(); err != nil {
+		return err
+	}
 	uid := fmt.Sprint(os.Getuid())
 	_ = exec.Command("launchctl", "bootout", "gui/"+uid+"/"+label).Run()
 	_ = os.Remove(plistPath())

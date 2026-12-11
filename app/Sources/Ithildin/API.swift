@@ -8,11 +8,14 @@ enum Lang {
 }
 
 enum Paths {
+    static let defaultSupport = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/Ithildin")
     static let support: URL = {
-        if let h = ProcessInfo.processInfo.environment["ITHIL_HOME"] { return URL(fileURLWithPath: h) }
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Ithildin")
+        if let h = ProcessInfo.processInfo.environment["ITHIL_HOME"], !h.isEmpty { return URL(fileURLWithPath: h) }
+        return defaultSupport
     }()
+    /// launchd serves only the default vault; a separate ITHIL_HOME (snapshots) runs its own daemon.
+    static var ownsLaunchd: Bool { support.standardizedFileURL.path == defaultSupport.standardizedFileURL.path }
     static var adminToken: URL { support.appendingPathComponent("admin.token") }
     static var daemonInfo: URL { support.appendingPathComponent("daemon.json") }
     static var installedCLI: URL { support.appendingPathComponent("bin/ithil") }
