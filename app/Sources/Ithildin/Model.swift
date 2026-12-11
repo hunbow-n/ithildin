@@ -46,6 +46,7 @@ final class Store: ObservableObject {
 
     /// Starts the daemon through launchd if it is not answering.
     func ensureDaemon() async {
+        guard Paths.ownsLaunchd else { return }
         if await API.shared.healthy() {
             // After an update the old daemon keeps running: replace it with the bundled one.
             // The build ID tells apart builds of the same version.

@@ -159,6 +159,11 @@ func Dir() string {
 	if d := os.Getenv("ITHIL_HOME"); d != "" {
 		return d
 	}
+	return DefaultDir()
+}
+
+// DefaultDir is the vault directory used when ITHIL_HOME is not set.
+func DefaultDir() string {
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, "Library", "Application Support", "Ithildin")
 }
