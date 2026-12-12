@@ -66,7 +66,7 @@ struct MenuView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(Array(recent)) { e in
                             HStack(spacing: 6) {
-                                StatusDot(color: e.outcome == "ok" ? .green : (e.outcome == "denied" || e.outcome == "blocked" ? .orange : .red))
+                                eventDot(e.outcome)
                                 Text(e.kind == "proxy" ? (e.model ?? "model") : "\(e.server ?? "").\(e.tool ?? "")")
                                     .lineLimit(1)
                                 Spacer()
