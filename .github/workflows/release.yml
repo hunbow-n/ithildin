@@ -1,6 +1,9 @@
 name: Build and release Ithildin
 
-# Every push and pull request: tests and a DMG build.
+# Every push to main that changes more than Markdown: tests and a DMG build.
+# Pull requests do not run it: macOS minutes are the costly part of CI, and the
+# same checks run locally before a PR (AGENTS.md). Running it by hand on a
+# branch builds without releasing, for changes to the build or this workflow.
 # A push to main with feat, fix, perf or breaking commits is a release: a tag, a
 # GitHub release (the repository is private) and the DMG on the website server,
 # where https://ithildin.ru/download/Ithildin.dmg serves it. The commits decide
@@ -9,9 +12,10 @@ name: Build and release Ithildin
 # Running the workflow by hand on main does the same.
 
 on:
-  pull_request:
   push:
     branches: [main]
+    # Docs-only commits never release, so they need no macOS build.
+    paths-ignore: ['**.md']
   workflow_dispatch:
 
 permissions:

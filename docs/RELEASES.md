@@ -1,7 +1,12 @@
 # Releases
 
-`.github/workflows/release.yml` runs on every push and pull request: Go tests,
-the universal app (`build-app.sh`) and the DMG (`tools/make-dmg.sh`).
+`.github/workflows/release.yml` runs on every push to `main` that changes more
+than Markdown: Go tests, the universal app (`build-app.sh`) and the DMG
+(`tools/make-dmg.sh`). Pull requests do not run it, to save macOS minutes;
+the same checks run locally before a PR. To build a branch on CI, for example
+a change to the build or the workflow, run it by hand:
+`gh workflow run release.yml --ref <branch>`. A run outside `main` never
+releases.
 
 The build runs on `macos-26-intel` with Xcode 26.5. The arm64 `macos-26` pool
 often left this private repository's jobs unassigned until GitHub cancelled
