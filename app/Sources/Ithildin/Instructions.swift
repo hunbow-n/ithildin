@@ -72,8 +72,8 @@ struct InstructionsCard: View {
                 .accessibilityLabel(T("Shared instructions", "Общие инструкции"))
             HStack {
                 Menu(T("Take from an agent", "Взять у агента")) {
-                    ForEach(sources, id: \.self) { f in
-                        Button(sourceTitle(f)) { take(f) }
+                    ForEach(sources, id: \.file) { src in
+                        Button(sourceTitle(src.file) + " — " + src.readers.joined(separator: ", ")) { take(src.file) }
                     }
                 }
                 .fixedSize()
@@ -273,15 +273,27 @@ struct InstructionsCard: View {
         (state?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Instructions files a draft can start from.
-    private var sources: [InstructionFile] {
-        var seen = Set<String>()
-        return (state?.agents ?? []).flatMap { $0.targets.flatMap(\.files) }
-            .filter { $0.kind == "instructions" && seen.insert($0.real ?? $0.path).inserted }
+    /// Instructions files a draft can start from, once per real file, with
+    /// every agent that reads it (several do through symlinks).
+    private var sources: [(file: InstructionFile, readers: [String])] {
+        var out: [(file: InstructionFile, readers: [String])] = []
+        for a in state?.agents ?? [] {
+            for t in a.targets {
+                let who = t.account.map { "\(a.title) (\($0))" } ?? a.title
+                for f in t.files where f.kind == "instructions" {
+                    if let i = out.firstIndex(where: { ($0.file.real ?? $0.file.path) == (f.real ?? f.path) }) {
+                        if !out[i].readers.contains(who) { out[i].readers.append(who) }
+                    } else {
+                        out.append((f, [who]))
+                    }
+                }
+            }
+        }
+        return out
     }
 
     private func sourceTitle(_ f: InstructionFile) -> String {
-        f.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+        (f.real ?? f.path).replacingOccurrences(of: NSHomeDirectory(), with: "~")
     }
 
     /// Fills the editor from an agent's file, without Ithildin's own block.
