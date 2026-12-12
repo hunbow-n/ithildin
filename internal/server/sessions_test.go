@@ -21,8 +21,11 @@ func TestMarkApprovals(t *testing.T) {
 	}
 	created := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	args := `{"token":"upstream-secret-123","body":"` + strings.Repeat("я", 2000) + `"}`
-	got := markApprovals(ss, []hub.Pending{{ID: "p1", Server: "gitlab", Tool: "create_issue", Args: args, Created: created}},
-		5*time.Minute, e.d.redactSecrets)
+	if e.d.Hub.Redact == nil {
+		t.Fatal("hub previews are not masked")
+	}
+	got := markApprovals(ss, []hub.Pending{{ID: "p1", Server: "gitlab", Tool: "create_issue", Args: e.d.Hub.Redact(args), Created: created}},
+		5*time.Minute)
 	s := got[0]
 	if s.State != "waiting" || s.Activity != chats.ActApproval || s.Approval != "p1" || s.Request == nil {
 		t.Fatalf("first match = %+v", s)

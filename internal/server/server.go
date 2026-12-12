@@ -114,6 +114,7 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 	d.table.OnChange = d.scheduleSave
 	d.rebuildMasker()
 	d.Hub = hub.New(store, audit, d.Tunlock, logDir)
+	d.Hub.Redact = d.redactSecrets
 	d.Hub.AddBuiltin(&builtin.Ithil{Hub: d.Hub, Status: func() any { return d.boxStatus() }})
 	d.Hub.AddBuiltin(&builtin.Telegram{Store: store})
 	if os.Getenv("ITHIL_CHATS") != "0" {
@@ -394,7 +395,7 @@ func (d *Daemon) syncChats(ctx context.Context) {
 // sessions lists running agent sessions and marks those whose tool call
 // waits in the approval queue.
 func (d *Daemon) sessions(ctx context.Context) []chats.Session {
-	ss := markApprovals(d.Live.Sessions(ctx), d.Hub.Approvals.List(), d.Hub.Approvals.Timeout, d.redactSecrets)
+	ss := markApprovals(d.Live.Sessions(ctx), d.Hub.Approvals.List(), d.Hub.Approvals.Timeout)
 	chats.SortSessions(ss)
 	return ss
 }
@@ -402,8 +403,8 @@ func (d *Daemon) sessions(ctx context.Context) []chats.Session {
 // markApprovals matches a session's running tool by its agent-facing name:
 // MCP calls carry no session id, but the agent names the tool
 // mcp__<ithildin alias>__<server>__<tool>. The request's arguments leave
-// with secrets masked and shortened.
-func markApprovals(ss []chats.Session, pending []hub.Pending, timeout time.Duration, redact func(string) string) []chats.Session {
+// shortened; the hub masked their secrets when it queued the call.
+func markApprovals(ss []chats.Session, pending []hub.Pending, timeout time.Duration) []chats.Session {
 	used := map[string]bool{}
 	for i := range ss {
 		s := &ss[i]
@@ -415,7 +416,7 @@ func markApprovals(ss []chats.Session, pending []hub.Pending, timeout time.Durat
 				used[p.ID] = true
 				s.State, s.Activity, s.Approval = "waiting", chats.ActApproval, p.ID
 				s.Request = &chats.PendingApproval{ID: p.ID, Server: p.Server, Tool: p.Tool,
-					Args: shorten(redact(p.Args), argsPreview), Created: p.Created, Expires: p.Created.Add(timeout), OpenURL: "ithildin://approval/" + p.ID}
+					Args: shorten(p.Args, argsPreview), Created: p.Created, Expires: p.Created.Add(timeout), OpenURL: "ithildin://approval/" + p.ID}
 				break
 			}
 		}
@@ -425,7 +426,7 @@ func markApprovals(ss []chats.Session, pending []hub.Pending, timeout time.Durat
 
 const argsPreview = 500 // runes of arguments in a session's approval request
 
-// shorten cuts s to n runes; masking must run first so no secret is cut in half.
+// shorten cuts s to n runes.
 func shorten(s string, n int) string {
 	if r := []rune(s); len(r) > n {
 		return string(r[:n]) + "…"
