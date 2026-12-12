@@ -127,21 +127,6 @@ func (d *Daemon) proxyBase() string {
 	return "http://" + d.Store.Snapshot().Settings.Listen + "/anthropic/"
 }
 
-// integrationToken reports whether an agent token belongs to an
-// integration (its MCP or masking token), which applyIntegration issues.
-func (d *Daemon) integrationToken(name string) bool {
-	name = strings.TrimSuffix(name, "-proxy")
-	if strings.HasPrefix(name, "ccp-") {
-		return true
-	}
-	for _, a := range d.agentEnv().All() {
-		if a.Name() == name {
-			return true
-		}
-	}
-	return false
-}
-
 // issue revokes an agent token by name and creates a new one.
 func (d *Daemon) issue(name string, scopes []string) (string, error) {
 	_ = d.Store.RevokeAgent(name)

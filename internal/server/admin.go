@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/hunbow-n/ithildin/internal/chats"
-	"github.com/hunbow-n/ithildin/internal/hub"
 	"github.com/hunbow-n/ithildin/internal/tunlock"
 	"github.com/hunbow-n/ithildin/internal/vault"
 )
@@ -270,16 +269,14 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 	})
 
 	h("GET /api/agents", func(w http.ResponseWriter, r *http.Request) {
-		type agent struct {
-			vault.Agent
-			Integration bool `json:"integration,omitempty"` // may not get the approver right
+		agents := d.Store.Snapshot().Agents
+		for i := range agents {
+			agents[i].TokenHash = ""
 		}
-		out := []agent{}
-		for _, a := range d.Store.Snapshot().Agents {
-			a.TokenHash = ""
-			out = append(out, agent{a, d.integrationToken(a.Name)})
+		if agents == nil {
+			agents = []vault.Agent{}
 		}
-		writeJSON(w, 200, out)
+		writeJSON(w, 200, agents)
 	})
 	h("POST /api/agents", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -302,38 +299,6 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 	h("DELETE /api/agents/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if err := d.Store.RevokeAgent(r.PathValue("id")); err != nil {
 			fail(w, 404, err)
-			return
-		}
-		writeJSON(w, 200, map[string]bool{"ok": true})
-	})
-
-	// The right to decide approval requests over MCP. Integration tokens are
-	// used by LLM agents themselves, so they never get it.
-	h("POST /api/agents/{id}/approver", func(w http.ResponseWriter, r *http.Request) {
-		var in struct {
-			On bool `json:"on"`
-		}
-		if err := readJSON(r, &in); err != nil {
-			fail(w, 400, err)
-			return
-		}
-		id := r.PathValue("id")
-		code := 404
-		err := d.Store.Update(func(st *vault.State) error {
-			for i := range st.Agents {
-				if st.Agents[i].ID == id {
-					if in.On && d.integrationToken(st.Agents[i].Name) {
-						code = 400
-						return fmt.Errorf("%q is an integration token used by an agent; create a separate token for the client", st.Agents[i].Name)
-					}
-					st.Agents[i].Approver = in.On
-					return nil
-				}
-			}
-			return fmt.Errorf("no agent %q", id)
-		})
-		if err != nil {
-			fail(w, code, err)
 			return
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
@@ -362,7 +327,7 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			fail(w, 400, err)
 			return
 		}
-		if !d.Hub.Approvals.Decide(r.PathValue("id"), hub.Decision{Allow: in.Allow, By: "app"}) {
+		if !d.Hub.Approvals.Decide(r.PathValue("id"), in.Allow) {
 			fail(w, 404, fmt.Errorf("no pending call %q: already decided or expired", r.PathValue("id")))
 			return
 		}

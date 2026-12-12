@@ -14,7 +14,6 @@ import (
 type Pending struct {
 	ID      string    `json:"id"`
 	Agent   string    `json:"agent"`
-	AgentID string    `json:"-"` // names are not unique; the own-request check needs both
 	Server  string    `json:"server"`
 	Tool    string    `json:"tool"`
 	Args    string    `json:"args"` // truncated preview for the app
@@ -31,14 +30,7 @@ type Approvals struct {
 
 type waiter struct {
 	p  Pending
-	ch chan Decision
-}
-
-// Decision is the answer to a pending call and who gave it: "app" for the
-// admin token (app or CLI), "agent:<name>" for a client with the right.
-type Decision struct {
-	Allow bool
-	By    string
+	ch chan bool
 }
 
 var ErrDenied = errors.New("denied by the user in Ithildin")
@@ -48,14 +40,13 @@ func NewApprovals() *Approvals {
 	return &Approvals{pending: map[string]*waiter{}, subs: map[chan struct{}]bool{}, Timeout: 5 * time.Minute}
 }
 
-// Request blocks until the user allows or denies the call and returns who
-// decided; By is empty on a timeout or a cancelled call.
-func (a *Approvals) Request(ctx context.Context, p Pending) (string, error) {
+// Request blocks until the user allows or denies the call.
+func (a *Approvals) Request(ctx context.Context, p Pending) error {
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
 	p.ID = hex.EncodeToString(b)
 	p.Created = time.Now().UTC()
-	w := &waiter{p: p, ch: make(chan Decision, 1)}
+	w := &waiter{p: p, ch: make(chan bool, 1)}
 	a.mu.Lock()
 	a.pending[p.ID] = w
 	a.mu.Unlock()
@@ -69,32 +60,38 @@ func (a *Approvals) Request(ctx context.Context, p Pending) (string, error) {
 	t := time.NewTimer(a.Timeout)
 	defer t.Stop()
 	select {
-	case d := <-w.ch:
-		if d.Allow {
-			return d.By, nil
-		}
-		return d.By, ErrDenied
+	case ok := <-w.ch:
+		return verdict(ok)
 	case <-t.C:
-		return "", ErrTimeout
+		return a.withdraw(p.ID, w, ErrTimeout)
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return a.withdraw(p.ID, w, ctx.Err())
 	}
 }
 
-// Get returns a pending call by ID.
-func (a *Approvals) Get(id string) (Pending, bool) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	w, ok := a.pending[id]
-	if !ok {
-		return Pending{}, false
+func verdict(allow bool) error {
+	if allow {
+		return nil
 	}
-	return w.p, true
+	return ErrDenied
+}
+
+// withdraw takes a timed-out or cancelled call off the queue. If Decide took
+// it first, the decider was told it counted, so its decision stands.
+func (a *Approvals) withdraw(id string, w *waiter, err error) error {
+	a.mu.Lock()
+	_, queued := a.pending[id]
+	delete(a.pending, id)
+	a.mu.Unlock()
+	if queued {
+		return err
+	}
+	return verdict(<-w.ch)
 }
 
 // Decide resolves a pending call. The first decision wins: the call leaves
-// the queue at once, so a second decider (the app or a client) gets false.
-func (a *Approvals) Decide(id string, d Decision) bool {
+// the queue at once, so a second one (app, notification or CLI) gets false.
+func (a *Approvals) Decide(id string, allow bool) bool {
 	a.mu.Lock()
 	w, ok := a.pending[id]
 	delete(a.pending, id)
@@ -102,8 +99,7 @@ func (a *Approvals) Decide(id string, d Decision) bool {
 	if !ok {
 		return false
 	}
-	w.ch <- d // buffered and sent once: the call is no longer in the queue
-	a.notify()
+	w.ch <- allow // buffered, and only the one Decide that removed the call sends
 	return true
 }
 

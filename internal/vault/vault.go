@@ -65,9 +65,6 @@ type Agent struct {
 	Created   time.Time `json:"created"`
 	Expires   time.Time `json:"expires,omitempty"`
 	LastUsed  time.Time `json:"last_used,omitempty"`
-	// Approver lets the agent decide other agents' approval requests over
-	// MCP (approvals__*). Off by default; only the user turns it on.
-	Approver bool `json:"approver,omitempty"`
 }
 
 // Settings are box-wide options.
