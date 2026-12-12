@@ -109,6 +109,11 @@ jobs:
           echo "release_tag=v$version" >> "$GITHUB_OUTPUT"
           echo "ITHIL_BUILD_VERSION=$version" >> "$GITHUB_ENV"
 
+      # Fails the build on a known vulnerability in the code paths used,
+      # including the standard library of the toolchain above.
+      - name: Vulnerability check
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
       - name: Go tests
         run: go test ./...
 
