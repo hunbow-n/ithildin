@@ -116,6 +116,7 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 	d.Hub = hub.New(store, audit, d.Tunlock, logDir)
 	d.Hub.AddBuiltin(&builtin.Ithil{Hub: d.Hub, Status: func() any { return d.boxStatus() }})
 	d.Hub.AddBuiltin(&builtin.Telegram{Store: store})
+	d.Hub.AddBuiltin(&builtin.Approvals{Queue: d.Hub.Approvals, Preview: func(s string) string { return shorten(d.redactSecrets(s), argsPreview) }})
 	if os.Getenv("ITHIL_CHATS") != "0" {
 		cs, err := chats.Open(filepath.Join(dir, "chats.ith"), store.DeriveKey("chats"))
 		if err != nil {

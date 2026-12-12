@@ -525,6 +525,9 @@ func (h *Hub) ServerFor(agent vault.Agent) *mcp.Server {
 	defer h.mu.RUnlock()
 	for _, b := range h.builtins {
 		b := b
+		if g, ok := b.(interface{ Grants(vault.Agent) bool }); ok && !g.Grants(agent) {
+			continue // a right the user grants per agent, beyond scopes
+		}
 		for _, t := range b.Tools() {
 			if !agent.Allows(b.Name(), t.Name) {
 				continue
@@ -574,7 +577,7 @@ func preview(args json.RawMessage) string {
 
 func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool string, args json.RawMessage) error {
 	start := time.Now()
-	err := h.Approvals.Request(ctx, Pending{Agent: agent.Name, Server: server, Tool: tool, Args: preview(args)})
+	by, err := h.Approvals.Request(ctx, Pending{Agent: agent.Name, AgentID: agent.ID, Server: server, Tool: tool, Args: preview(args)})
 	outcome := "ok"
 	switch {
 	case errors.Is(err, ErrDenied):
@@ -584,7 +587,7 @@ func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool strin
 	case err != nil:
 		outcome = "error"
 	}
-	h.Audit.Add(Event{Kind: "approval", Agent: agent.Name, Server: server, Tool: tool, Outcome: outcome, Millis: ms(start)})
+	h.Audit.Add(Event{Kind: "approval", Agent: agent.Name, Server: server, Tool: tool, Outcome: outcome, Millis: ms(start), DecidedBy: by})
 	return err
 }
 

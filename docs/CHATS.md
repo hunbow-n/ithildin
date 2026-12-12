@@ -52,6 +52,31 @@ Ithildin approval queue has `state: waiting`, `activity: approval`,
 MCP calls carry no session id, so a request is matched to the session whose
 running tool has the same agent-facing name; one request marks one session.
 
+### Deciding a request from a client
+
+A token with the approver right (off by default; the user turns it on in the
+app under Agents → Tokens, or `POST /api/agents/{id}/approver` with
+`{"on": true|false}`) also sees two tools:
+
+- `approvals__list`: every waiting request, oldest first, with `id`, `agent`,
+  `server`, `tool`, `args` (masked and cut as above), `created`, `expires`.
+- `approvals__decide` with `id` and `allow`: answers it as the app would; the
+  waiting agent gets the same result.
+
+The first decision wins: the request leaves the queue for the app and every
+client, and a later decision gets "already decided or expired". A request made
+with the same token (or an agent of the same name) is refused: only the user
+decides it in the app. Integration tokens (`claude`, `codex`, … and their
+`-proxy` tokens) cannot get the right, because AI agents use them. The
+`approval` event in the activity log has `decided_by`: `app` for the admin
+token (the app or `ithil approvals`) or `agent:<name>`. Turning the right off
+or revoking the token applies to the next MCP request.
+
+Whoever holds the token can decide for you, so give it only to a client where
+you decide yourself and keep its scopes narrow, for example `chats,approvals`.
+Its holder must not be an AI agent that could act on instructions in tool
+output.
+
 ## Measurements (this Mac, 2026-12-02)
 
 Archive: 550 threads (Claude 47, Codex 484, Qwen 19), 24 projects, 95k

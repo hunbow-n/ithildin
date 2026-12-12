@@ -534,6 +534,12 @@ struct AgentsView: View {
     @EnvironmentObject var store: Store
     @State private var adding = false
     @State private var revoking: AgentInfo?
+    @State private var granting: AgentInfo?
+
+    private func setApprover(_ a: AgentInfo, _ on: Bool) {
+        struct Body: Encodable { var on: Bool }
+        store.act { try await API.shared.send("POST", "/api/agents/\(a.id)/approver", body: Body(on: on)) }
+    }
 
     var body: some View {
         Card(title: T("Agents that work through Ithildin", "Агенты, которые работают через Ithildin")) {
@@ -565,6 +571,14 @@ struct AgentsView: View {
                     if let e = a.expires, e.timeIntervalSince1970 > 0 {
                         Text((e < Date() ? T("expired ", "истёк ") : T("until ", "до ")) + e.short).font(.caption).foregroundStyle(e < Date() ? .red : .secondary)
                     }
+                    if a.integration != true {
+                        Toggle(T("Decides approvals", "Решает одобрения"), isOn: Binding(get: { a.approver == true }, set: { on in
+                            if on { granting = a } else { setApprover(a, false) }
+                        }))
+                        .toggleStyle(.switch).controlSize(.small)
+                        .help(T("The client may allow or deny other agents' requests (approvals__list, approvals__decide).",
+                                "Клиент сможет разрешать и отклонять запросы других агентов (approvals__list, approvals__decide)."))
+                    }
                     Button(T("Revoke", "Отозвать"), role: .destructive) { revoking = a }
                     .controlSize(.small)
                 }
@@ -572,6 +586,14 @@ struct AgentsView: View {
             }
         }
         .sheet(isPresented: $adding) { AddAgentSheet().environmentObject(store) }
+        .confirmationDialog(T("Let \(granting?.name ?? "") decide approvals?", "Разрешить \(granting?.name ?? "") решать одобрения?"),
+                            isPresented: isSet($granting), presenting: granting) { a in
+            Button(T("Allow", "Разрешить")) { setApprover(a, true) }
+            Button(T("Cancel", "Отмена"), role: .cancel) {}
+        } message: { _ in
+            Text(T("Whoever holds this token can allow or deny other agents' tool calls, as you do here. Give it only to a client where you decide yourself, not to an AI agent. Its own calls still wait for you.",
+                   "Владелец этого токена сможет разрешать и отклонять вызовы других агентов, как вы здесь. Давайте право только клиенту, где решаете вы сами, а не ИИ-агенту. Его собственные вызовы по-прежнему ждут вас."))
+        }
         .confirmationDialog(T("Revoke the token of \(revoking?.name ?? "")?", "Отозвать токен агента \(revoking?.name ?? "")?"),
                             isPresented: isSet($revoking), presenting: revoking) { a in
             Button(T("Revoke", "Отозвать"), role: .destructive) {
@@ -695,6 +717,10 @@ struct ActivityView: View {
         }
         if e.outcome != "ok" { parts.append(e.outcome) }
         if let err = e.error, !err.isEmpty { parts.append(err) }
+        if let by = e.decidedBy, !by.isEmpty {
+            parts.append(by == "app" ? T("decided in Ithildin", "решено в Ithildin")
+                         : T("decided by ", "решил ") + (by.hasPrefix("agent:") ? String(by.dropFirst(6)) : by))
+        }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }

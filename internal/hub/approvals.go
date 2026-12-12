@@ -14,6 +14,7 @@ import (
 type Pending struct {
 	ID      string    `json:"id"`
 	Agent   string    `json:"agent"`
+	AgentID string    `json:"-"` // names are not unique; the own-request check needs both
 	Server  string    `json:"server"`
 	Tool    string    `json:"tool"`
 	Args    string    `json:"args"` // truncated preview for the app
@@ -30,7 +31,14 @@ type Approvals struct {
 
 type waiter struct {
 	p  Pending
-	ch chan bool
+	ch chan Decision
+}
+
+// Decision is the answer to a pending call and who gave it: "app" for the
+// admin token (app or CLI), "agent:<name>" for a client with the right.
+type Decision struct {
+	Allow bool
+	By    string
 }
 
 var ErrDenied = errors.New("denied by the user in Ithildin")
@@ -40,13 +48,14 @@ func NewApprovals() *Approvals {
 	return &Approvals{pending: map[string]*waiter{}, subs: map[chan struct{}]bool{}, Timeout: 5 * time.Minute}
 }
 
-// Request blocks until the user allows or denies the call.
-func (a *Approvals) Request(ctx context.Context, p Pending) error {
+// Request blocks until the user allows or denies the call and returns who
+// decided; By is empty on a timeout or a cancelled call.
+func (a *Approvals) Request(ctx context.Context, p Pending) (string, error) {
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
 	p.ID = hex.EncodeToString(b)
 	p.Created = time.Now().UTC()
-	w := &waiter{p: p, ch: make(chan bool, 1)}
+	w := &waiter{p: p, ch: make(chan Decision, 1)}
 	a.mu.Lock()
 	a.pending[p.ID] = w
 	a.mu.Unlock()
@@ -60,30 +69,41 @@ func (a *Approvals) Request(ctx context.Context, p Pending) error {
 	t := time.NewTimer(a.Timeout)
 	defer t.Stop()
 	select {
-	case ok := <-w.ch:
-		if ok {
-			return nil
+	case d := <-w.ch:
+		if d.Allow {
+			return d.By, nil
 		}
-		return ErrDenied
+		return d.By, ErrDenied
 	case <-t.C:
-		return ErrTimeout
+		return "", ErrTimeout
 	case <-ctx.Done():
-		return ctx.Err()
+		return "", ctx.Err()
 	}
 }
 
-// Decide resolves a pending call.
-func (a *Approvals) Decide(id string, allow bool) bool {
+// Get returns a pending call by ID.
+func (a *Approvals) Get(id string) (Pending, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	w, ok := a.pending[id]
+	if !ok {
+		return Pending{}, false
+	}
+	return w.p, true
+}
+
+// Decide resolves a pending call. The first decision wins: the call leaves
+// the queue at once, so a second decider (the app or a client) gets false.
+func (a *Approvals) Decide(id string, d Decision) bool {
 	a.mu.Lock()
 	w, ok := a.pending[id]
+	delete(a.pending, id)
 	a.mu.Unlock()
 	if !ok {
 		return false
 	}
-	select {
-	case w.ch <- allow:
-	default:
-	}
+	w.ch <- d // buffered and sent once: the call is no longer in the queue
+	a.notify()
 	return true
 }
 

@@ -21,6 +21,8 @@ type Event struct {
 	ArgBytes int            `json:"arg_bytes,omitempty"`
 	Masked   map[string]int `json:"masked,omitempty"`
 	Model    string         `json:"model,omitempty"`
+	// DecidedBy names who answered an approval: "app" or "agent:<name>".
+	DecidedBy string `json:"decided_by,omitempty"`
 }
 
 // Audit appends events to a JSONL file and keeps the latest in memory.

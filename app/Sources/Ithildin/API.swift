@@ -110,6 +110,8 @@ struct AgentInfo: Codable, Identifiable, Hashable {
     var scopes: [String]
     var created: Date?
     var expires: Date?
+    var approver: Bool?
+    var integration: Bool?
 }
 
 struct NewAgent: Codable {
@@ -160,6 +162,7 @@ struct Event: Codable, Identifiable, Hashable {
     var ms: Double
     var masked: [String: Int]?
     var model: String?
+    var decidedBy: String?
 }
 
 struct Settings: Codable, Equatable {
