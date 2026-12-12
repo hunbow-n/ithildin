@@ -40,13 +40,13 @@ func NewApprovals() *Approvals {
 	return &Approvals{pending: map[string]*waiter{}, subs: map[chan struct{}]bool{}, Timeout: 5 * time.Minute}
 }
 
-// Request blocks until the user allows or denies the call.
-func (a *Approvals) Request(ctx context.Context, p Pending) error {
+// Request blocks until the user allows or denies the call. It fills p.ID and p.Created.
+func (a *Approvals) Request(ctx context.Context, p *Pending) error {
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
 	p.ID = hex.EncodeToString(b)
 	p.Created = time.Now().UTC()
-	w := &waiter{p: p, ch: make(chan bool, 1)}
+	w := &waiter{p: *p, ch: make(chan bool, 1)}
 	a.mu.Lock()
 	a.pending[p.ID] = w
 	a.mu.Unlock()

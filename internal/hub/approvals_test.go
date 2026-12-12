@@ -23,7 +23,7 @@ func waitQueued(t *testing.T, a *Approvals) string {
 func TestFirstDecisionWins(t *testing.T) {
 	a := NewApprovals()
 	done := make(chan error, 1)
-	go func() { done <- a.Request(context.Background(), Pending{Tool: "send"}) }()
+	go func() { done <- a.Request(context.Background(), &Pending{Tool: "send"}) }()
 	id := waitQueued(t, a)
 	if !a.Decide(id, true) {
 		t.Fatal("first decision refused")
@@ -49,7 +49,7 @@ func TestDecisionAtDeadlineIsHonoured(t *testing.T) {
 			}
 			done := make(chan error, 1)
 			queued := make(chan string, 1)
-			go func() { done <- a.Request(ctx, Pending{Tool: "send"}) }()
+			go func() { done <- a.Request(ctx, &Pending{Tool: "send"}) }()
 			go func() {
 				for {
 					if l := a.List(); len(l) == 1 {

@@ -48,6 +48,7 @@ Ithildin approval queue has `state: waiting`, `activity: approval`,
 | `server`, `tool` | Ithildin server and its tool, without the agent's `mcp__<alias>__` prefix |
 | `args` | Arguments as JSON text: secrets (key formats and vault values) masked, cut to 500 characters |
 | `created`, `expires` | When the request arrived and when it is denied as a timeout |
+| `open_url` | `ithildin://approval/<id>`: opens the request in the Ithildin window, where the user decides. The link only shows the request and takes no decision parameters; for a decided or expired id the window shows the Approvals section with a note |
 
 MCP calls carry no session id, so a request is matched to the session whose
 running tool has the same agent-facing name; one request marks one session.

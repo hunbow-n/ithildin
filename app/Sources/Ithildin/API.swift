@@ -160,6 +160,8 @@ struct Event: Codable, Identifiable, Hashable {
     var ms: Double
     var masked: [String: Int]?
     var model: String?
+    /// Approval request id on approval events.
+    var approval: String?
 }
 
 struct Settings: Codable, Equatable {

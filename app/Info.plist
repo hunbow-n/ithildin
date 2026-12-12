@@ -15,6 +15,13 @@
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>dev.ithildin.app</string>
+      <key>CFBundleURLSchemes</key><array><string>ithildin</string></array>
+    </dict>
+  </array>
   <key>CFBundleLocalizations</key><array><string>en</string><string>ru</string></array>
 </dict>
 </plist>

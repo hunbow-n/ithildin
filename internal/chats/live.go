@@ -43,7 +43,8 @@ type PendingApproval struct {
 	Tool    string    `json:"tool"`
 	Args    string    `json:"args,omitempty"` // preview with secrets masked, shortened
 	Created time.Time `json:"created"`
-	Expires time.Time `json:"expires"` // denied as a timeout after this
+	Expires time.Time `json:"expires"`  // denied as a timeout after this
+	OpenURL string    `json:"open_url"` // opens the request in the Ithildin app; the link never decides it
 }
 
 // Activities while working or waiting.
