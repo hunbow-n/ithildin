@@ -362,8 +362,10 @@ struct ChatsView: View {
                 .textFieldStyle(.plain)
                 .onSubmit { Task { await m.search() } }
             if m.hits != nil {
-                Button { m.query = ""; m.hits = nil } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.borderless).foregroundStyle(.secondary)
+                Button { m.query = ""; m.hits = nil } label: {
+                    Label(T("Clear search", "Очистить поиск"), systemImage: "xmark.circle.fill").labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless).foregroundStyle(.secondary).help(T("Clear search", "Очистить поиск"))
             }
         }
         .padding(10)

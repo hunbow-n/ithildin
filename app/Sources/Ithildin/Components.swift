@@ -2,7 +2,29 @@ import SwiftUI
 
 struct StatusDot: View {
     var color: Color
-    var body: some View { Circle().fill(color).frame(width: 8, height: 8) }
+    /// What the color means, for VoiceOver; nil hides the dot when a visible text already says it.
+    var label: String?
+    var body: some View {
+        Circle().fill(color).frame(width: 8, height: 8)
+            .accessibilityHidden(label == nil)
+            .accessibilityLabel(label ?? "")
+    }
+}
+
+/// Dot for an audit event outcome.
+func eventDot(_ outcome: String) -> StatusDot {
+    switch outcome {
+    case "ok": return StatusDot(color: .green, label: T("Done", "Выполнено"))
+    case "denied": return StatusDot(color: .orange, label: T("Denied", "Отклонено"))
+    case "blocked": return StatusDot(color: .orange, label: T("Blocked", "Заблокировано"))
+    case "timeout": return StatusDot(color: .orange, label: T("Timed out", "Время вышло"))
+    default: return StatusDot(color: .red, label: T("Error", "Ошибка"))
+    }
+}
+
+/// Turns an optional item into the Bool binding that confirmationDialog wants.
+func isSet<T>(_ item: Binding<T?>) -> Binding<Bool> {
+    Binding(get: { item.wrappedValue != nil }, set: { if !$0 { item.wrappedValue = nil } })
 }
 
 func stateColor(_ state: String?) -> Color {
@@ -89,9 +111,9 @@ struct ApprovalRow: View {
                 .textSelection(.enabled)
             HStack {
                 Spacer()
+                // No keyboard shortcuts: a decision on a call must be a deliberate click, never a stray Return or Esc.
                 Button(T("Deny", "Отклонить")) { store.decide(p, allow: false) }
                 Button(T("Allow", "Разрешить")) { store.decide(p, allow: true) }
-                    .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
             }
             .controlSize(compact ? .small : .regular)

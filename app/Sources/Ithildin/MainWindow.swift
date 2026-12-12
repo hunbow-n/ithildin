@@ -165,7 +165,7 @@ struct OverviewView: View {
         Card(title: T("Servers", "Серверы")) {
             ForEach(store.servers) { s in
                 HStack {
-                    StatusDot(color: stateColor(s.state))
+                    StatusDot(color: stateColor(s.state), label: stateLabel(s.state))
                     Text(s.name)
                     Spacer()
                     Text(s.state == "ready" ? "\(s.tools ?? 0) " + T("tools", "инстр.") : stateLabel(s.state)).foregroundStyle(.secondary)
@@ -212,7 +212,13 @@ struct SessionRow: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline) {
-            StatusDot(color: s.approval != nil ? .orange : s.state == "paused" ? .secondary : .green)
+            if s.approval != nil {
+                StatusDot(color: .orange, label: T("Waiting for approval", "Ждёт одобрения"))
+            } else if s.state == "paused" {
+                StatusDot(color: .secondary, label: T("Paused", "На паузе"))
+            } else {
+                StatusDot(color: .green, label: T("Active", "Активна"))
+            }
             VStack(alignment: .leading, spacing: 2) {
                 let head = s.title ?? s.project ?? agentLabel(s.source)
                 Text(head).lineLimit(1)
@@ -230,8 +236,10 @@ struct SessionRow: View {
             Text(s.last, format: Calendar.current.isDateInToday(s.last) ? .dateTime.hour().minute() : .dateTime.day().month().hour().minute())
                 .font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
             if let t = s.thread, t > 0 {
-                Button { selection.thread = t; selection.section = .chats } label: { Image(systemName: "text.bubble") }
-                    .buttonStyle(.borderless).help(T("Open in the chat archive", "Открыть в архиве чатов"))
+                Button { selection.thread = t; selection.section = .chats } label: {
+                    Label(T("Open in the chat archive", "Открыть в архиве чатов"), systemImage: "text.bubble").labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless).help(T("Open in the chat archive", "Открыть в архиве чатов"))
             }
         }
         .font(.callout)
@@ -268,6 +276,7 @@ struct ServersView: View {
     @EnvironmentObject var store: Store
     @State private var adding = false
     @State private var expanded: String?
+    @State private var deleting: ServerInfo?
 
     var body: some View {
         HStack {
@@ -279,7 +288,7 @@ struct ServersView: View {
         ForEach(store.servers) { s in
             Card {
                 HStack(alignment: .top) {
-                    StatusDot(color: stateColor(s.state)).padding(.top, 5)
+                    StatusDot(color: stateColor(s.state), label: stateLabel(s.state)).padding(.top, 5)
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text(s.name).font(.headline)
@@ -312,6 +321,15 @@ struct ServersView: View {
             }
         }
         .sheet(isPresented: $adding) { AddServerSheet().environmentObject(store) }
+        .confirmationDialog(T("Delete server \(deleting?.name ?? "")?", "Удалить сервер \(deleting?.name ?? "")?"),
+                            isPresented: isSet($deleting), presenting: deleting) { s in
+            Button(T("Delete", "Удалить"), role: .destructive) {
+                store.act { try await API.shared.send("DELETE", "/api/servers/\(API.segment(s.name))") }
+            }
+            Button(T("Cancel", "Отмена"), role: .cancel) {}
+        } message: { _ in
+            Text(T("Agents lose this server's tools. Keys stay in Ithildin.", "Агенты потеряют инструменты этого сервера. Ключи останутся в Ithildin."))
+        }
     }
 
     private func target(_ s: ServerInfo) -> String {
@@ -344,9 +362,10 @@ struct ServersView: View {
             } else {
                 Button(T("Turn on", "Включить")) { store.act { try await API.shared.send("POST", "/api/servers/\(API.segment(s.name))/enable") } }
             }
-            Button(role: .destructive) { store.act { try await API.shared.send("DELETE", "/api/servers/\(API.segment(s.name))") } } label: {
-                Image(systemName: "trash")
+            Button(role: .destructive) { deleting = s } label: {
+                Label(T("Delete server", "Удалить сервер"), systemImage: "trash").labelStyle(.iconOnly)
             }
+            .help(T("Delete server", "Удалить сервер"))
         }
         .controlSize(.small)
     }
@@ -419,6 +438,7 @@ struct AddServerSheet: View {
 struct SecretsView: View {
     @EnvironmentObject var store: Store
     @State private var adding = false
+    @State private var deleting: SecretInfo?
 
     var body: some View {
         HStack {
@@ -442,15 +462,26 @@ struct SecretsView: View {
                     }
                     Spacer()
                     if let u = s.updated { Text(u.short).font(.caption).foregroundStyle(.tertiary) }
-                    Button(role: .destructive) {
-                        store.act { try await API.shared.send("DELETE", "/api/secrets/\(API.segment(s.name))") }
-                    } label: { Image(systemName: "trash") }
+                    Button(role: .destructive) { deleting = s } label: {
+                        Label(T("Delete key", "Удалить ключ"), systemImage: "trash").labelStyle(.iconOnly)
+                    }
                     .buttonStyle(.borderless)
+                    .help(T("Delete key", "Удалить ключ"))
                 }
                 if s.id != store.secrets.last?.id { Divider() }
             }
         }
         .sheet(isPresented: $adding) { AddSecretSheet().environmentObject(store) }
+        .confirmationDialog(T("Delete key \(deleting?.name ?? "")?", "Удалить ключ \(deleting?.name ?? "")?"),
+                            isPresented: isSet($deleting), presenting: deleting) { s in
+            Button(T("Delete", "Удалить"), role: .destructive) {
+                store.act { try await API.shared.send("DELETE", "/api/secrets/\(API.segment(s.name))") }
+            }
+            Button(T("Cancel", "Отмена"), role: .cancel) {}
+        } message: { _ in
+            Text(T("The key value will be deleted permanently. Servers that use it stop working.",
+                   "Значение ключа будет удалено без возможности восстановления. Серверы, которые его используют, перестанут работать."))
+        }
     }
 }
 
@@ -491,6 +522,7 @@ struct AddSecretSheet: View {
 struct AgentsView: View {
     @EnvironmentObject var store: Store
     @State private var adding = false
+    @State private var revoking: AgentInfo?
 
     var body: some View {
         Card(title: T("Agents that work through Ithildin", "Агенты, которые работают через Ithildin")) {
@@ -522,15 +554,23 @@ struct AgentsView: View {
                     if let e = a.expires, e.timeIntervalSince1970 > 0 {
                         Text((e < Date() ? T("expired ", "истёк ") : T("until ", "до ")) + e.short).font(.caption).foregroundStyle(e < Date() ? .red : .secondary)
                     }
-                    Button(T("Revoke", "Отозвать"), role: .destructive) {
-                        store.act { try await API.shared.send("DELETE", "/api/agents/\(a.id)") }
-                    }
+                    Button(T("Revoke", "Отозвать"), role: .destructive) { revoking = a }
                     .controlSize(.small)
                 }
                 if a.id != store.agents.last?.id { Divider() }
             }
         }
         .sheet(isPresented: $adding) { AddAgentSheet().environmentObject(store) }
+        .confirmationDialog(T("Revoke the token of \(revoking?.name ?? "")?", "Отозвать токен агента \(revoking?.name ?? "")?"),
+                            isPresented: isSet($revoking), presenting: revoking) { a in
+            Button(T("Revoke", "Отозвать"), role: .destructive) {
+                store.act { try await API.shared.send("DELETE", "/api/agents/\(a.id)") }
+            }
+            Button(T("Cancel", "Отмена"), role: .cancel) {}
+        } message: { _ in
+            Text(T("The agent loses access. A new token will be needed to reconnect it.",
+                   "Агент потеряет доступ. Чтобы подключить его снова, понадобится новый токен."))
+        }
     }
 }
 
@@ -615,7 +655,7 @@ struct ActivityView: View {
             if list.isEmpty { EmptyHint(symbol: "list.bullet", text: T("No events yet.", "Событий пока нет.")) }
             ForEach(list) { e in
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    StatusDot(color: e.outcome == "ok" ? .green : (["denied", "blocked", "timeout"].contains(e.outcome) ? .orange : .red))
+                    eventDot(e.outcome)
                     Text(e.time.short).font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 64, alignment: .leading)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title(e)).font(.callout)
