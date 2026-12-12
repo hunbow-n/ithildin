@@ -24,10 +24,14 @@ struct IthildinApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    // The delegate must be set before launch ends to receive a click that launched the app.
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        Notifier.setUp()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         if MainActor.assumeIsolated({ Snapshot.runIfRequested() }) { return }
         NSApp.setActivationPolicy(.accessory)
-        Notifier.requestPermission()
         Task { @MainActor in Store.shared.start() }
     }
 }
@@ -43,6 +47,9 @@ struct MenuBarLabel: View {
             if count > 0 { Text("\(count)").font(.caption.monospacedDigit()) }
         }
         .onAppear {
+            Windows.open = openWindow
+            // A notification click that launched the app arrives before this label exists.
+            if MainSelection.shared.approval != nil { Windows.showMain(openWindow, section: .approvals) }
             store.start()
             // `--show [section]` opens the window at launch (used for screenshots and first run).
             let args = CommandLine.arguments
@@ -65,6 +72,14 @@ struct MenuBarLabel: View {
 
 /// Opens the main window from the menu bar panel.
 enum Windows {
+    /// Captured from the always-present menu bar label, so code outside SwiftUI (notification clicks) can open the window.
+    @MainActor static var open: OpenWindowAction?
+
+    @MainActor static func showApproval(_ id: String) {
+        MainSelection.shared.approval = id
+        if let open { showMain(open, section: .approvals) }
+    }
+
     @MainActor static func showMain(_ openWindow: OpenWindowAction, section: Section? = nil) {
         if let section { MainSelection.shared.section = section }
         NSApp.setActivationPolicy(.regular)
@@ -78,4 +93,6 @@ final class MainSelection: ObservableObject {
     @Published var section: Section = .overview
     /// Archive thread to open when the Chats section appears.
     @Published var thread: Int64?
+    /// Approval request to scroll to and highlight.
+    @Published var approval: String?
 }
