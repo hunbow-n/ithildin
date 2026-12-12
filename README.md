@@ -12,9 +12,9 @@ Named after the moon-letters on the Doors of Durin: writing only the right eyes 
 - **One MCP endpoint.** Ithildin connects to your MCP servers (stdio and HTTP) and serves all their tools at `http://127.0.0.1:47390/mcp` as `<server>__<tool>`. Each agent gets its own scoped, expiring token.
 - **Approvals.** By default tool calls run without asking. Per server you can ask before tools that change something (send, create, delete…) or before every call; such calls wait for *Allow* in the menu bar. Agents can propose new servers; they stay drafts until you confirm.
 - **Masking proxy.** `ithil run claude` routes Claude Code's model traffic through Ithildin. Names, phones, emails, passports, INN, SNILS, cards and keys become placeholders such as `{{PERSON_1}}`; answers and tool calls get the real values back on your Mac. Rule-based, about 1.5 ms per 100 KB uncached, sub-millisecond for re-sent history.
-- **Per-agent switch.** Turn an agent on (Claude Code, Codex, Qwen, OpenCode, Cursor) and it gets everything: every MCP server and key, masking of its model traffic where the agent allows it, and the chat archive. Ithildin checks the setup every minute and repairs it; turning the agent off restores its config. Agents are told to look up how you did a task before (`chats__search`) when they start one.
-- **Chat archive.** Every Claude Code, Codex, Qwen and OpenCode conversation is imported into one encrypted archive, grouped by project, and kept even after the agent deletes it. Search it from the app, the CLI or any agent over MCP (`chats__search`): Russian and English word forms match, a half-remembered query still finds the thread, and each result comes with the command that resumes it.
-- **What agents do now.** The Overview lists running Claude Code, Codex and Qwen sessions, active apart from paused: agent, Claude profile, project, title, current tool and time of the last action. A session whose tool call waits for your approval is marked and leads to it; each row opens its thread in the archive. Agents get the same list over MCP (`chats__active`).
+- **Per-agent switch.** Turn an agent on (Claude Code, Codex, Qwen, OpenCode, DeepSeek Harness, Cursor) and it gets everything: every MCP server and key, masking of its model traffic where the agent allows it, and the chat archive. Ithildin checks the setup every minute and repairs it; turning the agent off restores its config. Agents are told to look up how you did a task before (`chats__search`) when they start one.
+- **Chat archive.** Every Claude Code, Codex, Qwen, OpenCode and DeepSeek Harness conversation is imported into one encrypted archive, grouped by project, and kept even after the agent deletes it. Search it from the app, the CLI or any agent over MCP (`chats__search`): Russian and English word forms match, a half-remembered query still finds the thread, and each result comes with the command that resumes it (DeepSeek Harness opens its app, where you pick the session by title; without the app the thread stays an archived copy).
+- **What agents do now.** The Overview lists running Claude Code, Codex, Qwen and DeepSeek Harness sessions, active apart from paused: agent, Claude profile, project, title, current tool and time of the last action. A session whose tool call waits for your approval is marked and leads to it; each row opens its thread in the archive. Agents get the same list over MCP (`chats__active`).
 - **Tunlock aware.** If [Tunlock](https://github.com/hunbow-n/tunlock) is in protected mode but its exit is not verified, Ithildin holds agent requests until it is (up to 3 minutes), so agents see a pause, not an error; without Tunlock, model requests wait out a lost network the same way. Settings can switch this to refusing at once or ignoring Tunlock. It only reads Tunlock's status.
 
 ## Install
@@ -38,8 +38,8 @@ Then open Ithildin from the menu bar.
 
 ```
 ithil status | secret set|ls|rm | server ls|add-stdio|add-http|confirm|enable|disable|reconnect|rm
-ithil agent ls|add|revoke | connect claude|codex|cursor|qwen|opencode | run -- CMD
-ithil import claude|opencode [--apply] | approvals [allow|deny ID] | activity | mask
+ithil agent ls|add|revoke | connect claude|codex|cursor|qwen|opencode|dsh | run -- CMD
+ithil import claude|opencode|dsh [--apply] | approvals [allow|deny ID] | activity | mask
 ithil chats search QUERY | show ID | projects | sync | status
 ```
 

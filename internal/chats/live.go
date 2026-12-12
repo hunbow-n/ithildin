@@ -18,7 +18,7 @@ import (
 
 // Session is an agent session running now. It never holds message text.
 type Session struct {
-	Source   string    `json:"source"`            // claude | codex | qwen
+	Source   string    `json:"source"`            // claude | codex | qwen | dsh
 	ID       string    `json:"id"`                // the agent's own session id
 	Profile  string    `json:"profile,omitempty"` // Ithildin Claude profile; empty for ~/.claude
 	PID      int       `json:"pid,omitempty"`
@@ -55,18 +55,24 @@ type Live struct {
 	Store             *Store // titles and archive ids; may be nil
 	// CodexOpen lists Codex transcripts a codex process holds open; nil uses lsof.
 	CodexOpen func(ctx context.Context) []string
+	// DSHOpen lists the session.lock files of the given ones that a process
+	// holds open; nil uses lsof.
+	DSHOpen func(ctx context.Context, locks []string) []string
 
 	mu        sync.Mutex
 	tails     map[string]tailState
 	heads     map[string]codexHead
 	codexAt   time.Time
 	codexOpen []string
+	dshAt     time.Time
+	dshOpen   []string
 }
 
 type tailState struct {
 	size     int64
 	mod      time.Time
-	working  bool // Codex: a turn is in progress
+	working  bool // Codex, dsh: a turn is in progress
+	waiting  bool // dsh: the agent asks the user
 	activity string
 	tool     string
 }
@@ -96,6 +102,7 @@ func (l *Live) Sessions(ctx context.Context) []Session {
 	}
 	out = append(out, l.codex(ctx, seen)...)
 	out = append(out, l.qwen(seen)...)
+	out = append(out, l.dsh(ctx, seen)...)
 	for path := range l.tails {
 		if !seen[path] {
 			delete(l.tails, path)
@@ -180,7 +187,7 @@ func (l *Live) claude(profile, configDir string, seen map[string]bool) []Session
 		}
 		if path := claudeTranscript(configDir, r.SessionID); path != "" {
 			seen[path] = true
-			if t, ok := l.tail(path, claudeTail); ok {
+			if t, ok := l.tail(path, tailLines, claudeTail); ok {
 				if t.mod.After(s.Last) {
 					s.Last = t.mod
 				}
@@ -252,7 +259,7 @@ func (l *Live) codex(ctx context.Context, seen map[string]bool) []Session {
 		}
 		seen[path] = true
 		s := Session{Source: "codex", ID: h.id, Cwd: h.cwd, Started: h.started, State: "paused"}
-		if t, ok := l.tail(path, codexTail); ok {
+		if t, ok := l.tail(path, tailLines, codexTail); ok {
 			s.Last = t.mod
 			if t.working {
 				s.State, s.Activity, s.Tool = "working", t.activity, t.tool
@@ -358,7 +365,7 @@ func (l *Live) qwen(seen map[string]bool) []Session {
 }
 
 // tail parses the end of a transcript, again only when the file changed.
-func (l *Live) tail(path string, parse func([][]byte) (tailState, bool)) (tailState, bool) {
+func (l *Live) tail(path string, read func(string, int64) ([][]byte, error), parse func([][]byte) (tailState, bool)) (tailState, bool) {
 	st, err := os.Stat(path)
 	if err != nil {
 		return tailState{}, false
@@ -369,7 +376,7 @@ func (l *Live) tail(path string, parse func([][]byte) (tailState, bool)) (tailSt
 	var t tailState
 	// One tool output can be megabytes: widen the window until an event decides.
 	for _, n := range []int64{64 << 10, 1 << 20, 8 << 20} {
-		lines, err := tailLines(path, n)
+		lines, err := read(path, n)
 		if err != nil {
 			return tailState{}, false
 		}

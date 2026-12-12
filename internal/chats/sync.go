@@ -244,6 +244,31 @@ func (s *Syncer) Run(ctx context.Context) Report {
 	if ocPath := OpenCodeDB(s.Home); statOK(ocPath) {
 		s.syncOpenCode(ctx, ocPath, &r, put)
 	}
+
+	for _, f := range DSHSessions(s.Home) {
+		if ctx.Err() != nil {
+			return r
+		}
+		r.Scanned["dsh"]++
+		st, err := os.Stat(f)
+		if err != nil {
+			continue
+		}
+		// dsh names the session folder after the session id.
+		if s.Store.ThreadVersion("dsh", filepath.Base(filepath.Dir(f))) == versionOf(st) {
+			r.Skipped++
+			continue
+		}
+		t, err := ParseDSH(f)
+		if err != nil {
+			r.Errors = append(r.Errors, "dsh "+filepath.Base(filepath.Dir(f))+": "+err.Error())
+			continue
+		}
+		if len(t.Msgs) == 0 {
+			continue
+		}
+		put(t)
+	}
 	// Re-group threads whose project rule changed (cheap: cached per cwd).
 	if n, err := s.Store.Regroup(ctx, pr.resolve); err != nil {
 		r.Errors = append(r.Errors, "regroup: "+err.Error())

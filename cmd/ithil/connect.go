@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hunbow-n/ithildin/internal/agents"
 	"github.com/hunbow-n/ithildin/internal/vault"
 	"github.com/tailscale/hujson"
 )
@@ -69,7 +70,7 @@ func mark(b bool) string {
 // cmdConnect turns an agent on: MCP, masking where possible, archive.
 func cmdConnect(args []string) error {
 	if len(args) != 1 {
-		return errors.New("usage: ithil connect claude|codex|qwen|opencode|cursor   (ithil agents to see all)")
+		return errors.New("usage: ithil connect claude|codex|qwen|opencode|dsh|cursor   (ithil agents to see all)")
 	}
 	var it integration
 	err := mustClient().do("POST", "/api/integrations/"+args[0], map[string]bool{"enabled": true}, &it)
@@ -86,7 +87,7 @@ func cmdConnect(args []string) error {
 
 func cmdDisconnect(args []string) error {
 	if len(args) != 1 {
-		return errors.New("usage: ithil disconnect claude|codex|qwen|opencode|cursor")
+		return errors.New("usage: ithil disconnect claude|codex|qwen|opencode|dsh|cursor")
 	}
 	var it integration
 	if err := mustClient().do("POST", "/api/integrations/"+args[0], map[string]bool{"enabled": false}, &it); err != nil {
@@ -181,8 +182,11 @@ func cmdImport(args []string) error {
 	case len(args) > 0 && args[0] == "opencode":
 		from = "OpenCode"
 		servers, err = opencodeServers(home)
+	case len(args) > 0 && args[0] == "dsh":
+		from = "DeepSeek Harness"
+		servers, err = dshServers(home)
 	default:
-		return errors.New("usage: ithil import claude|opencode [--apply]")
+		return errors.New("usage: ithil import claude|opencode|dsh [--apply]")
 	}
 	if err != nil {
 		return err
@@ -308,6 +312,25 @@ func claudeServers(home string) (map[string]importServer, error) {
 		MCPServers map[string]importServer `json:"mcpServers"`
 	}
 	return cfg.MCPServers, json.Unmarshal(raw, &cfg)
+}
+
+// dshServers reads the MCP servers of every DeepSeek Harness patch layer.
+// Values dsh computes at runtime (!!js, ${credential:...}) cannot be copied,
+// so those servers are left out with a note.
+func dshServers(home string) (map[string]importServer, error) {
+	found, err := agents.DSHServers(home)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]importServer{}
+	for n, s := range found {
+		if s.Unresolved {
+			fmt.Printf("%-22s skipped: uses !!js or ${credential:...}; add it with ithil server add-stdio/add-http\n", n)
+			continue
+		}
+		out[n] = importServer{Command: s.Command, Args: s.Args, Env: s.Env, URL: s.URL, Headers: s.Headers, Disabled: s.Disabled}
+	}
+	return out, nil
 }
 
 // opencodeServers reads ~/.config/opencode/opencode.json and .jsonc: 2.x
