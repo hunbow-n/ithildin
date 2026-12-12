@@ -18,6 +18,8 @@ type Pending struct {
 	Tool    string    `json:"tool"`
 	Args    string    `json:"args"` // truncated preview for the app
 	Created time.Time `json:"created"`
+	Session string    `json:"session,omitempty"` // "<source>:<id>" of the agent session, once known
+	ToolUse string    `json:"-"`                 // the agent's own call id (Claude Code's claudecode/toolUseId)
 }
 
 // Approvals queues tool calls that need confirmation.
@@ -101,6 +103,16 @@ func (a *Approvals) Decide(id string, allow bool) bool {
 	}
 	w.ch <- allow // buffered, and only the one Decide that removed the call sends
 	return true
+}
+
+// Bind remembers the session a pending call came from. The first binding
+// stays; it goes away with the call.
+func (a *Approvals) Bind(id, session string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if w := a.pending[id]; w != nil && w.p.Session == "" {
+		w.p.Session = session
+	}
 }
 
 // List returns pending calls, oldest first.

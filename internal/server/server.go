@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -395,31 +396,56 @@ func (d *Daemon) syncChats(ctx context.Context) {
 // sessions lists running agent sessions and marks those whose tool call
 // waits in the approval queue.
 func (d *Daemon) sessions(ctx context.Context) []chats.Session {
-	ss := markApprovals(d.Live.Sessions(ctx), d.Hub.Approvals.List(), d.Hub.Approvals.Timeout)
+	ss := markApprovals(d.Live.Sessions(ctx), d.Hub.Approvals.List(), d.Hub.Approvals.Timeout, d.Hub.Approvals.Bind)
 	chats.SortSessions(ss)
 	return ss
 }
 
-// markApprovals matches a session's running tool by its agent-facing name:
-// MCP calls carry no session id, but the agent names the tool
+// markApprovals finds the session of each pending call and remembers it with
+// bind, so the mark stays when the session moves on (Claude Code sends a long
+// MCP call to the background). A Claude call carries the transcript's
+// tool_use id, found in the session's transcript. Other calls carry no
+// session id, so they fall back to the running tool's agent-facing name
 // mcp__<ithildin alias>__<server>__<tool>. The request's arguments leave
 // shortened; the hub masked their secrets when it queued the call.
-func markApprovals(ss []chats.Session, pending []hub.Pending, timeout time.Duration) []chats.Session {
-	used := map[string]bool{}
-	for i := range ss {
-		s := &ss[i]
-		if s.Activity != chats.ActTool {
-			continue
-		}
-		for _, p := range pending {
-			if !used[p.ID] && strings.HasSuffix(s.Tool, "__"+hub.ToolName(p.Server, p.Tool)) {
-				used[p.ID] = true
-				s.State, s.Activity, s.Approval = "waiting", chats.ActApproval, p.ID
-				s.Request = &chats.PendingApproval{ID: p.ID, Server: p.Server, Tool: p.Tool,
-					Args: shorten(p.Args, argsPreview), Created: p.Created, Expires: p.Created.Add(timeout), OpenURL: "ithildin://approval/" + p.ID}
-				break
+func markApprovals(ss []chats.Session, pending []hub.Pending, timeout time.Duration, bind func(id, session string)) []chats.Session {
+	key := func(s chats.Session) string { return s.Source + ":" + s.ID }
+	marked := map[int]bool{}
+	find := func(p hub.Pending) int {
+		for i, s := range ss {
+			switch {
+			case p.Session != "":
+				if key(s) == p.Session {
+					return i
+				}
+			case p.ToolUse != "":
+				if s.HasToolUse(p.ToolUse) {
+					return i
+				}
+			case !marked[i] && s.Activity == chats.ActTool && strings.HasSuffix(s.Tool, "__"+hub.ToolName(p.Server, p.Tool)):
+				return i
 			}
 		}
+		return -1
+	}
+	// Known sessions first, so a name guess cannot take their place.
+	sort.SliceStable(pending, func(i, j int) bool { return pending[i].Session != "" && pending[j].Session == "" })
+	for _, p := range pending {
+		i := find(p)
+		if i < 0 {
+			continue
+		}
+		if p.Session == "" {
+			bind(p.ID, key(ss[i]))
+		}
+		if marked[i] {
+			continue // one card shows one request; the session's next one shows after it
+		}
+		marked[i] = true
+		s := &ss[i]
+		s.State, s.Activity, s.Approval = "waiting", chats.ActApproval, p.ID
+		s.Request = &chats.PendingApproval{ID: p.ID, Server: p.Server, Tool: p.Tool,
+			Args: shorten(p.Args, argsPreview), Created: p.Created, Expires: p.Created.Add(timeout), OpenURL: "ithildin://approval/" + p.ID}
 	}
 	return ss
 }
