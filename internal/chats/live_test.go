@@ -134,7 +134,7 @@ func TestTailWidensPastLongLines(t *testing.T) {
 	writeFile(t, path, jsonl(
 		`{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","name":"Read"}]}}`, big))
 	l := &Live{tails: map[string]tailState{}}
-	if st, ok := l.tail(path, claudeTail); !ok || st.tool != "Read" {
+	if st, ok := l.tail(path, tailLines, claudeTail); !ok || st.tool != "Read" {
 		t.Fatalf("tail = %+v %v", st, ok)
 	}
 }

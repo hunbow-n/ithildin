@@ -11,6 +11,7 @@ anywhere (app, CLI, MCP), and resumable in its own agent.
 | Codex | `~/.codex/state_5.sqlite` (threads, projects), `thread_history_1.sqlite` (items), `session_index.jsonl` (display names), legacy `sessions/**/rollout-*.jsonl` | Most threads exist only in `thread_history_1.sqlite`; Codex copies of Claude sessions are merged |
 | Qwen Code | `~/.qwen/projects/<dir>/chats/*.jsonl` | Gemini-style parts |
 | OpenCode | `~/.local/share/opencode/opencode.db`: `session_v2`, `session_message`, `session_part` | 2.x tables, which also hold migrated 1.x sessions; since 2.4 assistant content lives in `session_part` |
+| DeepSeek Harness | `~/.dsh/sessions/<project>/<session>/session.v4.jsonl.zstd` | Event log in concatenated zstd frames, header line first; a torn last frame of a live session is skipped. Only the v4 format is read. Running: a process holds `session.lock` open (`lsof`); the last frames give the state. Resume opens the app: `dsh://` cannot open one session yet, and headless continues a session only one message at a time |
 
 Projects: the Codex project whose root contains the folder, else the git
 repository, else the folder.

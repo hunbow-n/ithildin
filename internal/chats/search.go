@@ -19,7 +19,7 @@ type Query struct {
 	Text     string   `json:"query"`
 	Variants []string `json:"variants,omitempty"`
 	Project  string   `json:"project,omitempty"` // name substring
-	Source   string   `json:"source,omitempty"`  // claude | codex | qwen | opencode
+	Source   string   `json:"source,omitempty"`  // claude | codex | qwen | opencode | dsh
 	Since    int64    `json:"since_ms,omitempty"`
 	Until    int64    `json:"until_ms,omitempty"`
 	Limit    int      `json:"limit,omitempty"`
@@ -311,7 +311,7 @@ func (s *Store) FindThread(ctx context.Context, ref string) (Thread, error) {
 	var id int64
 	src, sid, ok := strings.Cut(ref, ":")
 	var err error
-	if ok && (src == "claude" || src == "codex" || src == "qwen" || src == "opencode") {
+	if ok && (src == "claude" || src == "codex" || src == "qwen" || src == "opencode" || src == "dsh") {
 		err = s.db.QueryRowContext(ctx, `SELECT id FROM threads WHERE source=? AND source_id=?`, src, sid).Scan(&id)
 	} else {
 		err = s.db.QueryRowContext(ctx, `SELECT id FROM threads WHERE source_id=? OR CAST(id AS TEXT)=?`, ref, ref).Scan(&id)
@@ -485,6 +485,13 @@ func ResumeCommand(t Thread) string {
 		return cd + "qwen --resume " + t.SourceID
 	case "opencode":
 		return cd + "opencode --session " + shellQuote(t.SourceID)
+	case "dsh":
+		// The app is where dsh sessions continue; dsh:// cannot open one
+		// session yet, so the user picks it from the app's list.
+		if !dshAppInstalled() {
+			return ""
+		}
+		return "open -b " + DSHBundleID
 	}
 	return ""
 }
