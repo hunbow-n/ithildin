@@ -31,8 +31,15 @@ jobs:
     # unassigned. swiftc and Go still build both slices of the universal app.
     runs-on: macos-26-intel
     timeout-minutes: 25
+    # On main the build signs with the release certificate from the environment
+    # release, which only main may use; runs on other branches get no
+    # environment and build ad hoc.
+    environment: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'release' || '' }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+      # SHA-1 of the release signing certificate, lowercase (docs/RELEASES.md).
+      # Not a secret: it pins the designated requirement of every release.
+      ITHIL_SIGN_CERT_SHA1: ""
     outputs:
       previous_tag: ${{ steps.release.outputs.previous_tag }}
       release_tag: ${{ steps.release.outputs.release_tag }}
@@ -109,6 +116,44 @@ jobs:
           echo "release_tag=v$version" >> "$GITHUB_OUTPUT"
           echo "ITHIL_BUILD_VERSION=$version" >> "$GITHUB_ENV"
 
+      - name: Import the signing certificate
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          SIGN_P12: ${{ secrets.ITHILDIN_SIGN_P12 }}
+          SIGN_P12_PASSWORD: ${{ secrets.ITHILDIN_SIGN_P12_PASSWORD }}
+          RELEASE_TAG: ${{ steps.release.outputs.release_tag }}
+        run: |
+          if [[ -z "$SIGN_P12" || -z "$SIGN_P12_PASSWORD" || -z "$ITHIL_SIGN_CERT_SHA1" ]]; then
+            if [[ -n "$RELEASE_TAG" ]]; then
+              echo "::error::Release signing is not set up: see docs/RELEASES.md."
+              exit 1
+            fi
+            echo "::warning::Release signing is not set up: this build is signed ad hoc."
+            exit 0
+          fi
+          keychain=$RUNNER_TEMP/signing.keychain-db
+          p12=$RUNNER_TEMP/signing.p12
+          trap 'rm -f "$p12"' EXIT
+          keychain_password=$(openssl rand -hex 24)
+          printf '%s' "$SIGN_P12" | base64 --decode > "$p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          echo "SIGN_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$p12" -k "$keychain" -P "$SIGN_P12_PASSWORD" -T /usr/bin/codesign >/dev/null
+          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" >/dev/null
+          # codesign looks the identity up in the search list.
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          if ! security find-identity -p codesigning "$keychain" | grep -qi "$ITHIL_SIGN_CERT_SHA1"; then
+            echo "::error::ITHILDIN_SIGN_P12 holds no certificate with SHA-1 $ITHIL_SIGN_CERT_SHA1."
+            exit 1
+          fi
+          # codesign prints the hash in lowercase; the check step compares strings.
+          sha1=$(printf '%s' "$ITHIL_SIGN_CERT_SHA1" | tr A-F a-f)
+          echo "ITHIL_SIGN_CERT_SHA1=$sha1" >> "$GITHUB_ENV"
+          echo "ITHIL_SIGN_IDENTITY=$sha1" >> "$GITHUB_ENV"
+
       - name: Go tests
         run: go test ./...
 
@@ -123,6 +168,23 @@ jobs:
 
       - name: Package DMG
         run: bash tools/make-dmg.sh
+
+      # A stable requirement keeps macOS permissions across releases; a cdhash
+      # one would tie them to this one build.
+      - name: Check the release signature
+        if: env.ITHIL_SIGN_IDENTITY != ''
+        shell: bash
+        run: |
+          leaf="certificate leaf = H\"$ITHIL_SIGN_CERT_SHA1\""
+          designated=$(codesign -d -r- build/Ithildin.app 2>&1 | sed -n 's/^designated => //p')
+          echo "Designated requirement: $designated"
+          [[ "$designated" == "identifier \"dev.ithildin.app\" and $leaf" ]]
+          codesign --verify --strict -R="$leaf" build/Ithildin.app/Contents/Resources/ithil
+          codesign --verify --strict -R="$leaf" build/Ithildin.dmg
+
+      - name: Remove the signing keychain
+        if: always() && env.SIGN_KEYCHAIN != ''
+        run: security delete-keychain "$SIGN_KEYCHAIN"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
