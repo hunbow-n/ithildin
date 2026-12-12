@@ -381,7 +381,7 @@ func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession
 	return sess, stop, tools, nil
 }
 
-// connectBy is client.Connect bounded by ctx. go-sdk 1.8 opens the
+// connectBy is client.Connect bounded by ctx. go-sdk (checked up to 1.9.1) opens the
 // standalone SSE stream and sends notifications/initialized without ctx, so
 // a server that goes silent there would hold Connect forever.
 // shortcut: the abandoned Connect lives until such a server drops the connection.
