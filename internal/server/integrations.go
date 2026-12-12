@@ -278,6 +278,8 @@ func (d *Daemon) keepIntegrations(ctx context.Context) {
 				d.Audit.Add(hub.Event{Kind: "system", Server: name, Tool: "agent.repair", Outcome: "error", Error: err.Error()})
 			}
 		}
+		// New Claude accounts get the shared instructions here too.
+		d.repairInstructions()
 		t.Reset(time.Minute)
 	}
 }

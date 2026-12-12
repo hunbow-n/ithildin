@@ -372,6 +372,12 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			if s.Integrations == nil {
 				s.Integrations = st.Settings.Integrations
 			}
+			if s.Instructions == nil {
+				s.Instructions = st.Settings.Instructions
+			}
+			if s.InstructionsMCP == nil {
+				s.InstructionsMCP = st.Settings.InstructionsMCP
+			}
 			if s.ClaudeStatusLine == nil {
 				s.ClaudeStatusLine = st.Settings.ClaudeStatusLine
 			}
@@ -409,6 +415,7 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 	})
 
 	d.registerClaudeProfiles(h)
+	d.registerInstructions(h)
 
 	// Chat archive.
 	chatsOn := func(w http.ResponseWriter) bool {

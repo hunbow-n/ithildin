@@ -151,8 +151,12 @@ func writeJSON(p string, m map[string]any) error {
 	return writeFile(p, append(b, '\n'))
 }
 
-// writeFile replaces p atomically, keeping its permissions.
+// writeFile replaces p atomically, keeping its permissions. A symlink is
+// kept: the file it leads to is replaced instead.
 func writeFile(p string, b []byte) error {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		p = r
+	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
