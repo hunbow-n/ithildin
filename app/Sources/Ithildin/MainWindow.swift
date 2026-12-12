@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UserNotifications
 
 enum Section: String, CaseIterable, Identifiable {
     case overview, chats, approvals, servers, secrets, agents, activity, masking, settings
@@ -61,6 +62,7 @@ struct MainWindow: View {
                 ChatsView().environmentObject(store)
                     .navigationTitle(selection.section.title)
             } else {
+            ScrollViewReader { scroller in
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     if !store.online {
@@ -80,9 +82,17 @@ struct MainWindow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .navigationTitle(selection.section.title)
+            .onAppear { scrollToApproval(scroller) }
+            .onChange(of: selection.approval) { _ in scrollToApproval(scroller) }
+            }
             }
         }
         .onDisappear { NSApp.setActivationPolicy(.accessory) }
+    }
+
+    private func scrollToApproval(_ scroller: ScrollViewProxy) {
+        guard selection.section == .approvals, let id = selection.approval else { return }
+        withAnimation { scroller.scrollTo(id, anchor: .top) }
     }
 
     @ViewBuilder private var detail: some View {
@@ -110,10 +120,11 @@ struct OverviewView: View {
         let box = store.status?.box
         Card {
             HStack(spacing: 16) {
-                Metric(value: "\(store.readyServers)/\(store.servers.count)", label: T("servers connected", "серверов подключено"))
-                Metric(value: "\(store.toolCount)", label: T("tools for agents", "инструментов для агентов"))
-                Metric(value: "\(store.secrets.count)", label: T("keys in the vault", "ключей в хранилище"))
-                Metric(value: "\(store.agents.count)", label: T("agents", "агентов"))
+                Metric(value: "\(store.readyServers)/\(store.servers.count)", label: plural(store.servers.count, "server connected", "servers connected",
+                                                                                     "сервер подключён", "сервера подключены", "серверов подключено"))
+                Metric(value: "\(store.toolCount)", label: plural(store.toolCount, "tool for agents", "tools for agents", "инструмент для агентов", "инструмента для агентов", "инструментов для агентов"))
+                Metric(value: "\(store.secrets.count)", label: plural(store.secrets.count, "key in the vault", "keys in the vault", "ключ в хранилище", "ключа в хранилище", "ключей в хранилище"))
+                Metric(value: "\(store.agents.count)", label: plural(store.agents.count, "agent", "agents", "агент", "агента", "агентов"))
             }
         }
         if !store.sessions.isEmpty {
@@ -733,12 +744,51 @@ struct MaskingView: View {
 
 // MARK: - Settings
 
+struct NotificationsCard: View {
+    @State private var status: UNAuthorizationStatus?
+    @State private var error: String?
+
+    var body: some View {
+        Card(title: T("Approval notifications", "Уведомления о подтверждениях")) {
+            HStack {
+                switch status {
+                case .notDetermined:
+                    Text(T("Not set up yet", "Ещё не настроены"))
+                    Spacer()
+                    Button(T("Turn on notifications", "Включить уведомления")) { Task { error = await Notifier.requestPermission(); await load() } }
+                case .denied:
+                    Text(T("Off", "Выключены")).foregroundStyle(.orange)
+                    Spacer()
+                    Button(T("Open System Settings", "Открыть Системные настройки")) { Notifier.openSystemSettings() }
+                case nil:
+                    Text("…")
+                default:
+                    Text(T("On", "Включены"))
+                }
+            }
+            if let error {
+                Label(T("macOS refused: \(error)", "macOS отказала: \(error)"), systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            Text(T("When an agent waits for your approval, a notification lets you open the request or deny it.",
+                   "Когда агент ждёт одобрения, уведомление позволяет открыть запрос или отклонить его."))
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .task { await load() }
+        // Picks up changes made in System Settings.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await load() } }
+    }
+
+    private func load() async { status = await Notifier.status() }
+}
+
 struct SettingsView: View {
     @EnvironmentObject var store: Store
     @State private var draft: Settings?
 
     var body: some View {
         if let s = draft ?? store.settings {
+            NotificationsCard()
             Card(title: T("Masking", "Маскирование")) {
                 Toggle(T("Mask personal data and secrets in model requests", "Маскировать ПД и секреты в запросах к модели"), isOn: bind(s, \.mask.enabled))
                 Toggle(T("Restore secrets in answers (lets the agent use a key the model wrote)", "Восстанавливать секреты в ответах (агент сможет использовать ключ, который написала модель)"),

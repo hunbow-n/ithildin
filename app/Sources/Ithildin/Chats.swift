@@ -471,7 +471,7 @@ struct ChatsView: View {
 
     private func hitList(_ hits: [ChatHit]) -> some View {
         List {
-            Text(T("\(hits.count) results · \(String(format: "%.0f", m.searchMs)) ms", "Найдено: \(hits.count) · \(String(format: "%.0f", m.searchMs)) мс"))
+            Text(T("\(hits.count) \(enForm(hits.count, "result", "results")) · \(String(format: "%.0f", m.searchMs)) ms", "Найдено: \(hits.count) · \(String(format: "%.0f", m.searchMs)) мс"))
                 .font(.caption).foregroundStyle(.secondary)
             if hits.isEmpty {
                 Text(T("Nothing found. Try other words or a synonym.", "Ничего не нашлось. Попробуйте другие слова или синоним."))

@@ -27,9 +27,9 @@ struct MenuView: View {
                 TunlockBadge(box: store.status?.box).font(.callout)
 
                 HStack(spacing: 12) {
-                    Metric(value: "\(store.readyServers)", label: T("servers", "серверов"))
-                    Metric(value: "\(store.toolCount)", label: T("tools", "инструментов"))
-                    Metric(value: "\(store.secrets.count)", label: T("keys", "ключей"))
+                    Metric(value: "\(store.readyServers)", label: plural(store.readyServers, "server", "servers", "сервер", "сервера", "серверов"))
+                    Metric(value: "\(store.toolCount)", label: plural(store.toolCount, "tool", "tools", "инструмент", "инструмента", "инструментов"))
+                    Metric(value: "\(store.secrets.count)", label: plural(store.secrets.count, "key", "keys", "ключ", "ключа", "ключей"))
                 }
 
                 if let mask = store.status?.box.mask {
@@ -54,7 +54,7 @@ struct MenuView: View {
                     Button {
                         Windows.showMain(openWindow, section: .servers)
                     } label: {
-                        Label(T("\(store.drafts.count) server draft(s) from agents", "Черновиков серверов от агентов: \(store.drafts.count)"),
+                        Label(T("\(store.drafts.count) \(enForm(store.drafts.count, "server draft", "server drafts")) from agents", "Черновиков серверов от агентов: \(store.drafts.count)"),
                               systemImage: "doc.badge.clock")
                     }
                     .buttonStyle(.link)
