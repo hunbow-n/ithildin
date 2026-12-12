@@ -18,6 +18,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hunbow-n/ithildin/internal/vault"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -87,6 +88,8 @@ type Hub struct {
 	Audit     *Audit
 	Gate      Gate
 	LogDir    string
+	// Redact masks secrets in approval previews; nil leaves them as they are.
+	Redact func(string) string
 
 	mu       sync.RWMutex
 	ups      map[string]*Upstream
@@ -564,17 +567,26 @@ func errResult(msg string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: msg}}}
 }
 
-func preview(args json.RawMessage) string {
+// preview masks the arguments before cutting them, so the cut cannot leave
+// a secret's fragment the masker no longer recognises.
+func (h *Hub) preview(args json.RawMessage) string {
 	s := string(args)
+	if h.Redact != nil {
+		s = h.Redact(s)
+	}
 	if len(s) > 4000 {
-		s = s[:4000] + "…"
+		cut := 4000
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut] + "…"
 	}
 	return s
 }
 
 func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool string, args json.RawMessage) error {
 	start := time.Now()
-	p := Pending{Agent: agent.Name, Server: server, Tool: tool, Args: preview(args)}
+	p := Pending{Agent: agent.Name, Server: server, Tool: tool, Args: h.preview(args)}
 	err := h.Approvals.Request(ctx, &p)
 	outcome := "ok"
 	switch {
