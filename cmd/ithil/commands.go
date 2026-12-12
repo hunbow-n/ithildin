@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -233,7 +236,7 @@ func cmdServer(args []string) error {
 		}
 		sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
 		w := table()
-		fmt.Fprintln(w, "NAME\tKIND\tSTATE\tTOOLS\tTARGET")
+		fmt.Fprintln(w, "NAME\tKIND\tSTATE\tAPPROVAL\tTOOLS\tTARGET")
 		for _, s := range list {
 			target := s.URL
 			if s.Kind == "stdio" {
@@ -249,7 +252,11 @@ func cmdServer(args []string) error {
 					state = state[:50] + "…"
 				}
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\n", s.Name, s.Kind, state, s.Tools, target)
+			approval := s.Approval
+			if approval == "" {
+				approval = "-" // built-in servers have no approval mode
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%s\n", s.Name, s.Kind, state, approval, s.Tools, target)
 		}
 		return w.Flush()
 	case "add-stdio":
@@ -342,6 +349,56 @@ func addAgent(c *client, name string, scopes []string, ttl time.Duration) (agent
 	return r, err
 }
 
+// addAgentToFile writes the new token to path with mode 0600 instead of
+// printing it, so an agent that runs the command never has it in its chat.
+func addAgentToFile(c *client, name string, scopes []string, ttl time.Duration, path string, force bool) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	var f *os.File
+	var err error
+	if force {
+		// Renamed over path below: an old file's mode or a symlink there does not carry over.
+		f, err = os.CreateTemp(dir, ".ithil-token-*")
+	} else {
+		// Claim path before the token exists, so an existing file stops the command.
+		f, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	}
+	if errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("%s already exists; pass --force to replace it", path)
+	}
+	if err != nil {
+		return err
+	}
+	saved := false
+	defer func() {
+		if !saved {
+			f.Close()
+			os.Remove(f.Name())
+		}
+	}()
+	r, err := addAgent(c, name, scopes, ttl)
+	if err != nil {
+		return err
+	}
+	if _, err = f.WriteString(r.Token); err == nil {
+		err = f.Close()
+	}
+	if err == nil && force {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		// A live token nobody holds is only a risk: take it back.
+		_ = c.do("DELETE", "/api/agents/"+url.PathEscape(r.Agent.ID), nil, nil)
+		return err
+	}
+	saved = true
+	fmt.Fprintf(os.Stderr, "Agent %s created. The token is saved to %s (mode 600).\n", r.Agent.Name, path)
+	fmt.Fprintf(os.Stderr, "MCP endpoint: http://%s/mcp  (Authorization: Bearer <token>)\n", listenAddr())
+	return nil
+}
+
 func parseScopesTTL(args []string) ([]string, time.Duration, []string, error) {
 	sc, rest := flagValue(args, "--scopes", "*")
 	ttlS, rest := flagValue(rest, "--ttl", "2160h")
@@ -391,8 +448,15 @@ func cmdAgent(args []string) error {
 		if err != nil {
 			return err
 		}
-		if len(rest) != 1 {
-			return errors.New("usage: ithil agent add NAME [--scopes a,b] [--ttl 720h]")
+		saves, rest := flagValues(rest, "--save")
+		force := slices.Contains(rest, "--force")
+		rest = slices.DeleteFunc(rest, func(a string) bool { return a == "--force" })
+		// An empty --save= must not fall back to printing the token.
+		if len(rest) != 1 || (force && len(saves) == 0) || slices.Contains(saves, "") {
+			return errors.New("usage: ithil agent add NAME [--scopes a,b] [--ttl 720h] [--save PATH [--force]]")
+		}
+		if len(saves) > 0 {
+			return addAgentToFile(c, rest[0], scopes, ttl, saves[len(saves)-1], force)
 		}
 		r, err := addAgent(c, rest[0], scopes, ttl)
 		if err != nil {

@@ -35,6 +35,7 @@ MCP servers
 Agents
   ithil agent ls
   ithil agent add NAME [--scopes a,b] [--ttl 720h]   prints the token once
+  ithil agent add NAME --save PATH [--force]   saves it to a 600 file instead
   ithil agent revoke NAME|ID
   ithil agents                        which agents work through Ithildin
   ithil connect claude|codex|qwen|opencode|dsh|cursor      MCP, masking and archive for that agent
