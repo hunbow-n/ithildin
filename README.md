@@ -45,6 +45,24 @@ ithil chats search QUERY | show ID | projects | sync | status
 
 Secret values are read from stdin or a hidden prompt, never from argv.
 
+## Connect your own client
+
+A client of your own (a dashboard of live sessions, a script) needs the daemon's address and its own token. Do not read `~/.claude.json`: that file belongs to Claude Code, can weigh megabytes, and its token is Claude Code's.
+
+1. **Address.** The daemon writes `listen` and `pid` to `daemon.json` in `~/Library/Application Support/Ithildin/` (or `$ITHIL_HOME`) when it starts. The endpoint is `http://<listen>/mcp`. The file stays after the daemon stops, so `pid` may point to a process that has exited.
+2. **Token.** Issue one with only the scopes the client needs and save it to a file:
+
+   ```bash
+   ithil agent add office --scopes chats --save ~/.config/office/ithildin.token
+   ```
+
+   Scopes are `*`, `server` or `server:tool`; without `--scopes` the token gets `*`. `--save` writes the token with mode 600, creates a missing parent folder with mode 700, and prints nothing to stdout, so an agent that runs the command never sees the token in its chat. An existing file is replaced only with `--force`. Send the token as `Authorization: Bearer <token>`.
+3. **Startup wait.** For up to 15 seconds after the daemon starts, `tools/list`, and calls to a server that is still connecting, wait for the servers the token's scopes reach. Built-in servers (`chats`, `ithil`) never wait, so a token scoped to `chats` answers at once.
+
+`ithil server ls` shows each server's approval mode (`none`, `writes`, `all`); built-in servers have none and show `-`.
+
+**Security boundary.** A client can show that a call is waiting for approval (`chats__active`) but cannot decide it: you approve or deny in Ithildin. Approvals protect against agents that have only MCP. A process that runs as you with shell access can read the token file or `admin.token` and decide a request with `ithil approvals allow`; closing that gap is researched in #65. Keep the client's token where no local HTTP address or unauthenticated page serves it.
+
 ## Security model
 
 | Threat | What Ithildin does |
