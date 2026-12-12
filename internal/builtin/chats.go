@@ -68,7 +68,8 @@ func (c *Chats) Tools() []*mcp.Tool {
 		{Name: "active", Annotations: readOnly(),
 			Description: "Agent sessions running on this Mac now (Claude Code, Codex, Qwen, DeepSeek Harness), without message text. " +
 				"state: working (activity model or tool), waiting (activity user: the agent asks the user; approval: an Ithildin approval is pending), " +
-				"paused (the process is open but idle). thread is the archive id for get_thread; guessed means the process could not be checked.",
+				"paused (the process is open but idle). With activity approval, request shows what waits: server, tool, args (a shortened preview with secrets masked), " +
+				"created and expires (the call is denied as a timeout after it). thread is the archive id for get_thread; guessed means the process could not be checked.",
 			InputSchema: obj(nil)},
 	}
 }

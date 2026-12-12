@@ -394,15 +394,16 @@ func (d *Daemon) syncChats(ctx context.Context) {
 // sessions lists running agent sessions and marks those whose tool call
 // waits in the approval queue.
 func (d *Daemon) sessions(ctx context.Context) []chats.Session {
-	ss := markApprovals(d.Live.Sessions(ctx), d.Hub.Approvals.List())
+	ss := markApprovals(d.Live.Sessions(ctx), d.Hub.Approvals.List(), d.Hub.Approvals.Timeout, d.redactSecrets)
 	chats.SortSessions(ss)
 	return ss
 }
 
 // markApprovals matches a session's running tool by its agent-facing name:
 // MCP calls carry no session id, but the agent names the tool
-// mcp__<ithildin alias>__<server>__<tool>.
-func markApprovals(ss []chats.Session, pending []hub.Pending) []chats.Session {
+// mcp__<ithildin alias>__<server>__<tool>. The request's arguments leave
+// with secrets masked and shortened.
+func markApprovals(ss []chats.Session, pending []hub.Pending, timeout time.Duration, redact func(string) string) []chats.Session {
 	used := map[string]bool{}
 	for i := range ss {
 		s := &ss[i]
@@ -413,11 +414,23 @@ func markApprovals(ss []chats.Session, pending []hub.Pending) []chats.Session {
 			if !used[p.ID] && strings.HasSuffix(s.Tool, "__"+hub.ToolName(p.Server, p.Tool)) {
 				used[p.ID] = true
 				s.State, s.Activity, s.Approval = "waiting", chats.ActApproval, p.ID
+				s.Request = &chats.PendingApproval{ID: p.ID, Server: p.Server, Tool: p.Tool,
+					Args: shorten(redact(p.Args), argsPreview), Created: p.Created, Expires: p.Created.Add(timeout)}
 				break
 			}
 		}
 	}
 	return ss
+}
+
+const argsPreview = 500 // runes of arguments in a session's approval request
+
+// shorten cuts s to n runes; masking must run first so no secret is cut in half.
+func shorten(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return s
 }
 
 func (d *Daemon) chatStatus() map[string]any {

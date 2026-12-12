@@ -1,13 +1,17 @@
 package server
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/hunbow-n/ithildin/internal/chats"
 	"github.com/hunbow-n/ithildin/internal/hub"
 )
 
 func TestMarkApprovals(t *testing.T) {
+	e := setup(t)
+	e.d.rebuildMasker() // setup stores the vault secret after New
 	ss := []chats.Session{
 		{ID: "claude", State: "working", Activity: chats.ActTool, Tool: "mcp__ithildin__gitlab__create_issue"},
 		{ID: "codex", State: "working", Activity: chats.ActTool, Tool: "mcp__ithildin__gitlab__create_issue"},
@@ -15,12 +19,27 @@ func TestMarkApprovals(t *testing.T) {
 		{ID: "asks", State: "waiting", Activity: chats.ActUser, Tool: "mcp__ithildin__gitlab__create_issue"},
 		{ID: "other", State: "working", Activity: chats.ActTool, Tool: "mcp__ithildin__gitlab__create_issue_note"},
 	}
-	got := markApprovals(ss, []hub.Pending{{ID: "p1", Server: "gitlab", Tool: "create_issue"}})
-	if s := got[0]; s.State != "waiting" || s.Activity != chats.ActApproval || s.Approval != "p1" {
-		t.Errorf("first match = %+v", s)
+	created := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	args := `{"token":"upstream-secret-123","body":"` + strings.Repeat("я", 2000) + `"}`
+	got := markApprovals(ss, []hub.Pending{{ID: "p1", Server: "gitlab", Tool: "create_issue", Args: args, Created: created}},
+		5*time.Minute, e.d.redactSecrets)
+	s := got[0]
+	if s.State != "waiting" || s.Activity != chats.ActApproval || s.Approval != "p1" || s.Request == nil {
+		t.Fatalf("first match = %+v", s)
+	}
+	r := s.Request
+	if r.ID != "p1" || r.Server != "gitlab" || r.Tool != "create_issue" || !r.Created.Equal(created) ||
+		!r.Expires.Equal(created.Add(5*time.Minute)) {
+		t.Errorf("request = %+v", r)
+	}
+	if strings.Contains(r.Args, "upstream-secret-123") || !strings.HasPrefix(r.Args, `{"token":"`) {
+		t.Errorf("vault secret not masked: %.80s", r.Args)
+	}
+	if n := len([]rune(r.Args)); n != argsPreview+1 || !strings.HasSuffix(r.Args, "…") {
+		t.Errorf("args not shortened: %d runes", n)
 	}
 	for _, s := range got[1:] {
-		if s.Approval != "" {
+		if s.Approval != "" || s.Request != nil {
 			t.Errorf("one pending call marked twice or wrongly: %+v", s)
 		}
 	}
