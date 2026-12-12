@@ -169,3 +169,21 @@ func TestOpenCodeMCPCreatesConfig(t *testing.T) {
 		t.Fatalf("status %+v\n%s", st, read(t, e.path(".config", "opencode", "opencode.json")))
 	}
 }
+
+func TestWriteKeepsSymlinkedConfig(t *testing.T) {
+	dir := t.TempDir()
+	real, link := filepath.Join(dir, "dotfiles", "mcp.json"), filepath.Join(dir, "mcp.json")
+	write(t, real, `{"a":1}`)
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(link, map[string]any{"a": 2}); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := os.Lstat(link); err != nil || l.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("symlink replaced by a file")
+	}
+	if !strings.Contains(read(t, real), `"a": 2`) {
+		t.Fatalf("target = %q", read(t, real))
+	}
+}
