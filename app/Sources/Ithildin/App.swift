@@ -31,7 +31,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if MainActor.assumeIsolated({ Snapshot.runIfRequested() }) { return }
-        NSApp.setActivationPolicy(.accessory)
+        // No setActivationPolicy(.accessory) here: LSUIElement already starts the app without a Dock icon,
+        // and a notification click that launched the app has made it .regular to show the window by now.
         Task { @MainActor in Store.shared.start() }
     }
 }
