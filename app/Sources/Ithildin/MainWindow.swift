@@ -570,6 +570,7 @@ struct AgentsView: View {
                 if it.id != store.integrations.last?.id { Divider() }
             }
         }
+        InstructionsCard()
         Text(T("Tokens", "Токены")).font(.headline).padding(.top, 6)
         HStack {
             Spacer()

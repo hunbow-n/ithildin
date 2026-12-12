@@ -42,6 +42,10 @@ func readOnly() *mcp.ToolAnnotations { return &mcp.ToolAnnotations{ReadOnlyHint:
 type Ithil struct {
 	Hub    *hub.Hub
 	Status func() any // extra status (tunlock, masking), set by the daemon
+	// Instructions returns the shared rules and every agent's global
+	// instructions; ProposeInstructions saves a draft of new shared rules.
+	Instructions        func(sections []string) any
+	ProposeInstructions func(agent, text, note string) error
 }
 
 func (s *Ithil) Name() string { return "ithil" }
@@ -64,6 +68,22 @@ func (s *Ithil) Tools() []*mcp.Tool {
 				"headers": {Type: "object", AdditionalProperties: &jsonschema.Schema{Type: "string"}, Description: "HTTP headers; use ref:<secret> for secrets"},
 				"note":    str("Why this server is useful"),
 			}, "name", "kind")},
+		{Name: "get_instructions", Annotations: readOnly(),
+			Description: "The user's shared rules kept in Ithildin, and an outline of every agent's own global instructions and rules " +
+				"(Claude Code per account, Codex, Qwen Code): sections with id, title, size and where they come from. " +
+				"Pass sections=[ids] to read only the sections you need. Use it to follow the shared rules, " +
+				"to look up how another agent is told to do something, or to compare before proposing one shared set. Read-only.",
+			InputSchema: obj(map[string]*jsonschema.Schema{
+				"sections": {Type: "array", Items: &jsonschema.Schema{Type: "string"}, Description: "Section ids from the outline; omit for the outline"},
+			})},
+		{Name: "propose_instructions",
+			Description: "Propose new shared rules for all the user's agents: the full text that replaces the current set (Markdown). " +
+				"It is saved as a draft and changes nothing until the user applies it in the Ithildin app (Agents, Shared instructions), " +
+				"where they see the difference. Read the current set with get_instructions first and keep what the user did not ask to change.",
+			InputSchema: obj(map[string]*jsonschema.Schema{
+				"text": str("The whole new set of shared rules"),
+				"note": str("What changed and why, in a sentence or two, for the user"),
+			}, "text")},
 	}
 }
 
@@ -88,6 +108,30 @@ func (s *Ithil) Call(ctx context.Context, agent vault.Agent, tool string, args j
 		return text(out), nil
 	case "list_secrets":
 		return text(s.Hub.Store.SecretNames()), nil
+	case "get_instructions":
+		if s.Instructions == nil {
+			return nil, fmt.Errorf("shared instructions are not available")
+		}
+		var in struct{ Sections []string }
+		if len(args) > 0 {
+			if err := json.Unmarshal(args, &in); err != nil {
+				return nil, err
+			}
+		}
+		return text(s.Instructions(in.Sections)), nil
+	case "propose_instructions":
+		var in struct{ Text, Note string }
+		if err := json.Unmarshal(args, &in); err != nil {
+			return nil, err
+		}
+		if s.ProposeInstructions == nil {
+			return nil, fmt.Errorf("shared instructions are not available")
+		}
+		if err := s.ProposeInstructions(agent.Name, in.Text, in.Note); err != nil {
+			return nil, err
+		}
+		return text("Draft saved. Nothing changes until the user applies it in the Ithildin app (Agents, Shared instructions). " +
+			"Tell the user to review it there; agents pick the rules up in new sessions."), nil
 	case "propose_server":
 		var p proposal
 		if err := json.Unmarshal(args, &p); err != nil {

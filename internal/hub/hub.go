@@ -90,6 +90,9 @@ type Hub struct {
 	LogDir    string
 	// Redact masks secrets in approval previews; nil leaves them as they are.
 	Redact func(string) string
+	// Instructions adds text for one agent to the server instructions
+	// (the user's shared rules); nil adds nothing.
+	Instructions func(vault.Agent) string
 
 	mu       sync.RWMutex
 	ups      map[string]*Upstream
@@ -514,6 +517,10 @@ func usesServer(agent vault.Agent, server string) bool {
 
 // ServerFor builds the MCP server an agent sees.
 func (h *Hub) ServerFor(agent vault.Agent) *mcp.Server {
+	extra := ""
+	if h.Instructions != nil {
+		extra = h.Instructions(agent)
+	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "ithildin", Title: "Ithildin", Version: Version}, &mcp.ServerOptions{
 		Instructions: "Ithildin: one endpoint for the user's integrations. Tool names are <server>__<tool>. " +
 			"Secrets are injected by Ithildin; never ask the user for keys or tokens. " +
@@ -522,7 +529,7 @@ func (h *Hub) ServerFor(agent vault.Agent) *mcp.Server {
 			"The user's past conversations with every agent are archived: before starting a task that the user may have done before " +
 			"(a report, a setup, a document, a recurring chore), call chats__search with the task in the user's words plus 2-4 variants, " +
 			"read the best match with chats__get_thread, and follow how it was done then (sources, format, where the result was put). " +
-			"Tell the user which past chat you used. Also search when the user refers to something discussed earlier.",
+			"Tell the user which past chat you used. Also search when the user refers to something discussed earlier." + extra,
 	})
 	h.mu.RLock()
 	defer h.mu.RUnlock()

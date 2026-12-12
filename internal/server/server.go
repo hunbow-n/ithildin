@@ -51,6 +51,7 @@ type Daemon struct {
 	start        time.Time
 
 	claudeIntegrationMu sync.Mutex
+	instructionsMu      sync.Mutex
 	saveMu              sync.Mutex
 	saveTimer           *time.Timer
 }
@@ -116,7 +117,9 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 	d.rebuildMasker()
 	d.Hub = hub.New(store, audit, d.Tunlock, logDir)
 	d.Hub.Redact = d.redactSecrets
-	d.Hub.AddBuiltin(&builtin.Ithil{Hub: d.Hub, Status: func() any { return d.boxStatus() }})
+	d.Hub.Instructions = d.mcpInstructions
+	d.Hub.AddBuiltin(&builtin.Ithil{Hub: d.Hub, Status: func() any { return d.boxStatus() },
+		Instructions: d.instructionsForAgents, ProposeInstructions: d.proposeInstructions})
 	d.Hub.AddBuiltin(&builtin.Telegram{Store: store})
 	if os.Getenv("ITHIL_CHATS") != "0" {
 		cs, err := chats.Open(filepath.Join(dir, "chats.ith"), store.DeriveKey("chats"))
