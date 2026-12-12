@@ -3,6 +3,11 @@ import Foundation
 /// Localised string: Russian when the system prefers it, English otherwise.
 func T(_ en: String, _ ru: String) -> String { Lang.ru ? ru : en }
 
+/// Localised noun form for a count, without the number: plural(5, "server", "servers", "сервер", "сервера", "серверов").
+func plural(_ n: Int, _ enOne: String, _ enMany: String, _ ruOne: String, _ ruFew: String, _ ruMany: String) -> String {
+    Lang.ru ? ruForm(n, ruOne, ruFew, ruMany) : enForm(n, enOne, enMany)
+}
+
 enum Lang {
     static let ru: Bool = (Locale.preferredLanguages.first ?? "en").hasPrefix("ru")
 }

@@ -110,10 +110,11 @@ struct OverviewView: View {
         let box = store.status?.box
         Card {
             HStack(spacing: 16) {
-                Metric(value: "\(store.readyServers)/\(store.servers.count)", label: T("servers connected", "серверов подключено"))
-                Metric(value: "\(store.toolCount)", label: T("tools for agents", "инструментов для агентов"))
-                Metric(value: "\(store.secrets.count)", label: T("keys in the vault", "ключей в хранилище"))
-                Metric(value: "\(store.agents.count)", label: T("agents", "агентов"))
+                Metric(value: "\(store.readyServers)/\(store.servers.count)", label: plural(store.servers.count, "server connected", "servers connected",
+                                                                                     "сервер подключён", "сервера подключены", "серверов подключено"))
+                Metric(value: "\(store.toolCount)", label: plural(store.toolCount, "tool for agents", "tools for agents", "инструмент для агентов", "инструмента для агентов", "инструментов для агентов"))
+                Metric(value: "\(store.secrets.count)", label: plural(store.secrets.count, "key in the vault", "keys in the vault", "ключ в хранилище", "ключа в хранилище", "ключей в хранилище"))
+                Metric(value: "\(store.agents.count)", label: plural(store.agents.count, "agent", "agents", "агент", "агента", "агентов"))
             }
         }
         if !store.sessions.isEmpty {
