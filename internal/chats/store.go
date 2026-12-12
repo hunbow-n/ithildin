@@ -1,5 +1,5 @@
 // Package chats keeps a searchable, encrypted archive of AI agent chats
-// (Claude Code, Codex, Qwen) grouped by project.
+// (Claude Code, Codex, Qwen, OpenCode) grouped by project.
 //
 // Storage: one SQLite file encrypted page by page (Adiantum VFS). Message
 // texts are stored once per distinct content (SHA-256), zstd-compressed.
@@ -51,7 +51,7 @@ type Message struct {
 // Thread is one conversation.
 type Thread struct {
 	ID         int64     `json:"id"`
-	Source     string    `json:"source"` // claude | codex | qwen
+	Source     string    `json:"source"` // claude | codex | qwen | opencode
 	SourceID   string    `json:"source_id"`
 	Title      string    `json:"title"`
 	Cwd        string    `json:"cwd,omitempty"`

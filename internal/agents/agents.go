@@ -58,7 +58,7 @@ func (e Env) path(parts ...string) string {
 
 // All returns the supported agents.
 func (e Env) All() []Agent {
-	return []Agent{&claude{e: e}, &codex{e}, &qwen{e}, &cursor{e}}
+	return []Agent{&claude{e: e}, &codex{e}, &qwen{e}, &opencode{e}, &cursor{e}}
 }
 
 // Get returns one agent by name.
@@ -148,6 +148,11 @@ func writeJSON(p string, m map[string]any) error {
 	if err != nil {
 		return err
 	}
+	return writeFile(p, append(b, '\n'))
+}
+
+// writeFile replaces p atomically, keeping its permissions.
+func writeFile(p string, b []byte) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
@@ -156,7 +161,7 @@ func writeJSON(p string, m map[string]any) error {
 		mode = st.Mode().Perm()
 	}
 	tmp := p + ".ithildin.tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), mode); err != nil {
+	if err := os.WriteFile(tmp, b, mode); err != nil {
 		return err
 	}
 	return os.Rename(tmp, p)

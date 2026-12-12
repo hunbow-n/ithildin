@@ -121,3 +121,51 @@ func TestStatusReadsClaudeJSON(t *testing.T) {
 		t.Fatalf("%+v", st)
 	}
 }
+
+func TestOpenCodeMCPKeepsCommentsAndTheRestOfConfig(t *testing.T) {
+	e := home(t)
+	p := e.path(".config", "opencode", "opencode.jsonc")
+	orig := "{\n  // my provider\n  \"provider\": {\"x\": {\"options\": {\"baseURL\": \"http://h\"}}}, /* keep */\n" +
+		"  \"mcp\": {\n    \"servers\": {\n      \"sentry\": {\"type\": \"remote\", \"url\": \"http://s\"},\n    },\n    \"ithildin\": {\"type\": \"remote\", \"url\": \"http://old\"},\n  },\n}\n"
+	write(t, p, orig)
+	o := &opencode{e}
+	if st := o.Status(); !st.MCP {
+		t.Fatalf("1.x entry not seen: %+v", st)
+	}
+	if err := o.EnableMCP("http://127.0.0.1:1/mcp", tok); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.EnableMCP("http://127.0.0.1:1/mcp", tok); err != nil {
+		t.Fatal(err)
+	}
+	got := read(t, p)
+	if st := o.Status(); !st.MCP || st.MCPToken != tok || st.CanMask || !st.Archive {
+		t.Fatalf("status %+v", st)
+	}
+	if strings.Count(got, "ithildin") != 1 || strings.Contains(got, "http://old") ||
+		!strings.Contains(got, "// my provider") || !strings.Contains(got, "/* keep */") || !strings.Contains(got, `"sentry"`) {
+		t.Fatalf("config damaged:\n%s", got)
+	}
+	if read(t, p+".ithildin.bak") != orig {
+		t.Fatal("backup missing")
+	}
+	if err := o.DisableMCP(); err != nil {
+		t.Fatal(err)
+	}
+	// Disabling leaves the file as it was, without the old 1.x entry.
+	want := strings.Replace(orig, "\n    \"ithildin\": {\"type\": \"remote\", \"url\": \"http://old\"},", "", 1)
+	if got := read(t, p); got != want {
+		t.Fatalf("disable damaged config:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestOpenCodeMCPCreatesConfig(t *testing.T) {
+	e := home(t)
+	o := &opencode{e}
+	if err := o.EnableMCP("http://127.0.0.1:1/mcp", tok); err != nil {
+		t.Fatal(err)
+	}
+	if st := o.Status(); !st.MCP || st.MCPToken != tok {
+		t.Fatalf("status %+v\n%s", st, read(t, e.path(".config", "opencode", "opencode.json")))
+	}
+}

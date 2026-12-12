@@ -11,12 +11,14 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/hunbow-n/ithildin/internal/vault"
+	"github.com/tailscale/hujson"
 )
 
 func lookPath(cmd string) (string, error) {
@@ -67,7 +69,7 @@ func mark(b bool) string {
 // cmdConnect turns an agent on: MCP, masking where possible, archive.
 func cmdConnect(args []string) error {
 	if len(args) != 1 {
-		return errors.New("usage: ithil connect claude|codex|qwen|cursor   (ithil agents to see all)")
+		return errors.New("usage: ithil connect claude|codex|qwen|opencode|cursor   (ithil agents to see all)")
 	}
 	var it integration
 	err := mustClient().do("POST", "/api/integrations/"+args[0], map[string]bool{"enabled": true}, &it)
@@ -84,7 +86,7 @@ func cmdConnect(args []string) error {
 
 func cmdDisconnect(args []string) error {
 	if len(args) != 1 {
-		return errors.New("usage: ithil disconnect claude|codex|qwen|cursor")
+		return errors.New("usage: ithil disconnect claude|codex|qwen|opencode|cursor")
 	}
 	var it integration
 	if err := mustClient().do("POST", "/api/integrations/"+args[0], map[string]bool{"enabled": false}, &it); err != nil {
@@ -151,52 +153,54 @@ func cmdRun(args []string) error {
 
 var bearerArg = regexp.MustCompile(`(?i)^authorization:\s*bearer\s+\S+`)
 
+// importServer is one MCP server in an agent's config, in Claude Code's shape.
+type importServer struct {
+	Type    string            `json:"type"`
+	Command string            `json:"command"`
+	Args    []string          `json:"args"`
+	Env     map[string]string `json:"env"`
+	URL     string            `json:"url"`
+	Headers map[string]string `json:"headers"`
+	OAuth   struct {
+		ClientID     string `json:"clientId"`
+		CallbackPort int    `json:"callbackPort"`
+	} `json:"oauth"`
+	Disabled bool `json:"-"`
+}
+
 func cmdImport(args []string) error {
-	apply := false
-	for _, a := range args {
-		if a == "--apply" {
-			apply = true
-		}
-	}
-	if len(args) == 0 || args[0] != "claude" {
-		return errors.New("usage: ithil import claude [--apply]")
-	}
+	apply := slices.Contains(args, "--apply")
 	home, _ := os.UserHomeDir()
-	raw, err := os.ReadFile(filepath.Join(home, ".claude.json"))
+	var servers map[string]importServer
+	var from string
+	var err error
+	switch {
+	case len(args) > 0 && args[0] == "claude":
+		from = "Claude Code"
+		servers, err = claudeServers(home)
+	case len(args) > 0 && args[0] == "opencode":
+		from = "OpenCode"
+		servers, err = opencodeServers(home)
+	default:
+		return errors.New("usage: ithil import claude|opencode [--apply]")
+	}
 	if err != nil {
 		return err
 	}
-	var cfg struct {
-		MCPServers map[string]struct {
-			Type    string            `json:"type"`
-			Command string            `json:"command"`
-			Args    []string          `json:"args"`
-			Env     map[string]string `json:"env"`
-			URL     string            `json:"url"`
-			Headers map[string]string `json:"headers"`
-			OAuth   struct {
-				ClientID     string `json:"clientId"`
-				CallbackPort int    `json:"callbackPort"`
-			} `json:"oauth"`
-		} `json:"mcpServers"`
-	}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return err
-	}
 	c := mustClient()
-	names := make([]string, 0, len(cfg.MCPServers))
-	for n := range cfg.MCPServers {
+	names := make([]string, 0, len(servers))
+	for n := range servers {
 		names = append(names, n)
 	}
 	sort.Strings(names)
 	type secret struct{ name, value string }
 	for _, n := range names {
-		s := cfg.MCPServers[n]
+		s := servers[n]
 		if n == "ithildin" || !vault.ValidName(n) {
 			continue
 		}
 		var secrets []secret
-		srv := serverJSON{Name: n, Enabled: true, Note: "Imported from Claude Code"}
+		srv := serverJSON{Name: n, Enabled: !s.Disabled, Note: "Imported from " + from}
 		switch {
 		case s.Command != "":
 			srv.Kind = "stdio"
@@ -244,7 +248,7 @@ func cmdImport(args []string) error {
 				info, _ := json.Marshal(oauthClientInfo{ClientID: s.OAuth.ClientID})
 				secrets = append(secrets, secret{ref, string(info)})
 				o.Enabled = false
-				o.Note = "Imported from Claude Code with OAuth client " + s.OAuth.ClientID + ". If the app has a client secret, save " +
+				o.Note = "Imported from " + from + " with OAuth client " + s.OAuth.ClientID + ". If the app has a client secret, save " +
 					`{"client_id":"…","client_secret":"…"} with ithil secret set ` + ref + ", then enable."
 				srv = o
 			} else if needsOAuth(s.URL) {
@@ -257,13 +261,16 @@ func cmdImport(args []string) error {
 				}
 				srv.Args = []string{"-y", "mcp-remote", s.URL}
 				srv.Enabled = false
-				srv.Note = "Imported from Claude Code. Uses OAuth: enable it to sign in once in the browser through mcp-remote."
+				srv.Note = "Imported from " + from + ". Uses OAuth: enable it to sign in once in the browser through mcp-remote."
 			}
 		default:
 			continue
 		}
 		state := "enabled"
-		if !srv.Enabled {
+		switch {
+		case s.Disabled:
+			state = "disabled"
+		case !srv.Enabled:
 			state = "disabled (OAuth)"
 		}
 		var secretNames []string
@@ -275,7 +282,7 @@ func cmdImport(args []string) error {
 			continue
 		}
 		for _, s := range secrets {
-			if err := c.do("PUT", "/api/secrets/"+s.name, map[string]string{"value": s.value, "note": "Imported from Claude Code (" + n + ")"}, nil); err != nil {
+			if err := c.do("PUT", "/api/secrets/"+s.name, map[string]string{"value": s.value, "note": "Imported from " + from + " (" + n + ")"}, nil); err != nil {
 				return err
 			}
 		}
@@ -284,12 +291,80 @@ func cmdImport(args []string) error {
 		}
 	}
 	if !apply {
-		fmt.Println("\nDry run. Run `ithil import claude --apply` to copy these servers and keys into Ithildin.")
-		fmt.Println("Claude Code's own config is not changed.")
+		fmt.Printf("\nDry run. Run `ithil import %s --apply` to copy these servers and keys into Ithildin.\n", args[0])
+		fmt.Printf("%s's own config is not changed.\n", from)
 	} else {
-		fmt.Println("\nImported. Claude Code's config was not changed; connect it with `ithil connect claude`.")
+		fmt.Printf("\nImported. %s's config was not changed; connect it with `ithil connect %s`.\n", from, args[0])
 	}
 	return nil
+}
+
+func claudeServers(home string) (map[string]importServer, error) {
+	raw, err := os.ReadFile(filepath.Join(home, ".claude.json"))
+	if err != nil {
+		return nil, err
+	}
+	var cfg struct {
+		MCPServers map[string]importServer `json:"mcpServers"`
+	}
+	return cfg.MCPServers, json.Unmarshal(raw, &cfg)
+}
+
+// opencodeServers reads ~/.config/opencode/opencode.json and .jsonc: 2.x
+// keeps servers in mcp.servers, 1.x in mcp.<name>.
+func opencodeServers(home string) (map[string]importServer, error) {
+	type ocServer struct {
+		Type        string            `json:"type"`
+		Command     []string          `json:"command"`
+		Environment map[string]string `json:"environment"`
+		URL         string            `json:"url"`
+		Headers     map[string]string `json:"headers"`
+		Enabled     *bool             `json:"enabled"`
+	}
+	out := map[string]importServer{}
+	found := false
+	for _, name := range []string{"opencode.jsonc", "opencode.json"} { // OpenCode merges both
+		raw, err := os.ReadFile(filepath.Join(home, ".config", "opencode", name))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		found = true
+		if raw, err = hujson.Standardize(raw); err != nil {
+			return nil, fmt.Errorf("%s: %v", name, err)
+		}
+		var cfg struct {
+			MCP map[string]json.RawMessage `json:"mcp"`
+		}
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return nil, fmt.Errorf("%s: %v", name, err)
+		}
+		entries := map[string]json.RawMessage{}
+		for n, v := range cfg.MCP {
+			if n == "servers" {
+				_ = json.Unmarshal(v, &entries)
+			} else if _, ok := entries[n]; !ok {
+				entries[n] = v
+			}
+		}
+		for n, v := range entries {
+			var s ocServer
+			if json.Unmarshal(v, &s) != nil || (s.Type != "local" && s.Type != "remote") {
+				continue
+			}
+			is := importServer{Env: s.Environment, URL: s.URL, Headers: s.Headers, Disabled: s.Enabled != nil && !*s.Enabled}
+			if s.Type == "local" && len(s.Command) > 0 {
+				is.Command, is.Args = s.Command[0], s.Command[1:]
+			}
+			out[n] = is
+		}
+	}
+	if !found {
+		return nil, errors.New("no OpenCode config in ~/.config/opencode")
+	}
+	return out, nil
 }
 
 // needsOAuth probes an MCP URL without credentials: 401 means OAuth.
