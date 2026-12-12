@@ -574,7 +574,8 @@ func preview(args json.RawMessage) string {
 
 func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool string, args json.RawMessage) error {
 	start := time.Now()
-	err := h.Approvals.Request(ctx, Pending{Agent: agent.Name, Server: server, Tool: tool, Args: preview(args)})
+	p := Pending{Agent: agent.Name, Server: server, Tool: tool, Args: preview(args)}
+	err := h.Approvals.Request(ctx, &p)
 	outcome := "ok"
 	switch {
 	case errors.Is(err, ErrDenied):
@@ -584,7 +585,7 @@ func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool strin
 	case err != nil:
 		outcome = "error"
 	}
-	h.Audit.Add(Event{Kind: "approval", Agent: agent.Name, Server: server, Tool: tool, Outcome: outcome, Millis: ms(start)})
+	h.Audit.Add(Event{Kind: "approval", Agent: agent.Name, Server: server, Tool: tool, Outcome: outcome, Millis: ms(start), Approval: p.ID})
 	return err
 }
 

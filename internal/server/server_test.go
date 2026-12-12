@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -229,6 +230,15 @@ func TestWriteToolWaitsForApproval(t *testing.T) {
 		}
 		if !allow && (!r.IsError || !strings.Contains(resultText(r), "denied")) {
 			t.Fatalf("denied call: %q", resultText(r))
+		}
+		// The app finds how a request it was linked to ended by its id.
+		var events []struct{ Kind, Outcome, Approval string }
+		e.api(t, "GET", "/api/activity?n=10", nil, &events)
+		want := map[bool]string{true: "ok", false: "denied"}[allow]
+		if !slices.ContainsFunc(events, func(ev struct{ Kind, Outcome, Approval string }) bool {
+			return ev.Kind == "approval" && ev.Approval == pending[0].ID && ev.Outcome == want
+		}) {
+			t.Errorf("no %s approval event for %s in %+v", want, pending[0].ID, events)
 		}
 	}
 }

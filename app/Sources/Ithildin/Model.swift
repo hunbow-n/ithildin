@@ -11,6 +11,8 @@ final class Store: ObservableObject {
     @Published var secrets: [SecretInfo] = []
     @Published var agents: [AgentInfo] = []
     @Published var pending: [Pending] = []
+    /// False until the daemon first returns the queue, so a request opened at launch is not reported as gone.
+    @Published var pendingLoaded = false
     @Published var activity: [Event] = []
     @Published var sessions: [LiveSession] = []
     @Published var settings: Settings?
@@ -92,6 +94,7 @@ final class Store: ObservableObject {
 
     private func apply(pending list: [Pending]) {
         assign(\.pending, list)
+        assign(\.pendingLoaded, true)
         for p in list where !notified.contains(p.id) {
             notified.insert(p.id)
             Notifier.post(title: T("\(p.agent) wants to run \(p.server).\(p.tool)", "\(p.agent) хочет выполнить \(p.server).\(p.tool)"),
@@ -119,7 +122,7 @@ final class Store: ObservableObject {
         assign(\.online, true)
         assign(\.secrets, (try? await s) ?? secrets)
         assign(\.agents, (try? await a) ?? agents)
-        apply(pending: (try? await p) ?? pending)
+        if let list = try? await p { apply(pending: list) }
         assign(\.activity, (try? await e) ?? activity)
         assign(\.settings, (try? await set) ?? settings)
         assign(\.integrations, (try? await ints) ?? integrations)
@@ -155,6 +158,8 @@ final class Store: ObservableObject {
     func decide(_ id: String, allow: Bool) {
         act { try await API.shared.send("POST", "/api/approvals/\(id)", body: ["allow": allow]) }
         pending.removeAll { $0.id == id }
+        // Otherwise the window would report the request just decided here as gone.
+        if MainSelection.shared.approval == id { MainSelection.shared.approval = nil }
     }
 }
 

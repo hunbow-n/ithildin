@@ -271,12 +271,37 @@ struct SessionRow: View {
 
 struct ApprovalsView: View {
     @EnvironmentObject var store: Store
+    @ObservedObject var selection = MainSelection.shared
     var body: some View {
+        if let id = selection.approval, store.pendingLoaded, !store.pending.contains(where: { $0.id == id }) {
+            Card {
+                if let e = store.activity.first(where: { $0.kind == "approval" && $0.approval == id }) {
+                    Label(T("\(e.agent ?? "An agent") → \(e.server ?? "").\(e.tool ?? ""): no longer waits",
+                            "\(e.agent ?? "Агент") → \(e.server ?? "").\(e.tool ?? ""): запрос больше не ждёт"), systemImage: "clock")
+                        .font(.callout.weight(.semibold))
+                    Text(ended(e)).font(.callout).foregroundStyle(.secondary)
+                } else {
+                    // The activity list keeps only recent events.
+                    Label(T("This request no longer waits: it was decided or it expired.",
+                            "Этот запрос больше не ждёт: его уже решили или истёк срок ожидания."), systemImage: "clock")
+                }
+            }
+        }
         if store.pending.isEmpty {
             EmptyHint(symbol: "hand.raised", text: T("Nothing is waiting. When an agent wants to send, create or delete something, it appears here.",
                                                        "Ничего не ждёт. Когда агент захочет что-то отправить, создать или удалить, запрос появится здесь."))
         } else {
             ForEach(store.pending) { ApprovalRow(p: $0) }
+        }
+    }
+
+    private func ended(_ e: Event) -> String {
+        let at = e.time.formatted(date: .omitted, time: .shortened)
+        switch e.outcome {
+        case "ok": return T("Allowed at \(at).", "Разрешён в \(at).")
+        case "denied": return T("Denied at \(at).", "Отклонён в \(at).")
+        case "timeout": return T("Expired at \(at) without a decision: denied as a timeout.", "Истёк в \(at) без решения: отклонён по таймауту.")
+        default: return T("Cancelled at \(at): the agent stopped waiting.", "Отменён в \(at): агент перестал ждать.")
         }
     }
 }

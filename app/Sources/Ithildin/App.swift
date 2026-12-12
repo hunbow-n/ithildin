@@ -32,8 +32,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         if MainActor.assumeIsolated({ Snapshot.runIfRequested() }) { return }
         // No setActivationPolicy(.accessory) here: LSUIElement already starts the app without a Dock icon,
-        // and a notification click that launched the app has made it .regular to show the window by now.
+        // and a notification or link that launched the app has made it .regular to show the window by now.
         Task { @MainActor in Store.shared.start() }
+    }
+
+    /// ithildin:// links from external clients. Any of them opens Approvals; only a valid id selects a request.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.last(where: { $0.scheme?.lowercased() == "ithildin" }) else { return }
+        MainActor.assumeIsolated { Windows.showApproval(approvalID(url)) }
     }
 }
 
@@ -49,8 +55,8 @@ struct MenuBarLabel: View {
         }
         .onAppear {
             Windows.open = openWindow
-            // A notification click that launched the app arrives before this label exists.
-            if MainSelection.shared.approval != nil { Windows.showMain(openWindow, section: .approvals) }
+            // A notification click or a link that launched the app arrives before this label exists.
+            if MainSelection.shared.section == .approvals { Windows.showMain(openWindow) }
             store.start()
             // `--show [section]` opens the window at launch (used for screenshots and first run).
             let args = CommandLine.arguments
@@ -76,9 +82,11 @@ enum Windows {
     /// Captured from the always-present menu bar label, so code outside SwiftUI (notification clicks) can open the window.
     @MainActor static var open: OpenWindowAction?
 
-    @MainActor static func showApproval(_ id: String) {
+    /// Opens Approvals with the request selected, or with none for nil.
+    @MainActor static func showApproval(_ id: String?) {
         MainSelection.shared.approval = id
-        if let open { showMain(open, section: .approvals) }
+        MainSelection.shared.section = .approvals
+        if let open { showMain(open) }
     }
 
     @MainActor static func showMain(_ openWindow: OpenWindowAction, section: Section? = nil) {

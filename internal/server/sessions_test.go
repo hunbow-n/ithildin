@@ -29,7 +29,7 @@ func TestMarkApprovals(t *testing.T) {
 	}
 	r := s.Request
 	if r.ID != "p1" || r.Server != "gitlab" || r.Tool != "create_issue" || !r.Created.Equal(created) ||
-		!r.Expires.Equal(created.Add(5*time.Minute)) {
+		!r.Expires.Equal(created.Add(5*time.Minute)) || r.OpenURL != "ithildin://approval/p1" {
 		t.Errorf("request = %+v", r)
 	}
 	if strings.Contains(r.Args, "upstream-secret-123") || !strings.HasPrefix(r.Args, `{"token":"`) {
