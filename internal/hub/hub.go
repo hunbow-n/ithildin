@@ -536,7 +536,7 @@ func (h *Hub) ServerFor(agent vault.Agent) *mcp.Server {
 			orig := t.Name
 			tool.Name = ToolName(b.Name(), t.Name)
 			srv.AddTool(&tool, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				return h.callBuiltin(ctx, agent, b, orig, req.Params.Arguments)
+				return h.callBuiltin(ctx, agent, b, orig, req.Params.Arguments, toolUseID(req))
 			})
 		}
 	}
@@ -556,11 +556,18 @@ func (h *Hub) ServerFor(agent vault.Agent) *mcp.Server {
 				tool.Description = "[" + cfg.Name + "] " + tool.Description
 			}
 			srv.AddTool(&tool, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				return h.callUpstream(ctx, agent, cfg, orig, req.Params.Arguments)
+				return h.callUpstream(ctx, agent, cfg, orig, req.Params.Arguments, toolUseID(req))
 			})
 		}
 	}
 	return srv
+}
+
+// toolUseID is the agent's id for this call: Claude Code sends the id of the
+// transcript's tool_use block in _meta, which ties the call to its session.
+func toolUseID(req *mcp.CallToolRequest) string {
+	id, _ := req.Params.Meta["claudecode/toolUseId"].(string)
+	return id
 }
 
 func errResult(msg string) *mcp.CallToolResult {
@@ -584,9 +591,9 @@ func (h *Hub) preview(args json.RawMessage) string {
 	return s
 }
 
-func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool string, args json.RawMessage) error {
+func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool string, args json.RawMessage, toolUse string) error {
 	start := time.Now()
-	p := Pending{Agent: agent.Name, Server: server, Tool: tool, Args: h.preview(args)}
+	p := Pending{Agent: agent.Name, Server: server, Tool: tool, Args: h.preview(args), ToolUse: toolUse}
 	err := h.Approvals.Request(ctx, &p)
 	outcome := "ok"
 	switch {
@@ -614,10 +621,10 @@ func (h *Hub) liveConfig(cfg vault.Server) vault.Server {
 
 func ms(t time.Time) float64 { return float64(time.Since(t).Microseconds()) / 1000 }
 
-func (h *Hub) callBuiltin(ctx context.Context, agent vault.Agent, b Builtin, tool string, args json.RawMessage) (*mcp.CallToolResult, error) {
+func (h *Hub) callBuiltin(ctx context.Context, agent vault.Agent, b Builtin, tool string, args json.RawMessage, toolUse string) (*mcp.CallToolResult, error) {
 	start := time.Now()
 	if ap, ok := b.(interface{ NeedsApproval(string) bool }); ok && ap.NeedsApproval(tool) {
-		if err := h.approve(ctx, agent, b.Name(), tool, args); err != nil {
+		if err := h.approve(ctx, agent, b.Name(), tool, args, toolUse); err != nil {
 			return errResult(err.Error()), nil
 		}
 	}
@@ -646,7 +653,7 @@ func localURL(u string) bool {
 	return strings.HasPrefix(u, "http://127.0.0.1") || strings.HasPrefix(u, "http://localhost") || strings.HasPrefix(u, "http://[::1]")
 }
 
-func (h *Hub) callUpstream(ctx context.Context, agent vault.Agent, cfg vault.Server, t *mcp.Tool, args json.RawMessage) (*mcp.CallToolResult, error) {
+func (h *Hub) callUpstream(ctx context.Context, agent vault.Agent, cfg vault.Server, t *mcp.Tool, args json.RawMessage, toolUse string) (*mcp.CallToolResult, error) {
 	start := time.Now()
 	if h.Gate != nil && !(cfg.Kind == "http" && localURL(cfg.URL)) {
 		if err := h.Gate.Wait(ctx); err != nil {
@@ -655,7 +662,7 @@ func (h *Hub) callUpstream(ctx context.Context, agent vault.Agent, cfg vault.Ser
 		}
 	}
 	if NeedsApproval(h.liveConfig(cfg), t) {
-		if err := h.approve(ctx, agent, cfg.Name, t.Name, args); err != nil {
+		if err := h.approve(ctx, agent, cfg.Name, t.Name, args, toolUse); err != nil {
 			return errResult(err.Error()), nil
 		}
 	}

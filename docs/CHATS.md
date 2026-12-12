@@ -50,8 +50,15 @@ Ithildin approval queue has `state: waiting`, `activity: approval`,
 | `created`, `expires` | When the request arrived and when it is denied as a timeout |
 | `open_url` | `ithildin://approval/<id>`: opens the request in the Ithildin window, where the user decides. The link only shows the request and takes no decision parameters; for a decided or expired id the window shows the Approvals section with a note |
 
-MCP calls carry no session id, so a request is matched to the session whose
-running tool has the same agent-facing name; one request marks one session.
+Claude Code sends each MCP call with its `tool_use` id
+(`_meta["claudecode/toolUseId"]`), so the request goes to the session whose
+transcript, or one of its subagents' transcripts, holds that id. Other agents
+send no session id; their request goes to the session whose running tool has
+the same agent-facing name. The first match is kept while the request waits,
+so the mark stays when Claude Code moves a long call to the background and
+runs the next tool. One request marks one session, and a session shows one
+request at a time. `GET /api/approvals` shows the kept match as
+`session: "<source>:<id>"`; the field is absent until a session is found.
 
 ## Measurements (this Mac, 2026-12-02)
 

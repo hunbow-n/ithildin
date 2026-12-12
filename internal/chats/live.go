@@ -34,6 +34,8 @@ type Session struct {
 	Started  time.Time        `json:"started,omitzero"`
 	Last     time.Time        `json:"last"`
 	Guessed  bool             `json:"guessed,omitempty"` // no process check: alive because the file changed recently
+	// Transcript is the Claude transcript path; only the daemon reads it.
+	Transcript string `json:"-"`
 }
 
 // PendingApproval is the Ithildin approval a session waits for.
@@ -199,6 +201,7 @@ func (l *Live) claude(profile, configDir string, seen map[string]bool) []Session
 		}
 		if path := claudeTranscript(configDir, r.SessionID); path != "" {
 			seen[path] = true
+			s.Transcript = path
 			if t, ok := l.tail(path, tailLines, claudeTail); ok {
 				if t.mod.After(s.Last) {
 					s.Last = t.mod
@@ -222,6 +225,43 @@ func claudeTranscript(configDir, id string) string {
 		return ""
 	}
 	return m[0]
+}
+
+// HasToolUse reports whether the session's transcript, or one of its
+// subagents', holds the tool call id that Claude Code sent with an MCP call.
+func (s Session) HasToolUse(id string) bool {
+	if s.Transcript == "" || id == "" {
+		return false
+	}
+	subs, _ := filepath.Glob(filepath.Join(strings.TrimSuffix(s.Transcript, ".jsonl"), "subagents", "agent-*.jsonl"))
+	q := []byte(`"` + id + `"`)
+	for _, path := range append([]string{s.Transcript}, subs...) {
+		// shortcut: only the last 1 MB is searched; the call is bound on the first
+		// poll after it starts, so its tool_use is near the end then.
+		if b, _, err := tailBytes(path, 1<<20); err == nil && bytes.Contains(b, q) {
+			return true
+		}
+	}
+	return false
+}
+
+// tailBytes returns the last n bytes of a file; cut tells that it is longer.
+func tailBytes(path string, n int64) (b []byte, cut bool, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	off := max(st.Size()-n, 0)
+	b = make([]byte, st.Size()-off)
+	if _, err := f.ReadAt(b, off); err != nil && err != io.EOF {
+		return nil, false, err
+	}
+	return b, off > 0, nil
 }
 
 // claudeTail reads the newest transcript event that tells what the session does.
@@ -405,18 +445,8 @@ func (l *Live) tail(path string, read func(string, int64) ([][]byte, error), par
 // tailLines returns the complete lines in the last n bytes, newest first.
 // A line still being written has no newline yet and is left out.
 func tailLines(path string, n int64) ([][]byte, error) {
-	f, err := os.Open(path)
+	b, cut, err := tailBytes(path, n)
 	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	off := max(st.Size()-n, 0)
-	b := make([]byte, st.Size()-off)
-	if _, err := f.ReadAt(b, off); err != nil && err != io.EOF {
 		return nil, err
 	}
 	end := bytes.LastIndexByte(b, '\n')
@@ -424,7 +454,7 @@ func tailLines(path string, n int64) ([][]byte, error) {
 		return nil, nil
 	}
 	b = b[:end]
-	if off > 0 {
+	if cut {
 		i := bytes.IndexByte(b, '\n')
 		if i < 0 {
 			return nil, nil // one line longer than the window

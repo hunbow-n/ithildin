@@ -2,9 +2,14 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/hunbow-n/ithildin/internal/vault"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // waitQueued returns the id of the only pending call.
@@ -82,5 +87,49 @@ func TestDecisionAtDeadlineIsHonoured(t *testing.T) {
 				t.Fatalf("cancel=%v: decision refused but the call returned %v", cancel, err)
 			}
 		}
+	}
+}
+
+type approvalBuiltin struct{}
+
+func (approvalBuiltin) Name() string { return "box" }
+func (approvalBuiltin) Tools() []*mcp.Tool {
+	return []*mcp.Tool{{Name: "send", InputSchema: &jsonschema.Schema{Type: "object"}}}
+}
+func (approvalBuiltin) NeedsApproval(tool string) bool { return true }
+func (approvalBuiltin) Call(context.Context, vault.Agent, string, json.RawMessage) (*mcp.CallToolResult, error) {
+	return &mcp.CallToolResult{}, nil
+}
+
+// Claude Code's call id in _meta reaches the queued call: it ties the
+// request to its session.
+func TestApprovalKeepsToolUseID(t *testing.T) {
+	h := newTestHub(t)
+	h.AddBuiltin(approvalBuiltin{})
+	ctx := context.Background()
+	ct, st := mcp.NewInMemoryTransports()
+	ss, err := h.ServerFor(vault.Agent{Name: "claude", Scopes: []string{"*"}}).Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: ToolName("box", "send"), Arguments: map[string]any{},
+			Meta: mcp.Meta{"claudecode/toolUseId": "toolu_X"}})
+		done <- err
+	}()
+	id := waitQueued(t, h.Approvals)
+	if got := h.Approvals.List()[0].ToolUse; got != "toolu_X" {
+		t.Errorf("ToolUse = %q", got)
+	}
+	h.Approvals.Decide(id, true)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
