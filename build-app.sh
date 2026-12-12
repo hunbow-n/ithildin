@@ -27,6 +27,28 @@ YAML
   FLAGS=(-vfsoverlay "$TMP/overlay.yaml" -Xcc -ivfsoverlay -Xcc "$TMP/overlay.yaml")
 fi
 
+# Command Line Tools 27 ship SDK 27, where SwiftUI's @State is a macro, but not
+# the SwiftUIMacros plugin. Fall back to the newest CLT SDK that compiles @State.
+# Xcode, CI and an explicit SDKROOT are left alone.
+CLT=/Library/Developer/CommandLineTools
+if [[ -z ${SDKROOT:-} && $(xcode-select -p) == "$CLT" ]]; then
+  printf 'import SwiftUI\nstruct P: View { @State var x = 0; var body: some View { EmptyView() } }\n' > "$TMP/probe.swift"
+  probe() { SDKROOT=$1 swiftc ${FLAGS[@]+"${FLAGS[@]}"} -typecheck "$TMP/probe.swift"; }
+  if ! probe "$(xcrun --show-sdk-path)" 2> "$TMP/probe.err"; then
+    for sdk in $(ls -d "$CLT"/SDKs/MacOSX[0-9]*.sdk 2>/dev/null | sort -rV); do
+      [[ -L $sdk ]] && continue
+      if probe "$sdk" 2>/dev/null; then export SDKROOT=$sdk; break; fi
+    done
+    if [[ -z ${SDKROOT:-} ]]; then
+      cat "$TMP/probe.err" >&2
+      echo "These Command Line Tools cannot build SwiftUI with any installed SDK." >&2
+      echo "Select Xcode (sudo xcode-select -s /Applications/Xcode.app), install Command Line Tools with macOS SDK 26, or set SDKROOT." >&2
+      exit 1
+    fi
+    echo "Using $SDKROOT: the Command Line Tools lack SwiftUI macros for the default SDK."
+  fi
+fi
+
 echo "Building ithil ${VERSION} (${BUILD})..."
 for arch in arm64 amd64; do
   GOOS=darwin GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/hunbow-n/ithildin/internal/hub.Version=${VERSION} -X github.com/hunbow-n/ithildin/internal/hub.Build=${BUILD}" -o "$TMP/ithil-$arch" ./cmd/ithil
