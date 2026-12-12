@@ -35,6 +35,23 @@ repository, else the folder.
   with some of the words follow, marked partial.
 - The calling agent can pass `variants` (synonyms, the other language).
 
+## Running sessions
+
+`chats__active` (and `GET /api/sessions` for the app) lists agent sessions
+running now, without message text. A session whose MCP call waits in the
+Ithildin approval queue has `state: waiting`, `activity: approval`,
+`approval` (the request id) and `request`:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Request id, the same as `approval` |
+| `server`, `tool` | Ithildin server and its tool, without the agent's `mcp__<alias>__` prefix |
+| `args` | Arguments as JSON text: secrets (key formats and vault values) masked, cut to 500 characters |
+| `created`, `expires` | When the request arrived and when it is denied as a timeout |
+
+MCP calls carry no session id, so a request is matched to the session whose
+running tool has the same agent-facing name; one request marks one session.
+
 ## Measurements (this Mac, 2026-12-02)
 
 Archive: 550 threads (Claude 47, Codex 484, Qwen 19), 24 projects, 95k

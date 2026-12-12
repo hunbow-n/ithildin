@@ -18,21 +18,32 @@ import (
 
 // Session is an agent session running now. It never holds message text.
 type Session struct {
-	Source   string    `json:"source"`            // claude | codex | qwen | dsh
-	ID       string    `json:"id"`                // the agent's own session id
-	Profile  string    `json:"profile,omitempty"` // Ithildin Claude profile; empty for ~/.claude
-	PID      int       `json:"pid,omitempty"`
-	Cwd      string    `json:"cwd,omitempty"`
-	Project  string    `json:"project,omitempty"`
-	Title    string    `json:"title,omitempty"`
-	Thread   int64     `json:"thread,omitempty"` // archive id; 0 until the next sync imports it
-	State    string    `json:"state"`            // working | waiting | paused
-	Activity string    `json:"activity,omitempty"`
-	Tool     string    `json:"tool,omitempty"`     // agent-facing tool name while a tool runs
-	Approval string    `json:"approval,omitempty"` // pending approval id in Ithildin
-	Started  time.Time `json:"started,omitzero"`
-	Last     time.Time `json:"last"`
-	Guessed  bool      `json:"guessed,omitempty"` // no process check: alive because the file changed recently
+	Source   string           `json:"source"`            // claude | codex | qwen | dsh
+	ID       string           `json:"id"`                // the agent's own session id
+	Profile  string           `json:"profile,omitempty"` // Ithildin Claude profile; empty for ~/.claude
+	PID      int              `json:"pid,omitempty"`
+	Cwd      string           `json:"cwd,omitempty"`
+	Project  string           `json:"project,omitempty"`
+	Title    string           `json:"title,omitempty"`
+	Thread   int64            `json:"thread,omitempty"` // archive id; 0 until the next sync imports it
+	State    string           `json:"state"`            // working | waiting | paused
+	Activity string           `json:"activity,omitempty"`
+	Tool     string           `json:"tool,omitempty"`     // agent-facing tool name while a tool runs
+	Approval string           `json:"approval,omitempty"` // pending approval id in Ithildin
+	Request  *PendingApproval `json:"request,omitempty"`  // what the pending approval asks for
+	Started  time.Time        `json:"started,omitzero"`
+	Last     time.Time        `json:"last"`
+	Guessed  bool             `json:"guessed,omitempty"` // no process check: alive because the file changed recently
+}
+
+// PendingApproval is the Ithildin approval a session waits for.
+type PendingApproval struct {
+	ID      string    `json:"id"`
+	Server  string    `json:"server"`
+	Tool    string    `json:"tool"`
+	Args    string    `json:"args,omitempty"` // preview with secrets masked, shortened
+	Created time.Time `json:"created"`
+	Expires time.Time `json:"expires"` // denied as a timeout after this
 }
 
 // Activities while working or waiting.
