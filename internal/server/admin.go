@@ -328,7 +328,7 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			return
 		}
 		if !d.Hub.Approvals.Decide(r.PathValue("id"), in.Allow) {
-			fail(w, 404, fmt.Errorf("no pending call %q", r.PathValue("id")))
+			fail(w, 404, fmt.Errorf("no pending call %q: already decided or expired", r.PathValue("id")))
 			return
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})

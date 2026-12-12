@@ -61,29 +61,45 @@ func (a *Approvals) Request(ctx context.Context, p Pending) error {
 	defer t.Stop()
 	select {
 	case ok := <-w.ch:
-		if ok {
-			return nil
-		}
-		return ErrDenied
+		return verdict(ok)
 	case <-t.C:
-		return ErrTimeout
+		return a.withdraw(p.ID, w, ErrTimeout)
 	case <-ctx.Done():
-		return ctx.Err()
+		return a.withdraw(p.ID, w, ctx.Err())
 	}
 }
 
-// Decide resolves a pending call.
+func verdict(allow bool) error {
+	if allow {
+		return nil
+	}
+	return ErrDenied
+}
+
+// withdraw takes a timed-out or cancelled call off the queue. If Decide took
+// it first, the decider was told it counted, so its decision stands.
+func (a *Approvals) withdraw(id string, w *waiter, err error) error {
+	a.mu.Lock()
+	_, queued := a.pending[id]
+	delete(a.pending, id)
+	a.mu.Unlock()
+	if queued {
+		return err
+	}
+	return verdict(<-w.ch)
+}
+
+// Decide resolves a pending call. The first decision wins: the call leaves
+// the queue at once, so a second one (app, notification or CLI) gets false.
 func (a *Approvals) Decide(id string, allow bool) bool {
 	a.mu.Lock()
 	w, ok := a.pending[id]
+	delete(a.pending, id)
 	a.mu.Unlock()
 	if !ok {
 		return false
 	}
-	select {
-	case w.ch <- allow:
-	default:
-	}
+	w.ch <- allow // buffered, and only the one Decide that removed the call sends
 	return true
 }
 
