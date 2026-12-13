@@ -515,3 +515,43 @@ func TestIssuedAgentIsTracedAndRevoked(t *testing.T) {
 		t.Fatalf("revoked token: %d", resp.StatusCode)
 	}
 }
+
+func TestDroppedCallLeavesApprovalQueue(t *testing.T) {
+	e := setup(t)
+	if code := e.api(t, "POST", "/api/servers/fake/approval", map[string]string{"mode": "writes"}, nil); code != 200 {
+		t.Fatalf("set writes: %d", code)
+	}
+	var created struct {
+		Token string `json:"token"`
+	}
+	e.api(t, "POST", "/api/agents", map[string]any{"name": "claude"}, &created)
+	// A plain POST like curl's, without initialize: the SDK serves it with a
+	// protocol version whose tool context ignores the request's end.
+	ctx, cancel := context.WithCancel(context.Background())
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fake__send_message","arguments":{"q":"hi"}}}`
+	req, _ := http.NewRequestWithContext(ctx, "POST", e.srv.URL+"/mcp", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+created.Token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	go func() {
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	pending := func() int {
+		var p []struct{ ID string }
+		e.api(t, "GET", "/api/approvals", nil, &p)
+		return len(p)
+	}
+	for deadline := time.Now().Add(5 * time.Second); pending() == 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the call never reached the approval queue")
+		}
+	}
+	cancel()
+	for deadline := time.Now().Add(5 * time.Second); pending() != 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the dropped call still waits for approval")
+		}
+	}
+}
