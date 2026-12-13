@@ -490,7 +490,7 @@ func markApprovals(ss []chats.Session, pending []hub.Pending, timeout time.Durat
 		s := &ss[i]
 		s.State, s.Activity, s.Approval, s.StateSince = "waiting", chats.ActApproval, p.ID, p.Created
 		s.WaitingFor, s.Ask = "", nil
-		s.Request = &chats.PendingApproval{ID: p.ID, Server: p.Server, Tool: p.Tool,
+		s.Request = &chats.PendingApproval{ID: p.ID, Agent: p.Agent, Server: p.Server, Tool: p.Tool,
 			Args: shorten(p.Args, argsPreview), Created: p.Created, Expires: p.Created.Add(timeout), OpenURL: "ithildin://approval/" + p.ID}
 	}
 	return ss

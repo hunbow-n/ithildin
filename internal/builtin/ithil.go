@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/hunbow-n/ithildin/internal/hub"
@@ -76,6 +77,20 @@ func (s *Ithil) Tools() []*mcp.Tool {
 			InputSchema: obj(map[string]*jsonschema.Schema{
 				"sections": {Type: "array", Items: &jsonschema.Schema{Type: "string"}, Description: "Section ids from the outline; omit for the outline"},
 			})},
+		{Name: "issue_agent",
+			Description: "Issue an Ithildin token for an agent you run, named <your name>/<name>, with scopes no wider than yours " +
+				"and an expiry no later than yours. The result holds the token: pass it to the agent's process environment, " +
+				"never print it, write it to a log or show it to a model. Revoking your token revokes the tokens you issued.",
+			InputSchema: obj(map[string]*jsonschema.Schema{
+				"name":      str("Suffix of the agent's name: letters, digits, '-', '_', '.'"),
+				"scopes":    {Type: "array", Items: &jsonschema.Schema{Type: "string"}, Description: `"*", "server" or "server:tool", each covered by your scopes`},
+				"ttl_hours": {Type: "number", Description: "Lifetime in hours; omit to end with your token"},
+			}, "name", "scopes")},
+		{Name: "revoke_agent",
+			Description: "Revoke a token you issued, directly or deeper, with every token it issued. Their calls waiting for approval are denied.",
+			InputSchema: obj(map[string]*jsonschema.Schema{
+				"agent": str("The agent's id or full name"),
+			}, "agent")},
 		{Name: "propose_instructions",
 			Description: "Propose new shared rules for all the user's agents: the full text that replaces the current set (Markdown). " +
 				"It is saved as a draft and changes nothing until the user applies it in the Ithildin app (Agents, Shared instructions), " +
@@ -119,6 +134,38 @@ func (s *Ithil) Call(ctx context.Context, agent vault.Agent, tool string, args j
 			}
 		}
 		return text(s.Instructions(in.Sections)), nil
+	case "issue_agent":
+		var in struct {
+			Name     string   `json:"name"`
+			Scopes   []string `json:"scopes"`
+			TTLHours float64  `json:"ttl_hours"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return nil, err
+		}
+		if in.TTLHours < 0 {
+			return nil, fmt.Errorf("ttl_hours must not be negative")
+		}
+		a, tok, err := s.Hub.Store.AddChild(agent.ID, in.Name, in.Scopes, time.Duration(in.TTLHours*float64(time.Hour)))
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]any{"id": a.ID, "name": a.Name, "scopes": a.Scopes, "token": tok}
+		if !a.Expires.IsZero() {
+			out["expires"] = a.Expires
+		}
+		return text(out), nil
+	case "revoke_agent":
+		var in struct {
+			Agent string `json:"agent"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return nil, err
+		}
+		if err := s.Hub.RevokeAgent(in.Agent, agent.ID); err != nil {
+			return nil, err
+		}
+		return text("Revoked with the tokens it issued."), nil
 	case "propose_instructions":
 		var in struct{ Text, Note string }
 		if err := json.Unmarshal(args, &in); err != nil {

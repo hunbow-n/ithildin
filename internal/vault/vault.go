@@ -61,7 +61,8 @@ type Agent struct {
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
 	TokenHash string    `json:"token_hash"`
-	Scopes    []string  `json:"scopes"` // "*", "server", "server:tool"
+	Scopes    []string  `json:"scopes"`           // "*", "server", "server:tool"
+	Parent    string    `json:"parent,omitempty"` // ID of the agent that issued this one
 	Created   time.Time `json:"created"`
 	Expires   time.Time `json:"expires,omitempty"`
 	LastUsed  time.Time `json:"last_used,omitempty"`

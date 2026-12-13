@@ -27,14 +27,14 @@ func TestMarkApprovals(t *testing.T) {
 	if e.d.Hub.Redact == nil {
 		t.Fatal("hub previews are not masked")
 	}
-	got := markApprovals(ss, []hub.Pending{{ID: "p1", Server: "gitlab", Tool: "create_issue", Args: e.d.Hub.Redact(args), Created: created}},
+	got := markApprovals(ss, []hub.Pending{{ID: "p1", Agent: "office/e1", Server: "gitlab", Tool: "create_issue", Args: e.d.Hub.Redact(args), Created: created}},
 		5*time.Minute, func(id, session string) {})
 	s := got[0]
 	if s.State != "waiting" || s.Activity != chats.ActApproval || s.Approval != "p1" || s.Request == nil {
 		t.Fatalf("first match = %+v", s)
 	}
 	r := s.Request
-	if r.ID != "p1" || r.Server != "gitlab" || r.Tool != "create_issue" || !r.Created.Equal(created) ||
+	if r.ID != "p1" || r.Agent != "office/e1" || r.Server != "gitlab" || r.Tool != "create_issue" || !r.Created.Equal(created) ||
 		!r.Expires.Equal(created.Add(5*time.Minute)) || r.OpenURL != "ithildin://approval/p1" {
 		t.Errorf("request = %+v", r)
 	}

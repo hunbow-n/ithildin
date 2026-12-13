@@ -55,6 +55,7 @@ type ToolAsk struct {
 // PendingApproval is the Ithildin approval a session waits for.
 type PendingApproval struct {
 	ID      string    `json:"id"`
+	Agent   string    `json:"agent"` // name of the Ithildin token that made the call
 	Server  string    `json:"server"`
 	Tool    string    `json:"tool"`
 	Args    string    `json:"args,omitempty"` // preview with secrets masked, shortened

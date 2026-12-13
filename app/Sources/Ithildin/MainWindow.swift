@@ -605,8 +605,8 @@ struct AgentsView: View {
             }
             Button(T("Cancel", "Отмена"), role: .cancel) {}
         } message: { _ in
-            Text(T("The agent loses access. A new token will be needed to reconnect it.",
-                   "Агент потеряет доступ. Чтобы подключить его снова, понадобится новый токен."))
+            Text(T("The agent and every token it issued lose access. A new token will be needed to reconnect it.",
+                   "Агент и все выпущенные им токены потеряют доступ. Чтобы подключить агента снова, понадобится новый токен."))
         }
     }
 }

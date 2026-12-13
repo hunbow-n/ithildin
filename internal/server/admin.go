@@ -297,7 +297,7 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 		writeJSON(w, 200, map[string]any{"agent": a, "token": tok})
 	})
 	h("DELETE /api/agents/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if err := d.Store.RevokeAgent(r.PathValue("id")); err != nil {
+		if err := d.Hub.RevokeAgent(r.PathValue("id"), ""); err != nil {
 			fail(w, 404, err)
 			return
 		}

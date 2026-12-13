@@ -129,7 +129,7 @@ func (d *Daemon) proxyBase() string {
 
 // issue revokes an agent token by name and creates a new one.
 func (d *Daemon) issue(name string, scopes []string) (string, error) {
-	_ = d.Store.RevokeAgent(name)
+	_ = d.Hub.RevokeAgent(name, "")
 	_, tok, err := d.Store.AddAgent(name, scopes, 0)
 	return tok, err
 }
@@ -240,8 +240,8 @@ func (d *Daemon) applyIntegration(a agents.Agent, force bool) error {
 func (d *Daemon) removeIntegration(a agents.Agent) error {
 	err1 := a.DisableMCP()
 	err2 := a.DisableMasking()
-	_ = d.Store.RevokeAgent(a.Name())
-	_ = d.Store.RevokeAgent(a.Name() + "-proxy")
+	_ = d.Hub.RevokeAgent(a.Name(), "")
+	_ = d.Hub.RevokeAgent(a.Name()+"-proxy", "")
 	if err1 != nil {
 		return err1
 	}
