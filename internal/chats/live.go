@@ -12,11 +12,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
 
-// Session is an agent session running now. It never holds message text.
+// Session is an agent session running now. It never holds message text;
+// Ask carries raw tool arguments that the daemon masks and shortens.
 type Session struct {
 	Source   string           `json:"source"`            // claude | codex | qwen | dsh
 	ID       string           `json:"id"`                // the agent's own session id
@@ -36,6 +38,18 @@ type Session struct {
 	Guessed  bool             `json:"guessed,omitempty"` // no process check: alive because the file changed recently
 	// Transcript is the Claude transcript path; only the daemon reads it.
 	Transcript string `json:"-"`
+
+	// WaitingFor tells what the agent waits for, when the source shows it:
+	// permission or question with activity user, input when paused.
+	WaitingFor string    `json:"waiting_for,omitempty"`
+	Ask        *ToolAsk  `json:"ask,omitempty"`        // with waiting_for permission: the tool to allow
+	StateSince time.Time `json:"state_since,omitzero"` // when the session entered its state, activity and waiting_for
+}
+
+// ToolAsk is the tool call an agent asks the user to allow.
+type ToolAsk struct {
+	Tool string `json:"tool"`
+	Args string `json:"args,omitempty"` // raw JSON here; the daemon masks secrets and personal data, then shortens it
 }
 
 // PendingApproval is the Ithildin approval a session waits for.
@@ -56,6 +70,17 @@ const (
 	ActUser     = "user"     // the agent asks the user (permission or question)
 	ActApproval = "approval" // the tool call waits for approval in Ithildin
 )
+
+// What a session waits for.
+const (
+	WaitPermission = "permission" // the agent asks to allow a tool call
+	WaitQuestion   = "question"   // the agent asks the user a question
+	WaitInput      = "input"      // the turn is over; the agent waits for the next task
+)
+
+// askArgsMax caps the raw arguments kept for Ask: the daemon masks them and
+// keeps far fewer, so a cut this far out cannot split what it shows.
+const askArgsMax = 8 << 10
 
 // qwenRecent is how long a Qwen chat counts as running after its last write:
 // Qwen leaves no trace of its process.
@@ -80,6 +105,14 @@ type Live struct {
 	codexOpen []string
 	dshAt     time.Time
 	dshOpen   []string
+	since     map[string]since
+}
+
+// since remembers when a session entered its state, so StateSince holds
+// while the state stays.
+type since struct {
+	key string
+	at  time.Time
 }
 
 type tailState struct {
@@ -89,6 +122,8 @@ type tailState struct {
 	waiting  bool // dsh: the agent asks the user
 	activity string
 	tool     string
+	args     string    // Claude: raw input of the newest tool_use, capped at askArgsMax
+	at       time.Time // when the event that decided the state was written
 }
 
 type codexHead struct {
@@ -101,7 +136,7 @@ func (l *Live) Sessions(ctx context.Context) []Session {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.tails == nil {
-		l.tails, l.heads = map[string]tailState{}, map[string]codexHead{}
+		l.tails, l.heads, l.since = map[string]tailState{}, map[string]codexHead{}, map[string]since{}
 	}
 	seen := map[string]bool{}
 	out := []Session{} // JSON [] rather than null
@@ -127,8 +162,16 @@ func (l *Live) Sessions(ctx context.Context) []Session {
 			delete(l.heads, path)
 		}
 	}
+	keys := map[string]bool{}
 	for i := range out {
 		l.describe(ctx, &out[i])
+		l.settle(&out[i])
+		keys[out[i].Source+":"+out[i].ID] = true
+	}
+	for k := range l.since {
+		if !keys[k] {
+			delete(l.since, k)
+		}
 	}
 	SortSessions(out)
 	return out
@@ -165,13 +208,35 @@ func (l *Live) describe(ctx context.Context, s *Session) {
 	}
 }
 
+// settle marks a paused session as waiting for input and keeps StateSince
+// while state, activity and waiting_for stay the same. A new state starts at
+// the time its source gives, or at the last write.
+//
+// shortcut: a change and its return between two polls is not seen; read the
+// sources' transition times if clients poll rarely.
+func (l *Live) settle(s *Session) {
+	if s.State == "paused" && s.WaitingFor == "" {
+		s.WaitingFor = WaitInput
+	}
+	k, key := s.Source+":"+s.ID, s.State+"/"+s.Activity+"/"+s.WaitingFor
+	if p, ok := l.since[k]; ok && p.key == key {
+		s.StateSince = p.at
+		return
+	}
+	if s.StateSince.IsZero() {
+		s.StateSince = s.Last
+	}
+	l.since[k] = since{key, s.StateSince}
+}
+
 // claudeReg is ~/.claude/sessions/<pid>.json, written by each running
 // Claude Code process.
 type claudeReg struct {
 	PID             int    `json:"pid"`
 	SessionID       string `json:"sessionId"`
 	Cwd             string `json:"cwd"`
-	Status          string `json:"status"` // busy | idle | waiting
+	Status          string `json:"status"`     // busy | idle | waiting
+	WaitingFor      string `json:"waitingFor"` // with waiting: "permission prompt", "input needed", …
 	StatusUpdatedAt int64  `json:"statusUpdatedAt"`
 	StartedAt       int64  `json:"startedAt"`
 	ProcStart       string `json:"procStart"`
@@ -190,7 +255,7 @@ func (l *Live) claude(profile, configDir string, seen map[string]bool) []Session
 			continue // a crashed process leaves its file behind
 		}
 		s := Session{Source: "claude", ID: r.SessionID, Profile: profile, PID: r.PID, Cwd: r.Cwd,
-			Started: msTime(r.StartedAt), Last: msTime(r.StatusUpdatedAt)}
+			Started: msTime(r.StartedAt), Last: msTime(r.StatusUpdatedAt), StateSince: msTime(r.StatusUpdatedAt)}
 		switch r.Status {
 		case "busy":
 			s.State = "working"
@@ -212,11 +277,57 @@ func (l *Live) claude(profile, configDir string, seen map[string]bool) []Session
 						s.Activity = t.activity
 					}
 				}
+				if s.State == "working" && t.at.After(s.StateSince) {
+					s.StateSince = t.at
+				}
 			}
+		}
+		if s.State == "waiting" {
+			l.claudeWaiting(&s, r.WaitingFor, seen)
 		}
 		out = append(out, s)
 	}
 	return out
+}
+
+// claudeWaiting tells a permission prompt from a question. Claude Code
+// writes the reason to its registry (2.1.323: "permission prompt" for tool
+// prompts, "input needed" for AskUserQuestion and MCP input); without it the
+// newest tool call decides. While the session runs a subagent, the subagent
+// asks in its own transcript, so the newest written one names the tool.
+//
+// shortcut: of parallel calls only the newest tool_use is seen; a prompt for
+// an earlier one in the same batch shows no ask.
+func (l *Live) claudeWaiting(s *Session, reason string, seen map[string]bool) {
+	var t tailState
+	if s.Transcript != "" {
+		t, _ = l.tail(s.Transcript, tailLines, claudeTail)
+	}
+	if t.tool == "Agent" || t.tool == "Task" {
+		// The session waits on a subagent: the newest written subagent asks.
+		subs, _ := filepath.Glob(filepath.Join(strings.TrimSuffix(s.Transcript, ".jsonl"), "subagents", "agent-*.jsonl"))
+		path, mod := "", time.Time{}
+		for _, p := range subs {
+			if st, err := os.Stat(p); err == nil && st.ModTime().After(mod) {
+				path, mod = p, st.ModTime()
+			}
+		}
+		if path != "" {
+			seen[path] = true
+			t, _ = l.tail(path, tailLines, claudeTail)
+		}
+	}
+	switch {
+	case reason == "permission prompt" || reason == "sandbox request" || reason == "worker request":
+		s.WaitingFor = WaitPermission
+	case reason == "input needed" || reason == "" && t.tool == "AskUserQuestion":
+		s.WaitingFor = WaitQuestion
+	case reason == "" && t.tool != "":
+		s.WaitingFor = WaitPermission
+	}
+	if s.WaitingFor == WaitPermission && t.tool != "" {
+		s.Ask = &ToolAsk{Tool: t.tool, Args: t.args}
+	}
 }
 
 func claudeTranscript(configDir, id string) string {
@@ -268,8 +379,9 @@ func tailBytes(path string, n int64) (b []byte, cut bool, err error) {
 func claudeTail(lines [][]byte) (t tailState, ok bool) {
 	for _, line := range lines {
 		var e struct {
-			Type    string `json:"type"`
-			Message struct {
+			Type      string `json:"type"`
+			Timestamp string `json:"timestamp"`
+			Message   struct {
 				StopReason string `json:"stop_reason"`
 				Content    json.RawMessage
 			} `json:"message"`
@@ -277,19 +389,35 @@ func claudeTail(lines [][]byte) (t tailState, ok bool) {
 		if json.Unmarshal(line, &e) != nil {
 			continue
 		}
+		at := msTime(parseTime(e.Timestamp))
 		switch e.Type {
 		case "assistant":
-			var blocks []struct{ Type, Name string }
+			var blocks []struct {
+				Type, Name string
+				Input      json.RawMessage
+			}
 			_ = json.Unmarshal(e.Message.Content, &blocks)
 			if n := len(blocks); n > 0 && blocks[n-1].Type == "tool_use" {
-				return tailState{activity: ActTool, tool: blocks[n-1].Name}, true
+				return tailState{activity: ActTool, tool: blocks[n-1].Name, args: capArgs(blocks[n-1].Input), at: at}, true
 			}
-			return tailState{activity: ActModel}, true
+			return tailState{activity: ActModel, at: at}, true
 		case "user", "api-request":
-			return tailState{activity: ActModel}, true
+			return tailState{activity: ActModel, at: at}, true
 		}
 	}
 	return tailState{}, false
+}
+
+// capArgs keeps the first askArgsMax bytes of raw arguments, cut at a rune.
+func capArgs(b json.RawMessage) string {
+	if len(b) <= askArgsMax {
+		return string(b)
+	}
+	cut := askArgsMax
+	for cut > 0 && !utf8.RuneStart(b[cut]) {
+		cut--
+	}
+	return string(b[:cut]) + "…"
 }
 
 func (l *Live) codex(ctx context.Context, seen map[string]bool) []Session {
@@ -312,7 +440,7 @@ func (l *Live) codex(ctx context.Context, seen map[string]bool) []Session {
 		seen[path] = true
 		s := Session{Source: "codex", ID: h.id, Cwd: h.cwd, Started: h.started, State: "paused"}
 		if t, ok := l.tail(path, tailLines, codexTail); ok {
-			s.Last = t.mod
+			s.Last, s.StateSince = t.mod, t.at
 			if t.working {
 				s.State, s.Activity, s.Tool = "working", t.activity, t.tool
 			}
@@ -372,8 +500,9 @@ func readCodexHead(path string) (codexHead, bool) {
 func codexTail(lines [][]byte) (t tailState, ok bool) {
 	for _, line := range lines {
 		var e struct {
-			Type    string `json:"type"`
-			Payload struct {
+			Type      string `json:"type"`
+			Timestamp string `json:"timestamp"`
+			Payload   struct {
 				Type      string `json:"type"`
 				Name      string `json:"name"`
 				Namespace string `json:"namespace"`
@@ -382,20 +511,21 @@ func codexTail(lines [][]byte) (t tailState, ok bool) {
 		if json.Unmarshal(line, &e) != nil {
 			continue
 		}
+		at := msTime(parseTime(e.Timestamp))
 		if e.Type == "turn_aborted" {
-			return tailState{}, true
+			return tailState{at: at}, true
 		}
 		switch e.Payload.Type {
 		case "task_complete", "turn_aborted":
-			return tailState{}, true
+			return tailState{at: at}, true
 		case "function_call", "custom_tool_call":
 			name := e.Payload.Name
 			if e.Payload.Namespace != "" {
 				name = e.Payload.Namespace + "__" + name
 			}
-			return tailState{working: true, activity: ActTool, tool: name}, true
+			return tailState{working: true, activity: ActTool, tool: name, at: at}, true
 		case "task_started", "function_call_output", "custom_tool_call_output", "reasoning", "message":
-			return tailState{working: true, activity: ActModel}, true
+			return tailState{working: true, activity: ActModel, at: at}, true
 		}
 	}
 	return tailState{}, false
