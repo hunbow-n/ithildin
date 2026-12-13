@@ -81,7 +81,8 @@ owner keeps issuing top-level tokens through the app and `ithil agent add`.
 `ithil__agent_approvals` (explicit scope `ithil:agent_approvals`) lists the
 calls of the caller's token and its descendants that wait for approval,
 masked as in `chats__active`. It is read-only: a system shows which of its
-agents waits, the owner decides in Ithildin. Short runs (`codex exec`,
+agents waits, the owner decides in Ithildin. `GET /events` sends the same
+list as `approvals` events whenever it changes, without polling the tool. Short runs (`codex exec`,
 `qwen -p`) do not always map to a live session, so this list does not
 depend on sessions.
 

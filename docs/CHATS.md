@@ -127,6 +127,18 @@ allowed is not told. A request whose session is not found sends nothing, as
 in `chats__active`. A quiet stream gets a `: ping` comment every 25 s. After
 a reconnect the stream starts with the full list again.
 
+A token that also has `ithil:agent_approvals` (an agent system's backend,
+see [OFFICE.md](OFFICE.md#delegated-tokens)) gets the calls of its own token
+and the tokens it issued that wait for approval, whether or not a session is
+found for them. The stream sends the whole list on connect and again each
+time it changes, `[]` when nothing waits; items are the same as `request` in
+`chats__active`, with `agent`, the token's name:
+
+```text
+event: approvals
+data: [{"id":"<id>","agent":"office/qwen-1a2b3c","server":"gitlab","tool":"create_issue","args":"…","created":"…","expires":"…","open_url":"ithildin://approval/<id>"}]
+```
+
 The daemon checks sessions only while a client is subscribed: every 2 s and
 at once when the approval queue changes, one check for all clients. A client
 that falls 256 events behind is disconnected and can reconnect. MCP

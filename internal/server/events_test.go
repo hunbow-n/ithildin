@@ -13,6 +13,7 @@ import (
 
 	"github.com/hunbow-n/ithildin/internal/chats"
 	"github.com/hunbow-n/ithildin/internal/hub"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestDiffSessions(t *testing.T) {
@@ -160,5 +161,61 @@ func TestEventsStream(t *testing.T) {
 			t.Fatal("sessions still polled without subscribers")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestEventsStreamSendsAgentApprovals(t *testing.T) {
+	t.Setenv("ITHIL_CHATS_HOME", t.TempDir())
+	e := setup(t)
+	if code := e.api(t, "POST", "/api/servers/fake/approval", map[string]string{"mode": "writes"}, nil); code != 200 {
+		t.Fatalf("set writes: %d", code)
+	}
+	office, tok, _ := e.d.Store.AddAgent("office", []string{"chats", "fake", "ithil:agent_approvals"}, 0)
+	_, childTok, err := e.d.Store.AddChild(office.ID, "e1", []string{"fake"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest("GET", e.srv.URL+"/events", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	lists := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(resp.Body)
+		kind := ""
+		for sc.Scan() {
+			line := sc.Text()
+			if v, ok := strings.CutPrefix(line, "event: "); ok {
+				kind = v
+			} else if v, ok := strings.CutPrefix(line, "data: "); ok && kind == "approvals" {
+				lists <- v
+			}
+		}
+	}()
+	next := func() string {
+		select {
+		case v := <-lists:
+			return v
+		case <-time.After(5 * time.Second):
+			t.Fatal("no approvals event")
+			return ""
+		}
+	}
+	if v := next(); v != "[]" {
+		t.Fatalf("first approvals event %s", v)
+	}
+	go func() {
+		_, _ = e.client(t, childTok).CallTool(context.Background(), &mcp.CallToolParams{Name: "fake__send_message", Arguments: map[string]any{"q": "hi"}})
+	}()
+	var got []struct{ ID, Agent string }
+	if err := json.Unmarshal([]byte(next()), &got); err != nil || len(got) != 1 || got[0].Agent != "office/e1" {
+		t.Fatalf("pending %+v: %v", got, err)
+	}
+	e.api(t, "POST", "/api/approvals/"+got[0].ID, map[string]bool{"allow": false}, nil)
+	if v := next(); v != "[]" {
+		t.Fatalf("after the decision %s", v)
 	}
 }
