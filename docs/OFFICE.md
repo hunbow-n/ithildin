@@ -1,11 +1,12 @@
 # Engine for agent systems
 
 Goal: Ithildin is the engine that agent systems build on, not one of those
-systems. The agent office (`agents_office`) is the first client: it manages
-its staff through Ithildin and stops starting agent processes itself, while
-staff, departments, queues and review rounds stay in the office. Decided in
-#73 for the epic #72 and narrowed in #72 to the engine; measurements are in
-#73.
+systems. An agent system (an "office" of agents, an orchestrator with
+workers, a script) gets identities, approvals and sessions from Ithildin and
+keeps its own domain: who its agents are, their tasks, roles and workflow.
+The first client is the agent office `hunbow-n/aiant-agetns-office`. Decided
+in #73 for the epic #72 and narrowed in #72 to the engine; measurements are
+in #73, taken on the earlier `agents_office`.
 
 ## Boundary
 
@@ -20,20 +21,19 @@ and it is useful to any agent system unchanged. Domain words (employee,
 department, role, head, review, vacancy) never appear in Ithildin's API,
 storage or log.
 
-| Ithildin (engine) | Agent system (the office) | Office UI only |
-| --- | --- | --- |
-| Agent identities: delegated tokens, narrowing, revocation | Staff, departments, roles; which identity is which employee | Pixel office, portraits, appearance, voice, newspaper, talks |
-| Caller identity passed to the system's own MCP server | `office__*` tools and their role checks | Calendar UI, layout of seats |
-| Sessions: start, resume, stop, send input, on each engine | Task queue, leases, auto-assignment, retries | Owner questions with "silence is consent" (`decisions`) |
-| Approval rules on what an action grants (deny / ask / allow), limits on sessions | Workflow: head rounds, assignments, review and rework rounds | Director and other helper `claude -p` runs |
-| Engine permission prompts through the approval queue | Messages between employees and their limits | |
-| Activity log and events with the acting identity | Department memory, reports, results, schedule | |
+| Ithildin (engine) | Agent system (for example, an office) |
+| --- | --- |
+| Agent identities: delegated tokens, narrowing, revocation | Its agents and roles; which identity is which agent or run |
+| Caller identity passed to the system's own MCP server | The system's own tools and their role checks |
+| Sessions: start, resume, stop, send input, on each engine | Task queue, routing, retries, results |
+| Approval rules on what an action grants (deny / ask / allow), limits on sessions | Workflow: delegation, review rounds, escalation |
+| Engine permission prompts through the approval queue | Messages between its agents, their memory and limits |
+| Activity log and events with the acting identity | Its UI, history, telemetry, schedule |
 
-The office runs its logic in a headless backend, separate from its UI. The
-recommended way is to register it in Ithildin as an agent system server
-(below): Ithildin keeps it running with the daemon, so schedules and queues
-work while the office window is closed. A change to the office workflow
-needs an office release, never an Ithildin release.
+A system that must work while its UI is closed runs its logic in a headless
+backend. One way is to register it in Ithildin as an agent system server
+(below): Ithildin keeps it running with the daemon. A change to the system's
+workflow needs a release of the system, never an Ithildin release.
 
 Rejected: the office domain in the daemon (#73's first answer). Every
 workflow change would ship as an Ithildin release with a DMG, and a product
@@ -98,8 +98,8 @@ directly. Such a server:
   process under a stable agent id. Its scopes are the ceiling of every
   identity the system creates.
 
-The system maps identities to its own entities (the office: agent id to
-employee) and checks its roles from the identity, never from arguments.
+The system maps identities to its own entities (an agent id to one of its
+agents or runs) and checks roles from the identity, never from arguments.
 
 ### How a session gets its token
 
@@ -126,8 +126,8 @@ side. Its tools are explicit scopes, which `*` does not reach. Rules:
   agent id, never the token. Every resume passes the token again.
 - A caller may act `for_agent`: an agent it issued, directly or deeper. Then
   the rules treat that agent as the initiator and its scopes as the ceiling,
-  so a head that asks its system for a new session gets no more than the
-  head has.
+  so an agent that asks its system for a new session gets no more than that
+  agent has.
 - A caller controls only sessions it or its descendants started; acting
   `for_agent`, only sessions of that agent's subtree. The owner's own
   sessions are not reachable through `sessions`.
@@ -197,28 +197,27 @@ as other approvals:
 - ACP `session/request_permission` and Codex app-server approvals arrive at
   the daemon, which owns those processes.
 
-Pressing keys in `claude attach` (`inject.js` today) is not an approval
+Pressing keys in `claude attach` (as `agents_office` did) is not an approval
 channel: Ithildin never answers prompts on its own, and no client answers
 them without a decision in the approval queue.
 
-## What the office keeps
+## What an agent system keeps
 
-The office owns its model and storage. Decisions from #73 that stay valid
-there:
+The system owns its model and storage. Rules from #73 that apply to any
+system:
 
-- An employee is stable and its sessions change (a copy on `--resume` of a
-  running session, a new file after `/clear`, a new engine); the office maps
-  an employee to its agent id and to the sessions Ithildin reports.
-- Task states follow A2A (`submitted`, `working`, `input-required`,
-  `auth-required`, `completed`, `failed`, `canceled`, `rejected`); review and
-  rework are linked tasks, not states.
+- An agent's identity is stable while its sessions change (a copy on
+  `--resume` of a running session, a new file after `/clear`, a new engine);
+  the system maps its agents or runs to agent ids and to the sessions
+  Ithildin reports. A system that starts short runs gives each run its own
+  child token and revokes it when the run ends.
 - Agent text is data, not the owner's voice: session input carries only tasks
-  the owner created; colleagues' messages arrive as a tool result with the
-  sender marked after a fixed nudge; tasks a head assigns state their origin;
-  department memory is inserted fenced and attributed.
-- Limits on messages (5 per hour to one recipient, 15 per hour from one
-  sender) and open vacancies per head.
-- One-time import from `~/.agent-office/` and export to JSON.
+  the owner created; messages from other agents arrive as a tool result with
+  the sender marked; tasks one agent assigns another state their origin;
+  shared memory written by agents is inserted fenced and attributed.
+- Task states, if the system needs them, follow A2A (`submitted`, `working`,
+  `input-required`, `auth-required`, `completed`, `failed`, `canceled`,
+  `rejected`).
 
-Without Ithildin the office shows that Ithildin is not running and how to
-start it, and starts no agents.
+Without Ithildin the system either works on its own as before or shows that
+Ithildin is not running and how to start it.
