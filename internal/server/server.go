@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -167,11 +168,33 @@ func (d *Daemon) rebuildMasker() {
 	m := mask.New(d.table, opts)
 	for _, v := range d.Store.SecretValues() {
 		if len(v) >= 6 {
-			m.Register(mask.Secret, v)
+			for _, f := range jsonForms(v) {
+				m.Register(mask.Secret, f)
+			}
 		}
 	}
 	d.masker.Store(m)
 	d.secretMasker.Store(mask.New(d.table, mask.Options{Types: map[mask.Type]bool{mask.Secret: true}}))
+}
+
+// jsonForms returns v and the forms it takes inside a JSON string literal
+// (raw call arguments): escaped as JavaScript does and as Go does, which
+// also escapes <, > and &. A placeholder stands for the exact text it
+// replaced, so restoring an escaped form keeps the JSON valid.
+func jsonForms(v string) []string {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+	js := strings.TrimSuffix(b.String(), "\n")
+	goEsc, _ := json.Marshal(v)
+	forms := []string{v}
+	for _, f := range []string{js[1 : len(js)-1], string(goEsc[1 : len(goEsc)-1])} {
+		if !slices.Contains(forms, f) {
+			forms = append(forms, f)
+		}
+	}
+	return forms
 }
 
 // maskText masks secrets and personal data, as the proxy does for the model.
