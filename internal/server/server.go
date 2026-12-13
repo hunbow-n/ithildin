@@ -22,6 +22,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/hunbow-n/ithildin/internal/builtin"
 	"github.com/hunbow-n/ithildin/internal/chats"
@@ -179,23 +181,49 @@ func (d *Daemon) rebuildMasker() {
 }
 
 // jsonForms returns v and the forms it takes inside a JSON string literal
-// (raw call arguments): escaped as JavaScript does and as Go does, which
-// also escapes <, > and &. A placeholder stands for the exact text it
-// replaced, so restoring an escaped form keeps the JSON valid.
+// (raw call arguments): escaped as JavaScript does, as Go does (it also
+// escapes <, > and &), with every non-ASCII character as \uXXXX as Python
+// does, and each of these escaped once more for JSON carried as a string
+// inside JSON. A placeholder stands for the exact text it replaced, so
+// restoring an escaped form keeps the JSON valid.
 func jsonForms(v string) []string {
-	var b strings.Builder
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v)
-	js := strings.TrimSuffix(b.String(), "\n")
 	goEsc, _ := json.Marshal(v)
+	js := jsEscape(v)
+	once := []string{js, string(goEsc[1 : len(goEsc)-1]), asciiEscape(js)}
 	forms := []string{v}
-	for _, f := range []string{js[1 : len(js)-1], string(goEsc[1 : len(goEsc)-1])} {
+	for _, f := range append(once, jsEscape(once[0]), jsEscape(once[1]), jsEscape(once[2])) {
 		if !slices.Contains(forms, f) {
 			forms = append(forms, f)
 		}
 	}
 	return forms
+}
+
+// jsEscape escapes s as JSON.stringify does: Go's encoder without HTML
+// escaping, but with U+2028 and U+2029 left as they are.
+func jsEscape(s string) string {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(s)
+	out := strings.TrimSuffix(b.String(), "\n")
+	return strings.NewReplacer(`\u2028`, "\u2028", `\u2029`, "\u2029").Replace(out[1 : len(out)-1])
+}
+
+// asciiEscape writes every non-ASCII character of an escaped string as
+// \uxxxx, with surrogate pairs above U+FFFF, as Python's json.dumps does.
+func asciiEscape(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			b.WriteRune(r)
+			continue
+		}
+		for _, u := range utf16.Encode([]rune{r}) {
+			fmt.Fprintf(&b, `\u%04x`, u)
+		}
+	}
+	return b.String()
 }
 
 // maskText masks secrets and personal data, as the proxy does for the model.
