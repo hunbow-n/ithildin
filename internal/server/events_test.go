@@ -131,7 +131,7 @@ func TestEventsStream(t *testing.T) {
 		t.Fatalf("decision event = %+v", ev)
 	}
 
-	if err := e.d.Store.RevokeAgent(agent.ID); err != nil {
+	if _, err := e.d.Store.RevokeAgent(agent.ID, ""); err != nil {
 		t.Fatal(err)
 	}
 	select {

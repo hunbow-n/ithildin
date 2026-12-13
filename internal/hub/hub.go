@@ -600,11 +600,16 @@ func (h *Hub) preview(args json.RawMessage) string {
 
 func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool string, args json.RawMessage, toolUse string) error {
 	start := time.Now()
-	p := Pending{Agent: agent.Name, Server: server, Tool: tool, Args: h.preview(args), ToolUse: toolUse}
+	p := Pending{Agent: agent.Name, Server: server, Tool: tool, Args: h.preview(args), ToolUse: toolUse, agentID: agent.ID}
 	err := h.Approvals.Request(ctx, &p)
+	// The token may be revoked after its call was authenticated but before it
+	// was queued, where RevokeAgent's denial does not reach it.
+	if h.Store != nil && !h.Store.Active(agent.ID) {
+		err = ErrRevoked
+	}
 	outcome := "ok"
 	switch {
-	case errors.Is(err, ErrDenied):
+	case errors.Is(err, ErrDenied), errors.Is(err, ErrRevoked):
 		outcome = "denied"
 	case errors.Is(err, ErrTimeout):
 		outcome = "timeout"
@@ -612,6 +617,14 @@ func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool strin
 		outcome = "error"
 	}
 	h.Audit.Add(Event{Kind: "approval", Agent: agent.Name, Server: server, Tool: tool, Outcome: outcome, Millis: ms(start), Approval: p.ID})
+	return err
+}
+
+// RevokeAgent revokes an agent with its descendants (with under set, only a
+// descendant of under) and denies their pending calls.
+func (h *Hub) RevokeAgent(nameOrID, under string) error {
+	ids, err := h.Store.RevokeAgent(nameOrID, under)
+	h.Approvals.DenyAgents(ids)
 	return err
 }
 

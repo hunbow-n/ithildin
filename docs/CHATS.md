@@ -45,6 +45,7 @@ Ithildin approval queue has `state: waiting`, `activity: approval`,
 | Field | Meaning |
 | --- | --- |
 | `id` | Request id, the same as `approval` |
+| `agent` | Name of the Ithildin token that made the call, for example `office/e7` for a token an agent system issued |
 | `server`, `tool` | Ithildin server and its tool, without the agent's `mcp__<alias>__` prefix |
 | `args` | Arguments as JSON text: secrets (key formats and vault values) masked, cut to 500 characters |
 | `created`, `expires` | When the request arrived and when it is denied as a timeout |

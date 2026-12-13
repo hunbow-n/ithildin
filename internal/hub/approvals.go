@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -20,6 +21,7 @@ type Pending struct {
 	Created time.Time `json:"created"`
 	Session string    `json:"session,omitempty"` // "<source>:<id>" of the agent session, once known
 	ToolUse string    `json:"-"`                 // the agent's own call id (Claude Code's claudecode/toolUseId)
+	agentID string
 }
 
 // Approvals queues tool calls that need confirmation.
@@ -37,6 +39,7 @@ type waiter struct {
 
 var ErrDenied = errors.New("denied by the user in Ithildin")
 var ErrTimeout = errors.New("no decision in Ithildin before the timeout")
+var ErrRevoked = errors.New("the agent's Ithildin token was revoked or has expired")
 
 func NewApprovals() *Approvals {
 	return &Approvals{pending: map[string]*waiter{}, subs: map[chan struct{}]bool{}, Timeout: 5 * time.Minute}
@@ -103,6 +106,22 @@ func (a *Approvals) Decide(id string, allow bool) bool {
 	}
 	w.ch <- allow // buffered, and only the one Decide that removed the call sends
 	return true
+}
+
+// DenyAgents denies the pending calls of these agents.
+func (a *Approvals) DenyAgents(ids []string) {
+	a.mu.Lock()
+	var ws []*waiter
+	for id, w := range a.pending {
+		if slices.Contains(ids, w.p.agentID) {
+			delete(a.pending, id)
+			ws = append(ws, w)
+		}
+	}
+	a.mu.Unlock()
+	for _, w := range ws {
+		w.ch <- false
+	}
 }
 
 // Bind remembers the session a pending call came from. The first binding

@@ -453,3 +453,65 @@ func TestAwaitsKeepsBody(t *testing.T) {
 		}
 	}
 }
+
+func TestIssuedAgentIsTracedAndRevoked(t *testing.T) {
+	e := setup(t)
+	if code := e.api(t, "POST", "/api/servers/fake/approval", map[string]string{"mode": "writes"}, nil); code != 200 {
+		t.Fatalf("set writes: %d", code)
+	}
+	var shared, office struct {
+		Token string `json:"token"`
+	}
+	e.api(t, "POST", "/api/agents", map[string]any{"name": "claude", "scopes": []string{"*"}}, &shared)
+	e.api(t, "POST", "/api/agents", map[string]any{"name": "office", "scopes": []string{"fake", "ithil:issue_agent", "ithil:revoke_agent"}}, &office)
+	if names := toolNames(t, e.client(t, shared.Token)); slices.Contains(names, "ithil__issue_agent") || slices.Contains(names, "ithil__revoke_agent") {
+		t.Fatalf("a * token sees the token tools: %v", names)
+	}
+	sys := e.client(t, office.Token)
+	issue := func(scopes ...string) (*mcp.CallToolResult, error) {
+		return sys.CallTool(context.Background(), &mcp.CallToolParams{Name: "ithil__issue_agent", Arguments: map[string]any{"name": "e1", "scopes": scopes}})
+	}
+	if r, err := issue("*"); err != nil || !r.IsError {
+		t.Fatalf("issued wider scopes: %v %q", err, resultText(r))
+	}
+	r, err := issue("fake")
+	if err != nil || r.IsError {
+		t.Fatalf("issue: %v %q", err, resultText(r))
+	}
+	var child struct{ ID, Name, Token string }
+	if err := json.Unmarshal([]byte(resultText(r)), &child); err != nil || child.Name != "office/e1" || child.Token == "" {
+		t.Fatalf("issued %q: %v", resultText(r), err)
+	}
+
+	emp := e.client(t, child.Token)
+	done := make(chan *mcp.CallToolResult, 1)
+	go func() {
+		r, err := emp.CallTool(context.Background(), &mcp.CallToolParams{Name: "fake__send_message", Arguments: map[string]any{"q": "hi"}})
+		if err != nil {
+			t.Error(err)
+		}
+		done <- r
+	}()
+	var pending []struct{ ID, Agent string }
+	for deadline := time.Now().Add(5 * time.Second); len(pending) == 0 && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		e.api(t, "GET", "/api/approvals", nil, &pending)
+	}
+	if len(pending) != 1 || pending[0].Agent != "office/e1" {
+		t.Fatalf("pending %+v", pending)
+	}
+	r, err = sys.CallTool(context.Background(), &mcp.CallToolParams{Name: "ithil__revoke_agent", Arguments: map[string]any{"agent": "office/e1"}})
+	if err != nil || r.IsError {
+		t.Fatalf("revoke: %v %q", err, resultText(r))
+	}
+	if r := <-done; !r.IsError || !strings.Contains(resultText(r), "revoked") {
+		t.Fatalf("pending call after revocation: %q", resultText(r))
+	}
+	if e.api(t, "GET", "/api/approvals", nil, &pending); len(pending) != 0 {
+		t.Fatalf("still pending: %+v", pending)
+	}
+	req, _ := http.NewRequest("POST", e.srv.URL+"/mcp", strings.NewReader("{}"))
+	req.Header.Set("Authorization", "Bearer "+child.Token)
+	if resp, _ := http.DefaultClient.Do(req); resp.StatusCode != 401 {
+		t.Fatalf("revoked token: %d", resp.StatusCode)
+	}
+}
