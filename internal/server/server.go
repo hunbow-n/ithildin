@@ -406,7 +406,7 @@ func (d *Daemon) Handler() http.Handler {
 			a, _ := r.Context().Value(ctxKey{}).(vault.Agent)
 			d.Hub.Settle(r.Context(), a, tool, 15*time.Second)
 		}
-		mcpHandler.ServeHTTP(w, r)
+		mcpHandler.ServeHTTP(w, r.WithContext(hub.WithRequestDone(r.Context(), r.Context().Done())))
 	})
 	mux.Handle("/mcp", d.agentAuth(settled))
 	mux.Handle("GET /events", d.agentAuth(http.HandlerFunc(d.events)))
