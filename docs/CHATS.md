@@ -60,6 +60,39 @@ runs the next tool. One request marks one session, and a session shows one
 request at a time. `GET /api/approvals` shows the kept match as
 `session: "<source>:<id>"`; the field is absent until a session is found.
 
+### What a session waits for
+
+`waiting_for` tells what the agent needs from the user, when its source
+shows it:
+
+| Value | When |
+| --- | --- |
+| `permission` | `activity: user`: the agent asks to allow a tool call. `ask` holds `tool` and `args` (JSON text with secrets and personal data masked, cut to 500 characters) when the tool is known |
+| `question` | `activity: user`: the agent asks a question (Claude Code AskUserQuestion or an MCP server asking for input). The question text is not shown here (#99) |
+| `input` | `state: paused`: the turn is over and the agent waits for the next task |
+
+Without `waiting_for` the source does not tell, for example a Claude Code
+dialog that is neither a prompt nor a question. With `activity: approval` the
+field is absent: `request` tells what waits.
+
+| Agent | `permission` | `question` | `input` |
+| --- | --- | --- | --- |
+| Claude Code | Yes, with `ask`. The `waitingFor` reason in `~/.claude/sessions/<pid>.json` (2.1.323: `permission prompt`, `sandbox request`, `worker request`), or the newest tool call when the reason is absent. A subagent's prompt names the tool from its own transcript | Yes: reason `input needed`, or AskUserQuestion as the newest tool call | Yes |
+| Codex | No: the rollout does not record approval prompts | No: `request_user_input_async` returns at once and does not stop the turn | Yes |
+| DeepSeek Harness | Yes, `ask` with the tool, without arguments | No | Yes |
+| Qwen | No: a session is only guessed from recent writes | No | No |
+| OpenCode | Running sessions are not detected | | |
+
+`ask` shows only the newest tool call: of several parallel calls, a prompt
+for an earlier one shows no `ask`.
+
+`state_since` (RFC 3339) is when the session entered its current `state`,
+`activity` and `waiting_for`, and holds while they stay. Claude Code: the
+registry's `statusUpdatedAt`, or the transcript event that started the
+current activity while working. Codex: the rollout event that decided the
+state. An approval: when the request arrived. Otherwise the last write. A
+change and its return between two calls is not seen.
+
 ## Measurements (this Mac, 2026-12-02)
 
 Archive: 550 threads (Claude 47, Codex 484, Qwen 19), 24 projects, 95k

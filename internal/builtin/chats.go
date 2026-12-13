@@ -69,7 +69,9 @@ func (c *Chats) Tools() []*mcp.Tool {
 			Description: "Agent sessions running on this Mac now (Claude Code, Codex, Qwen, DeepSeek Harness), without message text. " +
 				"state: working (activity model or tool), waiting (activity user: the agent asks the user; approval: an Ithildin approval is pending), " +
 				"paused (the process is open but idle). With activity approval, request shows what waits: server, tool, args (a shortened preview with secrets masked), " +
-				"created, expires (the call is denied as a timeout after it) and open_url (a link that opens the request in the Ithildin app, where the user decides; opening it decides nothing). thread is the archive id for get_thread; guessed means the process could not be checked.",
+				"created, expires (the call is denied as a timeout after it) and open_url (a link that opens the request in the Ithildin app, where the user decides; opening it decides nothing). " +
+				"waiting_for, when the source tells: permission (with activity user; ask shows tool and args, masked and shortened), question (with activity user), input (when paused: the turn is over). " +
+				"state_since is when the current state, activity and waiting_for began. thread is the archive id for get_thread; guessed means the process could not be checked.",
 			InputSchema: obj(nil)},
 	}
 }

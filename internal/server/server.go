@@ -174,6 +174,16 @@ func (d *Daemon) rebuildMasker() {
 	d.secretMasker.Store(mask.New(d.table, mask.Options{Types: map[mask.Type]bool{mask.Secret: true}}))
 }
 
+// maskText masks secrets and personal data, as the proxy does for the model.
+func (d *Daemon) maskText(s string) string {
+	m := d.masker.Load()
+	if m == nil {
+		return s
+	}
+	out, _ := m.Mask(s)
+	return out
+}
+
 // redactSecrets replaces secrets (key formats and vault values) with
 // placeholders; personal data is left as it is.
 func (d *Daemon) redactSecrets(s string) string {
@@ -400,6 +410,12 @@ func (d *Daemon) syncChats(ctx context.Context) {
 // waits in the approval queue.
 func (d *Daemon) sessions(ctx context.Context) []chats.Session {
 	ss := markApprovals(d.Live.Sessions(ctx), d.Hub.Approvals.List(), d.Hub.Approvals.Timeout, d.Hub.Approvals.Bind)
+	for _, s := range ss {
+		if s.Ask != nil {
+			// Full masking: chats__active can reach a model without the masking proxy.
+			s.Ask.Args = shorten(d.maskText(s.Ask.Args), argsPreview)
+		}
+	}
 	chats.SortSessions(ss)
 	return ss
 }
@@ -446,7 +462,8 @@ func markApprovals(ss []chats.Session, pending []hub.Pending, timeout time.Durat
 		}
 		marked[i] = true
 		s := &ss[i]
-		s.State, s.Activity, s.Approval = "waiting", chats.ActApproval, p.ID
+		s.State, s.Activity, s.Approval, s.StateSince = "waiting", chats.ActApproval, p.ID, p.Created
+		s.WaitingFor, s.Ask = "", nil
 		s.Request = &chats.PendingApproval{ID: p.ID, Server: p.Server, Tool: p.Tool,
 			Args: shorten(p.Args, argsPreview), Created: p.Created, Expires: p.Created.Add(timeout), OpenURL: "ithildin://approval/" + p.ID}
 	}

@@ -49,7 +49,10 @@ func (l *Live) dsh(ctx context.Context, seen map[string]bool) []Session {
 			s.Last = t.mod
 			switch {
 			case t.waiting:
-				s.State, s.Activity, s.Tool = "waiting", ActUser, t.tool
+				s.State, s.Activity, s.Tool, s.WaitingFor = "waiting", ActUser, t.tool, WaitPermission
+				if t.tool != "" {
+					s.Ask = &ToolAsk{Tool: t.tool}
+				}
 			case t.working:
 				s.State, s.Activity, s.Tool = "working", t.activity, t.tool
 			}

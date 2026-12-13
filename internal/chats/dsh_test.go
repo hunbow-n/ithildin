@@ -166,16 +166,19 @@ func TestLiveDSH(t *testing.T) {
 	if len(asked) != 5 || len(got) != 4 {
 		t.Fatalf("asked %d locks, got %+v", len(asked), got)
 	}
-	want := map[string][3]string{
-		"s-tool":       {"working", ActTool, "mcp__ithildin__notes__add"},
-		"s-ask":        {"waiting", ActUser, "bash"},
-		"s-asked-done": {"working", ActModel, ""},
-		"s-idle":       {"paused", "", ""},
+	want := map[string][4]string{
+		"s-tool":       {"working", ActTool, "mcp__ithildin__notes__add", ""},
+		"s-ask":        {"waiting", ActUser, "bash", WaitPermission},
+		"s-asked-done": {"working", ActModel, "", ""},
+		"s-idle":       {"paused", "", "", WaitInput},
 	}
 	for id, w := range want {
 		s := got[id]
-		if s.State != w[0] || s.Activity != w[1] || s.Tool != w[2] || s.Cwd != "/work/garden" || s.Source != "dsh" {
+		if s.State != w[0] || s.Activity != w[1] || s.Tool != w[2] || s.WaitingFor != w[3] || s.Cwd != "/work/garden" || s.Source != "dsh" {
 			t.Fatalf("%s: %+v, want %v", id, s, w)
 		}
+	}
+	if a := got["s-ask"].Ask; a == nil || a.Tool != "bash" {
+		t.Errorf("s-ask ask = %+v", a)
 	}
 }

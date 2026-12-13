@@ -113,7 +113,7 @@ func TestLiveCodex(t *testing.T) {
 	writeFile(t, done, jsonl(strings.Replace(head, `"c1"`, `"c2"`, 1),
 		`{"type":"event_msg","payload":{"type":"task_started"}}`,
 		`{"type":"response_item","payload":{"type":"message","role":"assistant"}}`,
-		`{"type":"event_msg","payload":{"type":"task_complete"}}`))
+		`{"type":"event_msg","timestamp":"2026-12-10T10:05:00Z","payload":{"type":"task_complete"}}`))
 
 	l := &Live{Home: home, CodexOpen: func(context.Context) []string { return []string{running, done} }}
 	ss := l.Sessions(context.Background())
@@ -123,7 +123,8 @@ func TestLiveCodex(t *testing.T) {
 	if s := ss[0]; s.State != "working" || s.Tool != "mcp__ithildin__chats__search" || s.Cwd != "/work/app" {
 		t.Errorf("running = %+v", s)
 	}
-	if s := ss[1]; s.State != "paused" || s.Activity != "" {
+	if s := ss[1]; s.State != "paused" || s.Activity != "" || s.WaitingFor != WaitInput ||
+		!s.StateSince.Equal(time.Date(2026, 12, 10, 10, 5, 0, 0, time.UTC)) {
 		t.Errorf("done = %+v", s)
 	}
 }
@@ -164,4 +165,109 @@ func TestProcAliveSkipsZombie(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("the child never became a zombie")
+}
+
+func regWaiting(t *testing.T, dir string, id, status, waitingFor string) {
+	b, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "sessionId": id, "cwd": "/work/demo", "status": status,
+		"waitingFor": waitingFor, "statusUpdatedAt": 1000, "startedAt": 1000, "procStart": ownStart(t)})
+	writeFile(t, filepath.Join(dir, "sessions", id+".json"), string(b))
+}
+
+func toolUse(name, input string) string {
+	return `{"type":"assistant","timestamp":"2026-12-10T10:00:00Z","message":{"content":[{"type":"tool_use","name":"` + name + `","input":` + input + `}]}}`
+}
+
+func TestLiveClaudeWaitingFor(t *testing.T) {
+	home := t.TempDir()
+	cfg := filepath.Join(home, ".claude")
+	proj := filepath.Join(cfg, "projects", "-work-demo")
+	regWaiting(t, cfg, "perm", "waiting", "permission prompt")
+	writeFile(t, filepath.Join(proj, "perm.jsonl"), jsonl(toolUse("Bash", `{"command":"ls -la"}`)))
+	regWaiting(t, cfg, "question", "waiting", "input needed")
+	writeFile(t, filepath.Join(proj, "question.jsonl"), jsonl(toolUse("AskUserQuestion", `{"questions":[]}`)))
+	regWaiting(t, cfg, "old-question", "waiting", "") // a Claude Code without waitingFor
+	writeFile(t, filepath.Join(proj, "old-question.jsonl"), jsonl(toolUse("AskUserQuestion", `{"questions":[]}`)))
+	regWaiting(t, cfg, "sub-perm", "waiting", "permission prompt")
+	writeFile(t, filepath.Join(proj, "sub-perm.jsonl"), jsonl(toolUse("Agent", `{"description":"review"}`)))
+	sub := filepath.Join(proj, "sub-perm", "subagents", "agent-a1.jsonl")
+	writeFile(t, sub, jsonl(toolUse("Edit", `{"file_path":"/work/demo/a.go"}`)))
+	later := time.Now().Add(time.Minute)
+	if err := os.Chtimes(sub, later, later); err != nil {
+		t.Fatal(err)
+	}
+	regWaiting(t, cfg, "dialog", "waiting", "dialog open")
+	regWaiting(t, cfg, "done", "idle", "")
+
+	l := &Live{Home: home, CodexOpen: func(context.Context) []string { return nil }}
+	got := map[string]Session{}
+	for _, s := range l.Sessions(context.Background()) {
+		got[s.ID] = s
+	}
+	want := map[string]struct{ waiting, tool, args string }{
+		"perm":         {WaitPermission, "Bash", `{"command":"ls -la"}`},
+		"question":     {WaitQuestion, "", ""},
+		"old-question": {WaitQuestion, "", ""},
+		"sub-perm":     {WaitPermission, "Edit", `{"file_path":"/work/demo/a.go"}`},
+		"dialog":       {"", "", ""},
+		"done":         {WaitInput, "", ""},
+	}
+	for id, w := range want {
+		s, ok := got[id]
+		var tool, args string
+		if s.Ask != nil {
+			tool, args = s.Ask.Tool, s.Ask.Args
+		}
+		if !ok || s.WaitingFor != w.waiting || tool != w.tool || args != w.args {
+			t.Errorf("%s = %q ask %q %q, want %q %q %q", id, s.WaitingFor, tool, args, w.waiting, w.tool, w.args)
+		}
+	}
+}
+
+func TestLiveStateSince(t *testing.T) {
+	home := t.TempDir()
+	cfg := filepath.Join(home, ".claude")
+	path := filepath.Join(cfg, "projects", "-work-demo", "s.jsonl")
+	regWaiting(t, cfg, "s", "busy", "")
+	lines := []string{toolUse("Bash", `{}`)}
+	l := &Live{Home: home, CodexOpen: func(context.Context) []string { return nil }}
+	poll := func(add string) time.Time {
+		if add != "" {
+			lines = append(lines, add)
+		}
+		writeFile(t, path, jsonl(lines...))
+		ss := l.Sessions(context.Background())
+		if len(ss) != 1 {
+			t.Fatalf("sessions %+v", ss)
+		}
+		return ss[0].StateSince
+	}
+	at := func(s string) time.Time { v, _ := time.Parse(time.RFC3339, s); return v }
+	if got := poll(""); !got.Equal(at("2026-12-10T10:00:00Z")) {
+		t.Errorf("tool since %v", got)
+	}
+	if got := poll(`{"type":"user","timestamp":"2026-12-10T10:01:00Z","message":{"content":[]}}`); !got.Equal(at("2026-12-10T10:01:00Z")) {
+		t.Errorf("model since %v, want the change to model", got)
+	}
+	if got := poll(`{"type":"api-request","timestamp":"2026-12-10T10:02:00Z"}`); !got.Equal(at("2026-12-10T10:01:00Z")) {
+		t.Errorf("model since %v, want it kept while the state stays", got)
+	}
+}
+
+// A background subagent writing on does not take the main session's prompt.
+func TestLiveClaudeAskIgnoresBackgroundSubagent(t *testing.T) {
+	home := t.TempDir()
+	cfg := filepath.Join(home, ".claude")
+	proj := filepath.Join(cfg, "projects", "-work-demo")
+	regWaiting(t, cfg, "s", "waiting", "permission prompt")
+	writeFile(t, filepath.Join(proj, "s.jsonl"), jsonl(toolUse("Bash", `{"command":"make"}`)))
+	sub := filepath.Join(proj, "s", "subagents", "agent-bg.jsonl")
+	writeFile(t, sub, jsonl(toolUse("Read", `{}`)))
+	later := time.Now().Add(time.Minute)
+	if err := os.Chtimes(sub, later, later); err != nil {
+		t.Fatal(err)
+	}
+	l := &Live{Home: home, CodexOpen: func(context.Context) []string { return nil }}
+	if ss := l.Sessions(context.Background()); len(ss) != 1 || ss[0].Ask == nil || ss[0].Ask.Tool != "Bash" {
+		t.Fatalf("sessions %+v", ss)
+	}
 }
