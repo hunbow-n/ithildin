@@ -598,8 +598,30 @@ func (h *Hub) preview(args json.RawMessage) string {
 	return s
 }
 
+type requestDoneKey struct{}
+
+// WithRequestDone records when the agent's HTTP request ends. The MCP SDK
+// keeps request values in a tool's context but, for protocol versions
+// before 2026-07-28, not its cancellation: without this a call waiting for
+// approval would stay queued after its client went away.
+func WithRequestDone(ctx context.Context, done <-chan struct{}) context.Context {
+	return context.WithValue(ctx, requestDoneKey{}, done)
+}
+
 func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool string, args json.RawMessage, toolUse string) error {
 	start := time.Now()
+	if done, _ := ctx.Value(requestDoneKey{}).(<-chan struct{}); done != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			select {
+			case <-done:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
 	p := Pending{Agent: agent.Name, Server: server, Tool: tool, Args: h.preview(args), ToolUse: toolUse, agentID: agent.ID}
 	err := h.Approvals.Request(ctx, &p)
 	// The token may be revoked after its call was authenticated but before it
