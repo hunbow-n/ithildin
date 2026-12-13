@@ -24,6 +24,9 @@ type Pending struct {
 	agentID string
 }
 
+// AgentID is the ID of the token that made the call.
+func (p Pending) AgentID() string { return p.agentID }
+
 // Approvals queues tool calls that need confirmation.
 type Approvals struct {
 	mu      sync.Mutex

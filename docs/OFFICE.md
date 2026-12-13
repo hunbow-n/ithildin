@@ -75,8 +75,15 @@ The tools that issue and revoke tokens, `ithil__issue_agent` and
 `ithil__revoke_agent` (own descendants only), return tokens to the caller,
 so a model must not hold them: they need the explicit scopes
 `ithil:issue_agent` and `ithil:revoke_agent`, which `*` and `ithil` do not
-reach. Grant them to an agent system's backend, not to an agent session. The owner keeps issuing
-top-level tokens through the app and `ithil agent add`.
+reach. Grant them to an agent system's backend, not to an agent session. The
+owner keeps issuing top-level tokens through the app and `ithil agent add`.
+
+`ithil__agent_approvals` (explicit scope `ithil:agent_approvals`) lists the
+calls of the caller's token and its descendants that wait for approval,
+masked as in `chats__active`. It is read-only: a system shows which of its
+agents waits, the owner decides in Ithildin. Short runs (`codex exec`,
+`qwen -p`) do not always map to a live session, so this list does not
+depend on sessions.
 
 The shared integration tokens (`claude`, `codex`, …) have `*` and so get
 neither the explicit tools nor the tools of agent system servers.

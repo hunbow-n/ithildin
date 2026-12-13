@@ -139,6 +139,20 @@ func descends(agents []Agent, a Agent, ancestor string) bool {
 	return false
 }
 
+// Descends reports whether the agent with this ID is ancestor itself or was
+// issued by it, directly or deeper.
+func (s *Store) Descends(id, ancestor string) bool {
+	if id == ancestor {
+		return true
+	}
+	ok := false
+	s.View(func(st *State) {
+		i := slices.IndexFunc(st.Agents, func(a Agent) bool { return a.ID == id })
+		ok = i >= 0 && descends(st.Agents, st.Agents[i], ancestor)
+	})
+	return ok
+}
+
 // Active reports whether the agent with this ID exists and has not expired.
 func (s *Store) Active(id string) bool {
 	ok := false
@@ -178,8 +192,9 @@ func (s *Store) Authenticate(token string) (Agent, error) {
 }
 
 // explicitTools are reached only by their exact scope, never by "*" or the
-// server's name: they return tokens, which an agent session must not get.
-var explicitTools = map[string]bool{"ithil:issue_agent": true, "ithil:revoke_agent": true}
+// server's name: they are for agent system backends. Two return tokens,
+// which an agent session must not get; agent sessions need none of them.
+var explicitTools = map[string]bool{"ithil:issue_agent": true, "ithil:revoke_agent": true, "ithil:agent_approvals": true}
 
 // Allows reports whether the agent may use tool on server.
 func (a Agent) Allows(server, tool string) bool {

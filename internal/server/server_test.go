@@ -555,3 +555,55 @@ func TestDroppedCallLeavesApprovalQueue(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentSystemSeesItsAgentsApprovals(t *testing.T) {
+	e := setup(t)
+	if code := e.api(t, "POST", "/api/servers/fake/approval", map[string]string{"mode": "writes"}, nil); code != 200 {
+		t.Fatalf("set writes: %d", code)
+	}
+	var shared, office struct {
+		Token string `json:"token"`
+	}
+	e.api(t, "POST", "/api/agents", map[string]any{"name": "claude", "scopes": []string{"*"}}, &shared)
+	e.api(t, "POST", "/api/agents", map[string]any{"name": "office", "scopes": []string{"fake", "ithil:issue_agent", "ithil:agent_approvals"}}, &office)
+	other := e.client(t, shared.Token)
+	if slices.Contains(toolNames(t, other), "ithil__agent_approvals") {
+		t.Fatal("a * token sees ithil__agent_approvals")
+	}
+	sys := e.client(t, office.Token)
+	r, err := sys.CallTool(context.Background(), &mcp.CallToolParams{Name: "ithil__issue_agent", Arguments: map[string]any{"name": "e1", "scopes": []string{"fake"}}})
+	if err != nil || r.IsError {
+		t.Fatalf("issue: %v %q", err, resultText(r))
+	}
+	var child struct{ Token string }
+	_ = json.Unmarshal([]byte(resultText(r)), &child)
+
+	send := func(s *mcp.ClientSession) {
+		go func() {
+			_, _ = s.CallTool(context.Background(), &mcp.CallToolParams{Name: "fake__send_message", Arguments: map[string]any{"q": "hi"}})
+		}()
+	}
+	send(e.client(t, child.Token))
+	send(other)
+	var pending []struct{ ID string }
+	for deadline := time.Now().Add(5 * time.Second); len(pending) < 2 && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		e.api(t, "GET", "/api/approvals", nil, &pending)
+	}
+	if len(pending) != 2 {
+		t.Fatalf("pending %+v", pending)
+	}
+	r, err = sys.CallTool(context.Background(), &mcp.CallToolParams{Name: "ithil__agent_approvals"})
+	if err != nil || r.IsError {
+		t.Fatalf("agent_approvals: %v %q", err, resultText(r))
+	}
+	var seen []struct{ Agent, Server, Tool, Args string }
+	if err := json.Unmarshal([]byte(resultText(r)), &seen); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 1 || seen[0].Agent != "office/e1" || seen[0].Tool != "send_message" || !strings.Contains(seen[0].Args, "hi") {
+		t.Fatalf("seen %+v", seen)
+	}
+	for _, p := range pending {
+		e.api(t, "POST", "/api/approvals/"+p.ID, map[string]bool{"allow": false}, nil)
+	}
+}

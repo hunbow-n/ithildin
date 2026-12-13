@@ -123,7 +123,7 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 	d.Hub.Redact = d.redactSecrets
 	d.Hub.Instructions = d.mcpInstructions
 	d.Hub.AddBuiltin(&builtin.Ithil{Hub: d.Hub, Status: func() any { return d.boxStatus() },
-		Instructions: d.instructionsForAgents, ProposeInstructions: d.proposeInstructions})
+		Instructions: d.instructionsForAgents, ProposeInstructions: d.proposeInstructions, AgentApprovals: d.agentApprovals})
 	d.Hub.AddBuiltin(&builtin.Telegram{Store: store})
 	if os.Getenv("ITHIL_CHATS") != "0" {
 		cs, err := chats.Open(filepath.Join(dir, "chats.ith"), store.DeriveKey("chats"))
@@ -525,6 +525,22 @@ func markApprovals(ss []chats.Session, pending []hub.Pending, timeout time.Durat
 }
 
 const argsPreview = 500 // runes of arguments in a session's approval request
+
+// agentApprovals is ithil__agent_approvals: the pending calls of a and the
+// tokens it issued, for an agent system to show where its agents wait.
+func (d *Daemon) agentApprovals(a vault.Agent) any {
+	out := []chats.PendingApproval{}
+	for _, p := range d.Hub.Approvals.List() {
+		if !d.Store.Descends(p.AgentID(), a.ID) {
+			continue
+		}
+		// Full masking: the list can reach a model, as chats__active does.
+		out = append(out, chats.PendingApproval{ID: p.ID, Agent: p.Agent, Server: p.Server, Tool: p.Tool,
+			Args: shorten(d.maskText(p.Args), argsPreview), Created: p.Created,
+			Expires: p.Created.Add(d.Hub.Approvals.Timeout), OpenURL: "ithildin://approval/" + p.ID})
+	}
+	return out
+}
 
 // shorten cuts s to n runes.
 func shorten(s string, n int) string {
