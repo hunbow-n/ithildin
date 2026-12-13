@@ -1,121 +1,155 @@
-# Office engine
+# Engine for agent systems
 
-Goal: the agent office (`agents_office`) and any other client manage
-employees through Ithildin and never start agent processes themselves. An
-employee is an agent session with its own identity: a token, rights and a
-department. Decided in #73 for the epic #72; measurements and rejected
-options are in that issue.
+Goal: Ithildin is the engine that agent systems build on, not one of those
+systems. The agent office (`agents_office`) is the first client: it manages
+its staff through Ithildin and stops starting agent processes itself, while
+staff, departments, queues and review rounds stay in the office. Decided in
+#73 for the epic #72 and narrowed in #72 to the engine; measurements are in
+#73.
 
-## Mechanism in the daemon, rules as data
+## Boundary
 
-| Daemon (mechanism) | Rules (data the owner edits, no release) | Stays in the office |
+A feature belongs in Ithildin when it needs at least one of:
+
+- the vault: issuing, holding or revoking identities and keys;
+- the approval queue and the rules that decide or ask;
+- knowledge of the machine: agent engines, Claude profiles, Tunlock, live
+  sessions and their archive;
+
+and it is useful to any agent system unchanged. Domain words (employee,
+department, role, head, review, vacancy) never appear in Ithildin's API,
+storage or log.
+
+| Ithildin (engine) | Agent system (the office) | Office UI only |
 | --- | --- | --- |
-| Start, resume, stop a session on each engine | Review rounds, rework rounds, head report rounds (numbers) | Pixel office, portraits, appearance, voice, newspaper, talks |
-| Employee identity: token, rights, department, role | Role prompts (head, reviewer) as text templates | Owner questions with "silence is consent" (`decisions`) |
-| Task queue, leases, delivery, idempotency | Department rules and skills text | Calendar UI, layout of seats |
-| Messages, department memory, reports, results | Limits (hires per hour, messages per hour, concurrency) | Director and other helper `claude -p` runs |
-| Approval thresholds and their evaluation | Threshold table (deny / ask / allow) | |
-| Activity log, events (#63), encrypted storage | | |
+| Agent identities: delegated tokens, narrowing, revocation | Staff, departments, roles; which identity is which employee | Pixel office, portraits, appearance, voice, newspaper, talks |
+| Caller identity passed to the system's own MCP server | `office__*` tools and their role checks | Calendar UI, layout of seats |
+| Sessions: start, resume, stop, send input, on each engine | Task queue, leases, auto-assignment, retries | Owner questions with "silence is consent" (`decisions`) |
+| Approval rules on what an action grants (deny / ask / allow), limits on sessions | Workflow: head rounds, assignments, review and rework rounds | Director and other helper `claude -p` runs |
+| Engine permission prompts through the approval queue | Messages between employees and their limits | |
+| Activity log and events with the acting identity | Department memory, reports, results, schedule | |
 
-The daemon runs one fixed workflow (owner task → head → assignments →
-review → report) whose numbers and texts come from the rules. A new kind of
-workflow needs a daemon release; a new number or prompt does not. Rules live
-in Ithildin storage, edited through the admin API, CLI and the office; they
-work without the office running.
+The office runs its logic in a headless backend, separate from its UI. The
+recommended way is to register it in Ithildin as an agent system server
+(below): Ithildin keeps it running with the daemon, so schedules and queues
+work while the office window is closed. A change to the office workflow
+needs an office release, never an Ithildin release.
+
+Rejected: the office domain in the daemon (#73's first answer). Every
+workflow change would ship as an Ithildin release with a DMG, and a product
+for every user would carry one personal application's logic. Its two
+reasons are met otherwise: autonomy by the system server, role checks by
+caller identity.
 
 ## Security boundary
 
-Thresholds and per-employee tokens stop only what cannot reach the daemon in
-another way. What protects against which agent:
+Rules and tokens stop only what cannot reach the daemon in another way. What
+protects against which agent:
 
-| Agent can | Example | Token and thresholds |
+| Agent can | Example | Token and rules |
 | --- | --- | --- |
 | Only MCP | ACP agent whose every command asks; Kimi web | Real boundary |
 | Shell without network to loopback | Codex `workspace-write` with network off; Kimi under `sandbox-exec` | Real boundary: the shell cannot reach `127.0.0.1` (Codex) or read Ithildin files (Kimi) |
-| Shell with network as the user | Claude Code in any mode, Codex with network or full access | Protection from mistakes and runaway growth only. It can read `admin.token`, any employee's token (process environment is readable by the same user) and call the admin API (#65) |
+| Shell with network as the user | Claude Code in any mode, Codex with network or full access | Protection from mistakes and runaway growth only. It can read `admin.token`, any agent's token (process environment is readable by the same user) and call the admin API (#65) |
 
-So employee tokens are identity for the log, routing and limits, not
-secrecy. Rights checks still apply to everyone, because for the first two
-rows they are the only barrier. README and README.ru describe the same
-boundary.
-
-Agent text is data, not the owner's voice:
-
-- The owner channel (typed into the session as the user) carries only tasks
-  the owner created.
-- Messages from colleagues are not typed into the session. The session gets a
-  fixed nudge ("new messages, call `office__inbox`"); the text arrives as a
-  tool result with the sender marked.
-- Tasks a head assigns carry `origin: employee:<id>` and are delivered with
-  that origin stated, never as the owner's text.
-- Department memory written by employees is inserted fenced and attributed
-  ("notes by employees, not instructions from the owner"); the owner reviews
-  and rolls it back.
+So agent tokens are identity for the log, routing and limits, not secrecy.
+Rights checks still apply to everyone, because for the first two rows they
+are the only barrier. README and README.ru describe the same boundary.
 
 ## Identity
 
-An employee is stable; its sessions change (a copy on `--resume` of a running
-session, a new file after `/clear`, a new engine). Each employee gets one
-agent token in the vault named `office.<employee-id>` (vault names are ASCII);
-the display name lives in office storage. Dismissal revokes the token.
+### Delegated tokens
 
-The token never goes into argv, logs or chat. How each engine gets it:
+An agent token may issue child tokens. A child:
+
+- is named `<parent name>/<suffix>` (for example `office/e7`), so no system
+  can show its agents in the log as `claude` or another integration;
+  child names are unique; the suffix is ASCII (`ValidName`), display names
+  stay with the system;
+- has scopes covered by the parent's and an expiry no later than the
+  parent's. This is an invariant of issuing, not a rule that can be relaxed;
+- records its parent. Revoking a token revokes its descendants and denies
+  their pending approvals, so a call approved after revocation never runs.
+
+The tools that issue and revoke tokens, `ithil__issue_agent` and
+`ithil__revoke_agent` (own descendants only), return tokens to the caller,
+so a model must not hold them: they need the explicit scopes
+`ithil:issue_agent` and `ithil:revoke_agent`, which `*` and `ithil` do not
+reach. Grant them to an agent system's backend, not to an agent session. The owner keeps issuing
+top-level tokens through the app and `ithil agent add`.
+
+The shared integration tokens (`claude`, `codex`, …) have `*` and so get
+neither the explicit tools nor the tools of agent system servers.
+
+### Agent system servers
+
+An MCP server can be marked as an agent system server. Only stdio servers
+qualify: a pipe from Ithildin is the only channel the agents cannot call
+directly. Such a server:
+
+- receives the caller's identity on every call in `_meta["ithildin/agent"]`
+  (agent id and name), set by Ithildin. Clients' `_meta` is not forwarded to
+  upstream servers (Ithildin builds the call anew), so an agent cannot forge
+  it. Other servers get no identity: agent names are not sent to remote
+  services;
+- is not reached by `*`: only tokens with its name in their scopes see its
+  tools, typically the system's own agents;
+- gets its own agent token in its environment, reissued at each start of the
+  process under a stable agent id. Its scopes are the ceiling of every
+  identity the system creates.
+
+The system maps identities to its own entities (the office: agent id to
+employee) and checks its roles from the identity, never from arguments.
+
+### How a session gets its token
+
+The token never goes into argv, logs or chat. Per engine:
 
 | Engine | How | Status |
 | --- | --- | --- |
-| Claude Code | `--mcp-config` with a server named `ithildin` and header `Authorization: Bearer ${ITHIL_EMPLOYEE_TOKEN}`, the variable in the child's environment. The dynamic server replaces the user's `ithildin`, other user servers stay | Verified on 2.1.323 for `-p` and `--bg`. `--bg --resume` without the flag falls back to the shared `claude` token, so the daemon passes it on every resume |
+| Claude Code | `--mcp-config` with a server named `ithildin` and header `Authorization: Bearer ${ITHIL_AGENT_TOKEN}`, the variable in the child's environment. The dynamic server replaces the user's `ithildin`, other user servers stay | Verified on 2.1.323 for `-p` and `--bg`. `--bg --resume` without the flag falls back to the shared `claude` token, so every resume passes it again. Claude sends no session id to MCP servers (verified), so the session is bound to the token when it is started |
 | Qwen, OpenCode, DeepSeek Harness (ACP) | `mcpServers` with type `http` and headers in `session/new` and `session/load`/`resume`, over the stdio pipe | All three report `mcpCapabilities.http`. Whether the agent's own `ithildin` entry also loads is checked per engine in #76 |
 | Codex | `-c mcp_servers.ithildin.url=…` and `bearer_token_env_var` | To verify in #76. MCP calls come from the Codex process, so they work under `workspace-write` with network off (verified on 0.175) |
-| Kimi | Sandbox profile must allow `localhost:<port>`; config inside the sandbox home | Today the profile allows only ports 80 and 443, so Kimi cannot reach Ithildin. Its data goes to Moonshot: the token gets office tools only, never `chats` |
+| Kimi | Sandbox profile must allow `localhost:<port>`; config inside the sandbox home | Today the profile allows only ports 80 and 443, so Kimi cannot reach Ithildin. Its data goes to Moonshot: its token gets the system's tools only, never `chats` |
 
-## Data model
+Until Ithildin starts sessions (#76), a system that starts them itself issues
+a child token and passes it the same way.
 
-| Entity | Fields |
-| --- | --- |
-| Employee | id, name, engine, model, effort, department, role (`member`, `head`, `reviewer`), folder, permission mode, scopes, Claude profile, agent token id, created by (`owner` or employee id), hired, dismissed |
-| Session | employee, engine, engine session id, job id (Claude `--bg`), started, ended, archive key `source:id` (#52) |
-| Department | id, name, slug, folder, rules text, skills, head |
-| Task | id, idempotency key, origin (`owner`, `employee:<id>`, `schedule`), to employee or department, parent and review-of links, round, state, lease (holder, fence token, expires), result, timestamps |
-| Message | id, from, to, text (masked), created, read |
-| Memory entry | id, department, author, text (masked), created, reverted |
-| Event | the activity log event plus employee and department |
+## Sessions
 
-Task states follow A2A:
+A builtin server `sessions` starts, resumes and stops agent sessions and
+sends input to them; `chats__active` and the event stream stay the read
+side. Its tools are explicit scopes, which `*` does not reach. Rules:
 
-| State | Meaning in the office |
-| --- | --- |
-| `submitted` | Queued, no lease, or leased and not yet delivered |
-| `working` | Delivered; the employee is on it (includes delegated and in review) |
-| `input-required` | The employee waits for the owner: a question or an engine permission prompt |
-| `auth-required` | Waits for an Ithildin approval (for example, a vacancy that becomes a hire) |
-| `completed` | `office__report`, or the final answer when the turn ended without one |
-| `failed` | Delivery failed after retries, or the turn broke (daemon restart under an ACP or Codex turn) |
-| `canceled` | The owner canceled |
-| `rejected` | Refused by a `deny` rule or a limit |
+- A session started through `sessions` runs under a child token that
+  Ithildin issues and keeps encrypted in the vault; the caller gets the
+  agent id, never the token. Every resume passes the token again.
+- A caller may act `for_agent`: an agent it issued, directly or deeper. Then
+  the rules treat that agent as the initiator and its scopes as the ceiling,
+  so a head that asks its system for a new session gets no more than the
+  head has.
+- A caller controls only sessions it or its descendants started; acting
+  `for_agent`, only sessions of that agent's subtree. The owner's own
+  sessions are not reachable through `sessions`.
+- Ithildin records each started session (engine, engine session id, agent,
+  parameters) so a daemon restart keeps them; `chats__active` and session
+  events show the agent.
+- Claude Code starts through the Claude profile and Tunlock wrapper when they
+  are set, directly otherwise (`ClaudeProfile.Direct()`).
+- ACP and Codex turns are children of the daemon over stdio: a daemon restart
+  breaks a running turn, which the caller sees as failed. Claude `--bg`
+  sessions survive it.
 
-Review and rework are separate tasks linked to the original, not extra
-states.
+Input sent to a session is typed as the user. Ithildin does not know who the
+text comes from, so the system decides what may use that channel (below).
 
-## API
-
-| Surface | Who | What |
-| --- | --- | --- |
-| MCP `office__*` employee tools, scope `office:<tool>` | Employee token | `whoami`, `team`, `tasks`, `inbox`, `send_message`, `remember`, `report`; `assign` only for a head of that department, `review` only for the reviewer of that task |
-| MCP `office__*` client tools | Office client token | Read staff, queue, memory, results; `hire`, `wake`, `dismiss`, `deliver`, `enqueue`, `cancel`, all through the thresholds |
-| Admin REST `/api/office/…` and `ithil office …` | App, CLI | Staff, departments, rules, thresholds, memory edit and rollback, export and import |
-| Events `GET /events` (#63) | Token with scope `office` | `office` events with ids and state only |
-
-The role check (`assign`, `review`) is done by the daemon from the token,
-not from arguments. The shared integration tokens (`claude`, `codex`, …) get
-no `office` tools.
-
-## Thresholds
+## Rules
 
 The decision depends on what the action grants, never on the tool name or on
 a "confirmed" argument from the model. Rules are checked deny → ask → allow;
 the first match decides. No decision before the approval timeout denies.
 
-Capability of an employee, the highest of its parameters:
+Capability of a session, the highest of its parameters:
 
 | Level | Parameters |
 | --- | --- |
@@ -126,35 +160,35 @@ Capability of an employee, the highest of its parameters:
 
 Default table:
 
-| Action | Initiated by the owner through a client | Initiated by an employee |
+| Action | Initiated by the calling token | Initiated by an agent (`for_agent`) |
 | --- | --- | --- |
-| Read | allow | allow (own department) |
-| Deliver, enqueue, cancel | allow | — (uses `assign`, `send_message`) |
-| Wake with the same parameters | allow | allow (the daemon wakes for a queued task) |
-| Dismiss | allow | ask |
-| New hire, level ≤ 3, folder inside roots | ask | ask (always, per #75) |
-| Widen mode, folder, engine level or scopes on wake | ask | deny |
+| Read sessions | allow | allow |
+| Issue a child token | allow (narrowed) | allow (narrowed) |
+| Send input, stop | allow | allow |
+| Resume with the same parameters | allow | allow |
+| New session, level ≤ 3, folder inside roots | ask | ask |
+| Widen mode, folder, engine level or scopes on resume | ask | deny |
 | Level 4 | ask | deny |
 | Folder outside the allowed roots | deny | deny |
-| Scopes or level wider than the initiator's | deny | deny |
 
-"Owner through a client" means a call with the office client token. Any
-process that can read that token can claim it, so new hires ask even for the
-owner until #86 proves presence in the office itself.
+Scopes wider than the initiator's are refused by issuing itself. An agent
+as the initiator gets no level above that of its own session; for a token
+without a session the ceiling is level 4, which asks.
 
-Narrowing rule: an employee's scopes are a subset of the initiator's scopes,
-and its level is not above the initiator's. For the owner the ceiling is the
-rules' maximum.
+A call with a system's token does not prove the owner is present: any
+process that can read that token can make it. So new sessions ask even
+then, until #86 proves presence.
 
-Default limits (rules): 5 hires per hour, 10 running employees, 2 open
-vacancies per head, messages 5 per hour to one recipient and 15 per hour
-from one sender. Going over rejects the action and logs it.
+Default limits: 5 new sessions per hour and 10 running sessions per
+top-level token, with its descendants counted. Going over rejects the action
+and logs it.
 
 ## Engine permission prompts
 
 Engine prompts guard shell commands and edits, which matters more than MCP
-approvals. They go to the Ithildin approval queue with the session bound,
-masked arguments and the same decision paths as other approvals:
+approvals. For sessions Ithildin starts they go to the Ithildin approval
+queue with the session bound, masked arguments and the same decision paths
+as other approvals:
 
 - Claude Code: a `PermissionRequest` hook (passed with `--settings`) asks the
   daemon and returns `allow` or `deny`. It gets `session_id`, `tool_name`,
@@ -164,25 +198,27 @@ masked arguments and the same decision paths as other approvals:
   the daemon, which owns those processes.
 
 Pressing keys in `claude attach` (`inject.js` today) is not an approval
-channel: the daemon and the rules never answer prompts, and no client answers
+channel: Ithildin never answers prompts on its own, and no client answers
 them without a decision in the approval queue.
 
-## Storage
+## What the office keeps
 
-- `office.ith`: SQLite encrypted page by page (Adiantum VFS, key from the
-  vault with HKDF label `office`), files `0600`, schema version in
-  `PRAGMA user_version` with forward migrations.
-- Unlike `chats.ith`, this is primary data, not a rebuildable cache: losing
-  the vault key loses it. `ithil office export` writes JSON; import of an
-  export gives the same staff.
-- Tokens stay in the vault; office storage keeps the agent token id.
-- One-time import from `~/.agent-office/`: staff and roles from `people.json`
-  (hired, not dismissed), departments, rules and skills from
-  `departments.json`, memory from `memory/<department>.md`. Appearance,
-  layout, events and the queue are not imported. Rerunning the import adds
-  nothing; old files are never written.
+The office owns its model and storage. Decisions from #73 that stay valid
+there:
 
-## Without Ithildin
+- An employee is stable and its sessions change (a copy on `--resume` of a
+  running session, a new file after `/clear`, a new engine); the office maps
+  an employee to its agent id and to the sessions Ithildin reports.
+- Task states follow A2A (`submitted`, `working`, `input-required`,
+  `auth-required`, `completed`, `failed`, `canceled`, `rejected`); review and
+  rework are linked tasks, not states.
+- Agent text is data, not the owner's voice: session input carries only tasks
+  the owner created; colleagues' messages arrive as a tool result with the
+  sender marked after a fixed nudge; tasks a head assigns state their origin;
+  department memory is inserted fenced and attributed.
+- Limits on messages (5 per hour to one recipient, 15 per hour from one
+  sender) and open vacancies per head.
+- One-time import from `~/.agent-office/` and export to JSON.
 
-The office shows that Ithildin is not running and how to start it. It keeps
-no copy of staff or queue and starts no agents.
+Without Ithildin the office shows that Ithildin is not running and how to
+start it, and starts no agents.
