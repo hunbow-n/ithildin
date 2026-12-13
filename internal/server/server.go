@@ -55,6 +55,7 @@ type Daemon struct {
 	instructionsMu      sync.Mutex
 	saveMu              sync.Mutex
 	saveTimer           *time.Timer
+	watch               sessionWatch
 }
 
 // Info is written to daemon.json so the CLI and the app can find the
@@ -292,6 +293,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	go d.keepIntegrations(ctx)
 	srv := &http.Server{Handler: d.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	srv.RegisterOnShutdown(d.stopEvents) // Shutdown waits for open streams otherwise
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -379,6 +381,7 @@ func (d *Daemon) Handler() http.Handler {
 		mcpHandler.ServeHTTP(w, r)
 	})
 	mux.Handle("/mcp", d.agentAuth(settled))
+	mux.Handle("GET /events", d.agentAuth(http.HandlerFunc(d.events)))
 	mux.HandleFunc("/anthropic/{token}/", func(w http.ResponseWriter, r *http.Request) {
 		a, err := d.Store.Authenticate(r.PathValue("token"))
 		if err != nil || !(a.Allows("proxy", "") || a.Allows("*", "")) {

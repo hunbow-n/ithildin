@@ -93,6 +93,45 @@ current activity while working. Codex: the rollout event that decided the
 state. An approval: when the request arrived. Otherwise the last write. A
 change and its return between two calls is not seen.
 
+### Events
+
+A client that shows sessions can subscribe instead of polling
+`chats__active`: `GET /events` on the daemon address, with the same
+`Authorization: Bearer <agent token>` as `/mcp`. The token needs the
+`chats` scope (`chats`, `chats:active` or `*`); otherwise the answer is 403,
+and 503 when the chat archive is off. The token is checked again every 2 s,
+so a revoked token ends the stream. A browser `EventSource` cannot send the
+header; use a client that can.
+
+The answer is a server-sent event stream. On connect it sends every running
+session, then one event per change:
+
+```text
+event: session
+data: {"session":"claude:<id>","state":"waiting","activity":"approval","state_since":"2026-12-12T10:00:00Z","approval":"<id>"}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `session` | `<source>:<id>`, as `source` and `id` in `chats__active` |
+| `state` | `working`, `waiting`, `paused`, or `ended` when the session is gone |
+| `activity`, `tool`, `waiting_for`, `state_since`, `approval` | As in `chats__active`; absent when empty |
+
+An event carries ids and state only: arguments (`ask`, `request`), titles
+and paths come from `chats__active`. A change of `last` or the title alone
+sends nothing. An approval is part of its session's state: a new request
+sets `state: waiting`, `activity: approval` and `approval`, and its decision,
+timeout or cancellation sends the session's next state; whether it was
+allowed is not told. A request whose session is not found sends nothing, as
+in `chats__active`. A quiet stream gets a `: ping` comment every 25 s. After
+a reconnect the stream starts with the full list again.
+
+The daemon checks sessions only while a client is subscribed: every 2 s and
+at once when the approval queue changes, one check for all clients. A client
+that falls 256 events behind is disconnected and can reconnect. MCP
+notifications are not used: the daemon serves MCP without sessions
+(`Stateless`), where the GET stream is not available.
+
 ## Measurements (this Mac, 2026-12-02)
 
 Archive: 550 threads (Claude 47, Codex 484, Qwen 19), 24 projects, 95k
