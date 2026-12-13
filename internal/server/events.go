@@ -200,6 +200,28 @@ func (d *Daemon) events(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 	fl.Flush()
+	// An agent system also gets the calls of its own tokens that wait for
+	// approval, whenever the queue changes; they need not map to a session.
+	var queue <-chan struct{}
+	last := ""
+	sendApprovals := func() error {
+		b, _ := json.Marshal(d.agentApprovals(a))
+		if string(b) == last {
+			return nil
+		}
+		last = string(b)
+		_, err := fmt.Fprintf(w, "event: approvals\ndata: %s\n\n", b)
+		return err
+	}
+	if a.Allows("ithil", "agent_approvals") {
+		changed, stop := d.Hub.Approvals.Subscribe()
+		defer stop()
+		queue = changed
+		if sendApprovals() != nil {
+			return
+		}
+		fl.Flush()
+	}
 	tok := bearer(r)
 	check := time.NewTicker(eventStep)
 	defer check.Stop()
@@ -214,6 +236,10 @@ func (d *Daemon) events(w http.ResponseWriter, r *http.Request) {
 			}
 			b, _ := json.Marshal(ev)
 			if _, err := fmt.Fprintf(w, "event: session\ndata: %s\n\n", b); err != nil {
+				return
+			}
+		case <-queue:
+			if sendApprovals() != nil {
 				return
 			}
 		case <-check.C:
