@@ -47,6 +47,9 @@ type Ithil struct {
 	// instructions; ProposeInstructions saves a draft of new shared rules.
 	Instructions        func(sections []string) any
 	ProposeInstructions func(agent, text, note string) error
+	// AgentApprovals lists the calls of the agent and its descendants that
+	// wait for approval, masked.
+	AgentApprovals func(agent vault.Agent) any
 }
 
 func (s *Ithil) Name() string { return "ithil" }
@@ -91,6 +94,11 @@ func (s *Ithil) Tools() []*mcp.Tool {
 			InputSchema: obj(map[string]*jsonschema.Schema{
 				"agent": str("The agent's id or full name"),
 			}, "agent")},
+		{Name: "agent_approvals", Annotations: readOnly(),
+			Description: "Calls made with your token or the tokens you issued that wait for the user's approval in Ithildin: " +
+				"token name, server, tool, masked arguments, when the call arrived and when it is denied as a timeout, " +
+				"and open_url to show it in Ithildin. Read-only: only the user decides, in Ithildin.",
+			InputSchema: obj(nil)},
 		{Name: "propose_instructions",
 			Description: "Propose new shared rules for all the user's agents: the full text that replaces the current set (Markdown). " +
 				"It is saved as a draft and changes nothing until the user applies it in the Ithildin app (Agents, Shared instructions), " +
@@ -134,6 +142,11 @@ func (s *Ithil) Call(ctx context.Context, agent vault.Agent, tool string, args j
 			}
 		}
 		return text(s.Instructions(in.Sections)), nil
+	case "agent_approvals":
+		if s.AgentApprovals == nil {
+			return nil, fmt.Errorf("approvals are not available")
+		}
+		return text(s.AgentApprovals(agent)), nil
 	case "issue_agent":
 		var in struct {
 			Name     string   `json:"name"`
