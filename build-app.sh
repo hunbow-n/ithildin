@@ -58,24 +58,46 @@ echo "Checking plural forms and links..."
 swiftc ${FLAGS[@]+"${FLAGS[@]}"} app/Sources/Ithildin/Plural.swift app/Sources/Ithildin/Links.swift app/Checks/main.swift -o "$TMP/checks"
 "$TMP/checks"
 
+# Sparkle updates the app from ithildin.ru (docs/RELEASES.md). The release archive
+# is pinned by checksum and kept in build/sparkle between builds; CI also takes
+# generate_appcast from its bin/.
+SPARKLE_VERSION=2.10.1
+SPARKLE_SHA256=1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27
+SPARKLE=$OUT/sparkle
+if [[ $(cat "$SPARKLE/.version" 2>/dev/null) != "$SPARKLE_VERSION" ]]; then
+  echo "Downloading Sparkle ${SPARKLE_VERSION}..."
+  curl -fsSL -o "$TMP/sparkle.tar.xz" "https://github.com/sparkle-project/Sparkle/releases/download/$SPARKLE_VERSION/Sparkle-$SPARKLE_VERSION.tar.xz"
+  echo "$SPARKLE_SHA256  $TMP/sparkle.tar.xz" | shasum -a 256 -c --quiet
+  rm -rf "$SPARKLE" && mkdir -p "$SPARKLE"
+  tar -xJf "$TMP/sparkle.tar.xz" -C "$SPARKLE" ./Sparkle.framework ./bin ./LICENSE
+  echo "$SPARKLE_VERSION" > "$SPARKLE/.version"
+fi
+
 echo "Compiling Ithildin.app..."
 for arch in arm64 x86_64; do
   swiftc -O -swift-version 5 -parse-as-library -target "$arch-apple-macos13.0" ${FLAGS[@]+"${FLAGS[@]}"} \
+    -F "$SPARKLE" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
     -framework UserNotifications app/Sources/Ithildin/*.swift -o "$TMP/Ithildin-$arch"
 done
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 lipo -create "$TMP/Ithildin-arm64" "$TMP/Ithildin-x86_64" -output "$APP/Contents/MacOS/Ithildin"
 lipo -create "$TMP/ithil-arm64" "$TMP/ithil-amd64" -output "$APP/Contents/Resources/ithil"
 lipo -create "$TMP/ithil-arm64" "$TMP/ithil-amd64" -output "$OUT/ithil"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD@/$BUILD/g" app/Info.plist > "$APP/Contents/Info.plist"
 if [[ -f app/Resources/AppIcon.icns ]]; then cp app/Resources/AppIcon.icns "$APP/Contents/Resources/"; fi
 chmod 755 "$APP/Contents/Resources/ithil"
+FW=$APP/Contents/Frameworks/Sparkle.framework
+ditto "$SPARKLE/Sparkle.framework" "$FW"
+# The XPC services are only for sandboxed apps; Ithildin is not sandboxed.
+rm -rf "$FW/XPCServices" "$FW/Versions/B/XPCServices"
+cp "$SPARKLE/LICENSE" "$APP/Contents/Resources/Sparkle-LICENSE.txt"
 # ITHIL_SIGN_IDENTITY: the release certificate (docs/RELEASES.md); ad hoc without it.
-# Inside out, without --deep: ithil first, then the app that seals it.
+# Inside out, without --deep: nested code first, then the app that seals it.
 SIGN=${ITHIL_SIGN_IDENTITY:--}
-codesign --force --sign "$SIGN" "$APP/Contents/Resources/ithil"
-codesign --force --sign "$SIGN" "$APP"
+for code in "$APP/Contents/Resources/ithil" "$FW/Versions/B/Autoupdate" "$FW/Versions/B/Updater.app" "$FW" "$APP"; do
+  codesign --force --sign "$SIGN" "$code"
+done
 echo "Built $APP"
 echo "Install: cp -R \"$APP\" /Applications/ && open /Applications/Ithildin.app"

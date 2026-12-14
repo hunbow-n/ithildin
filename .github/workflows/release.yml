@@ -186,6 +186,33 @@ jobs:
           codesign --verify --strict -R="$leaf" build/Ithildin.app/Contents/Resources/ithil
           codesign --verify --strict -R="$leaf" build/Ithildin.dmg
 
+      # Sparkle in installed apps reads https://ithildin.ru/download/appcast.xml.
+      # The EdDSA key signs the feed and the DMG; the feed is checked against
+      # the public key inside this build, so a mismatched key fails here and
+      # never ships an app that cannot verify its next update.
+      - name: Sign the update feed
+        if: steps.release.outputs.release_tag != ''
+        shell: bash
+        env:
+          SPARKLE_ED_KEY: ${{ secrets.ITHILDIN_SPARKLE_ED_KEY }}
+        run: |
+          if [[ -z "$SPARKLE_ED_KEY" ]]; then
+            echo "::error::The Sparkle EdDSA key is not set up: see docs/RELEASES.md."
+            exit 1
+          fi
+          feed=$RUNNER_TEMP/feed
+          mkdir "$feed"
+          cp build/Ithildin.dmg "$feed/"
+          cp build/release-notes.md "$feed/Ithildin.md"
+          printf '%s' "$SPARKLE_ED_KEY" | build/sparkle/bin/generate_appcast --ed-key-file - \
+            --download-url-prefix https://ithildin.ru/download/ --embed-release-notes \
+            --link https://ithildin.ru "$feed"
+          cp "$feed/appcast.xml" build/appcast.xml
+          public_key=$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' build/Ithildin.app/Contents/Info.plist)
+          signature=$(sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p' build/appcast.xml | head -1)
+          swift tools/verify-update-signature.swift "$public_key" "$signature" build/Ithildin.dmg
+          (cd build && shasum -a 256 Ithildin.dmg appcast.xml > SHA256SUMS.txt)
+
       - name: Remove the signing keychain
         if: always() && env.SIGN_KEYCHAIN != ''
         run: security delete-keychain "$SIGN_KEYCHAIN"
@@ -196,6 +223,7 @@ jobs:
           path: |
             build/Ithildin.dmg
             build/SHA256SUMS.txt
+            build/appcast.xml
             build/release-notes.md
           if-no-files-found: warn
 
@@ -221,12 +249,13 @@ jobs:
           RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
         run: |
           sha256sum --check SHA256SUMS.txt
-          gh release create "$RELEASE_TAG" Ithildin.dmg SHA256SUMS.txt --target "$GITHUB_SHA" \
+          gh release create "$RELEASE_TAG" Ithildin.dmg appcast.xml SHA256SUMS.txt --target "$GITHUB_SHA" \
             --title "Ithildin ${RELEASE_TAG#v}" --notes-file release-notes.md --latest
 
       # The website serves the stable download link users get.
       # The key can only run ithildin-receive on the server (tools/deploy/): it takes
-      # the tar, checks SHA256SUMS.txt and swaps the files in /srv/ithildin-releases.
+      # the tar, checks SHA256SUMS.txt and swaps the DMG, then the update feed, in
+      # /srv/ithildin-releases.
       # Set up once with tools/setup-release-deploy.sh.
       - name: Upload the DMG to the website
         shell: bash
@@ -243,5 +272,5 @@ jobs:
           trap 'rm -f "$key" "$kh"' EXIT
           printf '%s\n' "$DEPLOY_KEY" > "$key" && chmod 600 "$key"
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$kh"
-          tar -c Ithildin.dmg SHA256SUMS.txt | ssh -i "$key" -o IdentitiesOnly=yes \
+          tar -c Ithildin.dmg appcast.xml SHA256SUMS.txt | ssh -i "$key" -o IdentitiesOnly=yes \
             -o UserKnownHostsFile="$kh" -o StrictHostKeyChecking=yes "$DEPLOY_HOST"

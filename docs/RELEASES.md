@@ -30,9 +30,11 @@ same version replace each other too.
 
 The release also lands on GitHub Releases, but the stable link users get is the
 website: `https://ithildin.ru/download/Ithildin.dmg`. The release job streams a tar of
-the DMG and `SHA256SUMS.txt` over SSH to the server. The key can run nothing
-but `ithildin-receive` (`tools/deploy/`): it checks the checksum and swaps the
-files in `/srv/ithildin-releases`, which the website container serves as is.
+the DMG, the update feed `appcast.xml` and `SHA256SUMS.txt` over SSH to the
+server. The key can run nothing but `ithildin-receive` (`tools/deploy/`): it
+checks the checksums and swaps the files in `/srv/ithildin-releases`, which the
+website container serves as is. It moves the DMG before the feed and also
+accepts an upload without the feed, from older release jobs.
 
 ## Set up once
 
@@ -141,6 +143,73 @@ secrets, and change `ITHIL_SIGN_CERT_SHA1` in the same pull request. Say in the
 pull request and in the release notes that macOS asks for permissions once
 more. The first signed release, coming from ad hoc signing, asks once in the
 same way.
+
+## In-app updates
+
+The app updates itself with [Sparkle](https://sparkle-project.org) 2
+(`build-app.sh` pins the version and checksum of the release archive and keeps
+it in `build/sparkle`). Once a day, and on **Check for Updates…** in the menu
+bar panel or in Settings → Updates, it reads
+`https://ithildin.ru/download/appcast.xml`, offers a newer version and, if the
+user agrees, downloads the DMG, replaces `/Applications/Ithildin.app` and
+relaunches. The new app then replaces the daemon, as after a manual install.
+A copy outside `/Applications` (the DMG, a translocated copy in Downloads)
+does not update and asks to be moved.
+
+Sparkle trusts an update only with a valid EdDSA (ed25519) signature
+(`SUVerifyUpdateBeforeExtraction`) from a signed feed (`SURequireSignedFeed`),
+checked with `SUPublicEDKey` in `app/Info.plist`. Sparkle checks the code
+signature of the new app against the old one only for Apple Developer ID
+apps, so here the EdDSA key alone decides what installed apps accept; the
+certificate check above keeps the signing certificate the same.
+
+| Secret | Value |
+| --- | --- |
+| `ITHILDIN_SPARKLE_ED_KEY` | the private EdDSA key, as `generate_keys -x` exports it |
+
+On a release the `build` job writes the feed with `generate_appcast`: the DMG
+URL on the website, the release notes, the EdDSA signatures of the DMG and the
+feed. It then checks the DMG signature against `SUPublicEDKey` of the app it
+just built (`tools/verify-update-signature.swift`), so a release whose key
+does not match fails instead of shipping an app that could not verify its next
+update. A release without the secret fails.
+
+### Create the key
+
+The owner creates it once, on their Mac, after `bash build-app.sh` has fetched
+Sparkle:
+
+```bash
+build/sparkle/bin/generate_keys --account ithildin       # prints the public key
+build/sparkle/bin/generate_keys --account ithildin -x ithildin-sparkle.key
+gh secret set ITHILDIN_SPARKLE_ED_KEY --env release --repo hunbow-n/ithildin < ithildin-sparkle.key
+rm ithildin-sparkle.key
+```
+
+The private key stays in the login Keychain under account `ithildin`
+(`generate_keys --account ithildin -p` prints its public key again); keep a
+copy in a password manager too. The printed public
+key goes into `SUPublicEDKey` in `app/Info.plist`. Without it Sparkle rejects
+every update. Install the new `ithildin-receive` on the server by running
+`bash tools/setup-release-deploy.sh` again: it also replaces the deploy key.
+
+### Check the feed
+
+```bash
+curl -s https://ithildin.ru/download/appcast.xml | grep -E 'sparkle:(version|edSignature)'
+```
+
+The version is the latest release and the signature is present. The app shows
+its version in Settings → Updates and in the menu bar panel.
+
+### Rotate or lose the key
+
+To rotate, release once more with the old key and the new public key in
+`app/Info.plist`, then replace the secret: installed apps accept that release
+with the key they know and trust the new key from then on. If the private key
+is lost or leaks, installed apps cannot verify updates any more: put a new
+public key into `app/Info.plist`, replace the secret, and tell users in the
+release notes to install the DMG over the app once.
 
 ## Without CI
 
