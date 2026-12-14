@@ -11,7 +11,8 @@ import (
 // OpenCode 2.x keeps sessions in ~/.local/share/opencode/opencode.db:
 // session_v2, session_message and, since 2.4, assistant content in
 // session_part. The 1.x tables (session, message, part) are not read:
-// session_v2 holds the migrated 1.x sessions too.
+// session_v2 holds the migrated 1.x sessions too. A database without
+// session_v2 (1.x not yet migrated) has nothing to import.
 
 // OpenCodeDB returns the path of OpenCode's database.
 func OpenCodeDB(home string) string {
@@ -28,6 +29,9 @@ func (m openCodeMeta) Version() string { return fmt.Sprintf("%d-%d", m.Updated, 
 
 // OpenCodeSessions lists sessions with their change markers.
 func OpenCodeSessions(ctx context.Context, db *sql.DB) ([]openCodeMeta, error) {
+	if ok, err := hasTable(ctx, db, "session_v2"); !ok || err != nil {
+		return nil, err
+	}
 	rows, err := db.QueryContext(ctx, `SELECT s.id, coalesce(s.title,''), s.directory,
 		coalesce(json_extract(s.model,'$.id'),''), coalesce(s.parent_id,''), s.time_created, s.time_updated,
 		(SELECT count(*) FROM session_message m WHERE m.session_id=s.id)
@@ -67,22 +71,28 @@ func ParseOpenCode(ctx context.Context, db *sql.DB, m openCodeMeta) (*Thread, er
 	}
 	// Assistant messages of 2.4+ keep their content here, not in data.content.
 	parts := map[string][]openCodeContent{}
-	prows, err := db.QueryContext(ctx, `SELECT message_id, data FROM session_part WHERE session_id=? ORDER BY message_id, ordinal`, m.ID)
+	hasParts, err := hasTable(ctx, db, "session_part")
 	if err != nil {
 		return nil, err
 	}
-	for prows.Next() {
-		var id, data string
-		if err := prows.Scan(&id, &data); err != nil {
-			prows.Close()
+	if hasParts {
+		prows, err := db.QueryContext(ctx, `SELECT message_id, data FROM session_part WHERE session_id=? ORDER BY message_id, ordinal`, m.ID)
+		if err != nil {
 			return nil, err
 		}
-		var c openCodeContent
-		if json.Unmarshal([]byte(data), &c) == nil {
-			parts[id] = append(parts[id], c)
+		for prows.Next() {
+			var id, data string
+			if err := prows.Scan(&id, &data); err != nil {
+				prows.Close()
+				return nil, err
+			}
+			var c openCodeContent
+			if json.Unmarshal([]byte(data), &c) == nil {
+				parts[id] = append(parts[id], c)
+			}
 		}
+		prows.Close()
 	}
-	prows.Close()
 
 	rows, err := db.QueryContext(ctx, `SELECT id, type, data, time_created FROM session_message WHERE session_id=? ORDER BY seq`, m.ID)
 	if err != nil {
@@ -146,4 +156,10 @@ func ParseOpenCode(ctx context.Context, db *sql.DB, m openCodeMeta) (*Thread, er
 		t.Title = titleFrom(firstUser)
 	}
 	return t, nil
+}
+
+func hasTable(ctx context.Context, db *sql.DB, name string) (bool, error) {
+	var n int
+	err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&n)
+	return n > 0, err
 }
