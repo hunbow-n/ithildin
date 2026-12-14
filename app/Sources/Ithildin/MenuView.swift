@@ -22,7 +22,11 @@ struct MenuView: View {
             if !store.online {
                 Text(T("The Ithildin service is not running.", "Служба Ithildin не запущена."))
                     .font(.callout).foregroundStyle(.secondary)
-                Button(T("Start", "Запустить")) { Task { await store.ensureDaemon() } }
+                if Paths.ownsLaunchd {
+                    Button(T("Start", "Запустить")) { Task { await store.ensureDaemon() } }
+                } else {
+                    SeparateHomeHint()
+                }
             } else {
                 TunlockBadge(box: store.status?.box).font(.callout)
 
@@ -98,5 +102,17 @@ struct MenuView: View {
         }
         .padding(14)
         .frame(width: 340)
+    }
+}
+
+/// With a separate ITHIL_HOME the app never touches launchd (`Paths.ownsLaunchd`), so it cannot start the daemon itself.
+struct SeparateHomeHint: View {
+    var body: some View {
+        Text(T("This app uses a separate data folder, which the system service does not serve. Start the daemon in Terminal with the same ITHIL_* variables:",
+               "Приложение работает с отдельной папкой данных, которую системная служба не обслуживает. Запустите демон в Терминале с теми же переменными ITHIL_*:"))
+            .font(.caption).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        Text("ITHIL_HOME='\(Paths.support.path)' ithil serve")
+            .font(.caption.monospaced()).textSelection(.enabled)
     }
 }
