@@ -96,3 +96,24 @@ func TestOpenCodeSyncAndSearch(t *testing.T) {
 		t.Fatalf("resume %q", cmd)
 	}
 }
+
+// An OpenCode 1.x database has no session_v2: nothing to import, no error.
+func TestOpenCodeWithoutSessionV2(t *testing.T) {
+	home := t.TempDir()
+	p := OpenCodeDB(home)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := driver.Open("file:" + p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE session (id text PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	s, _ := openTest(t)
+	if r := (&Syncer{Store: s, Home: home}).Run(context.Background()); len(r.Errors) > 0 || r.Imported["opencode"] != 0 {
+		t.Fatalf("report %+v", r)
+	}
+}
