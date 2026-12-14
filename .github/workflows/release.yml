@@ -39,7 +39,7 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
       # SHA-1 of the release signing certificate, lowercase (docs/RELEASES.md).
       # Not a secret: it pins the designated requirement of every release.
-      ITHIL_SIGN_CERT_SHA1: ""
+      ITHIL_SIGN_CERT_SHA1: d1250b62ade5b2a20f68c234d95006801a031074
     outputs:
       previous_tag: ${{ steps.release.outputs.previous_tag }}
       release_tag: ${{ steps.release.outputs.release_tag }}
