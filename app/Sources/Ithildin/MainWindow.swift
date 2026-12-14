@@ -68,7 +68,11 @@ struct MainWindow: View {
                     if !store.online {
                         Card {
                             Label(T("The Ithildin service is not running.", "Служба Ithildin не запущена."), systemImage: "moon.zzz")
-                            Button(T("Start service", "Запустить службу")) { Task { await store.ensureDaemon() } }
+                            if Paths.ownsLaunchd {
+                                Button(T("Start service", "Запустить службу")) { Task { await store.ensureDaemon() } }
+                            } else {
+                                SeparateHomeHint()
+                            }
                         }
                     }
                     if let err = store.lastError {
