@@ -50,6 +50,8 @@ type Ithil struct {
 	// AgentApprovals lists the calls of the agent and its descendants that
 	// wait for approval, masked.
 	AgentApprovals func(agent vault.Agent) any
+	// Integrations lists agent engines without tokens or config paths.
+	Integrations func() any
 }
 
 func (s *Ithil) Name() string { return "ithil" }
@@ -58,6 +60,11 @@ func (s *Ithil) Tools() []*mcp.Tool {
 	return []*mcp.Tool{
 		{Name: "status", Description: "Ithildin state: connected MCP servers and their tools, Tunlock exit check, masking. Read-only.",
 			InputSchema: obj(nil), Annotations: readOnly()},
+		{Name: "integrations", Annotations: readOnly(),
+			Description: "Agent engines Ithildin knows (Claude Code, Codex, Qwen Code, OpenCode, …): name, title, installed, " +
+				"enabled (the user's switch in Ithildin), mcp (connected to Ithildin), masking (model traffic is masked now), " +
+				"can_mask. Only the user turns them on or off, in Ithildin. Read-only.",
+			InputSchema: obj(nil)},
 		{Name: "list_secrets", Description: "Names of secrets stored in Ithildin (never values). Use them as ref:<name> in propose_server. Read-only.",
 			InputSchema: obj(nil), Annotations: readOnly()},
 		{Name: "propose_server", Description: "Propose a new MCP server. It is saved as a draft and does nothing until the user confirms it in the Ithildin app. " +
@@ -129,6 +136,11 @@ func (s *Ithil) Call(ctx context.Context, agent vault.Agent, tool string, args j
 			out["box"] = s.Status()
 		}
 		return text(out), nil
+	case "integrations":
+		if s.Integrations == nil {
+			return nil, fmt.Errorf("integrations are not available")
+		}
+		return text(s.Integrations()), nil
 	case "list_secrets":
 		return text(s.Hub.Store.SecretNames()), nil
 	case "get_instructions":

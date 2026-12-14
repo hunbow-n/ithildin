@@ -58,6 +58,27 @@ func (d *Daemon) Integrations() []Integration {
 	return out
 }
 
+// AgentIntegration is an integration as agents see it: no tokens, paths or
+// errors, which may carry paths.
+type AgentIntegration struct {
+	Name      string `json:"name"`
+	Title     string `json:"title"`
+	Installed bool   `json:"installed"`
+	Enabled   bool   `json:"enabled"`
+	MCP       bool   `json:"mcp"`
+	Masking   bool   `json:"masking"`
+	CanMask   bool   `json:"can_mask"`
+}
+
+func (d *Daemon) agentIntegrations() []AgentIntegration {
+	var out []AgentIntegration
+	for _, it := range d.Integrations() {
+		out = append(out, AgentIntegration{Name: it.Name, Title: it.Title, Installed: it.Installed,
+			Enabled: it.Enabled, MCP: it.MCP, Masking: it.Masking, CanMask: it.CanMask})
+	}
+	return out
+}
+
 // SetIntegration turns an agent on (MCP + masking where possible) or off.
 func (d *Daemon) SetIntegration(name string, on bool) (Integration, error) {
 	a, err := d.agentEnv().Get(name)

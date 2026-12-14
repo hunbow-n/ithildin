@@ -86,6 +86,15 @@ list as `approvals` events whenever it changes, without polling the tool. Short 
 `qwen -p`) do not always map to a live session, so this list does not
 depend on sessions.
 
+`ithil__integrations` (scope `ithil:integrations`, also reached by `*` and
+`ithil`) lists the agent engines on the machine so a system can pick one:
+`name`, `title`, `installed`, `enabled` (the owner's switch), `mcp` (the
+engine's config reaches Ithildin with a valid token), `masking` (its model
+traffic is masked now) and `can_mask`. It returns no tokens, config paths or
+errors and is read-only: only the owner switches integrations, in the app.
+For Claude Code it reports the account in use, not every Claude profile.
+Nothing announces a change; call the tool again when needed.
+
 The shared integration tokens (`claude`, `codex`, …) have `*` and so get
 neither the explicit tools nor the tools of agent system servers.
 
