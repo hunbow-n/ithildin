@@ -24,7 +24,7 @@
   </array>
   <!-- Sparkle: docs/RELEASES.md. Without a public key Sparkle rejects every update. -->
   <key>SUFeedURL</key><string>https://ithildin.ru/download/appcast.xml</string>
-  <key>SUPublicEDKey</key><string></string>
+  <key>SUPublicEDKey</key><string>TYgSCR/CS5E9+b7pAS9+1VbXpX36ZKWU8HHdlRQZiD0=</string>
   <key>SUVerifyUpdateBeforeExtraction</key><true/>
   <key>SURequireSignedFeed</key><true/>
   <key>SUEnableAutomaticChecks</key><true/>
