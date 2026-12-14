@@ -9,8 +9,9 @@ a change to the build or the workflow, run it by hand:
 releases.
 
 The build runs on `macos-26-intel` with Xcode 26.5. The arm64 `macos-26` pool
-often left this private repository's jobs unassigned until GitHub cancelled
-them after 15 minutes; the public Tunlock repository does not hit this. The
+often left this repository's jobs unassigned while it was private, until
+GitHub cancelled them after 15 minutes; the public Tunlock repository does not
+hit this. The
 runner only picks the build tools: the app targets macOS 13 and later
 (`-target …-macos13.0`, `LSMinimumSystemVersion`), so a build from either
 architecture runs on the same Macs.
@@ -27,8 +28,8 @@ same version replace each other too.
 
 ## Where users download it
 
-The repository is private, so the public link is the website:
-`https://ithildin.ru/download/Ithildin.dmg`. The release job streams a tar of
+The release also lands on GitHub Releases, but the stable link users get is the
+website: `https://ithildin.ru/download/Ithildin.dmg`. The release job streams a tar of
 the DMG and `SHA256SUMS.txt` over SSH to the server. The key can run nothing
 but `ithildin-receive` (`tools/deploy/`): it checks the checksum and swaps the
 files in `/srv/ithildin-releases`, which the website container serves as is.
