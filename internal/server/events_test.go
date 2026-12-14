@@ -1,0 +1,221 @@
+package server
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hunbow-n/ithildin/internal/chats"
+	"github.com/hunbow-n/ithildin/internal/hub"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func TestDiffSessions(t *testing.T) {
+	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	a := chats.Session{Source: "claude", ID: "a", State: "working", Activity: chats.ActModel, StateSince: at, Last: at}
+	b := chats.Session{Source: "codex", ID: "b", State: "paused", WaitingFor: chats.WaitInput, StateSince: at}
+	prev, evs := diffSessions(nil, []chats.Session{a, b})
+	if len(evs) != 2 {
+		t.Fatalf("first poll: %+v", evs)
+	}
+	a.Last, a.Title = at.Add(time.Minute), "renamed"
+	if _, evs = diffSessions(prev, []chats.Session{a, b}); len(evs) != 0 {
+		t.Errorf("a write alone sent %+v", evs)
+	}
+	a.State, a.Activity, a.WaitingFor, a.StateSince = "waiting", chats.ActUser, chats.WaitPermission, at.Add(time.Minute)
+	_, evs = diffSessions(prev, []chats.Session{a})
+	want := []SessionEvent{
+		{Session: "claude:a", State: "waiting", Activity: chats.ActUser, WaitingFor: chats.WaitPermission, StateSince: at.Add(time.Minute)},
+		{Session: "codex:b", State: "ended"},
+	}
+	if len(evs) != 2 || evs[0] != want[0] || evs[1] != want[1] {
+		t.Errorf("events = %+v", evs)
+	}
+}
+
+// sseReader yields the data of each event on a stream; the channel closes
+// when the stream ends.
+func sseReader(resp *http.Response) <-chan SessionEvent {
+	ch := make(chan SessionEvent, 16)
+	go func() {
+		defer close(ch)
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			if data, ok := strings.CutPrefix(sc.Text(), "data: "); ok {
+				var ev SessionEvent
+				_ = json.Unmarshal([]byte(data), &ev)
+				ch <- ev
+			}
+		}
+	}()
+	return ch
+}
+
+func next(t *testing.T, ch <-chan SessionEvent) SessionEvent {
+	t.Helper()
+	select {
+	case ev, ok := <-ch:
+		if !ok {
+			t.Fatal("stream ended")
+		}
+		return ev
+	case <-time.After(5 * time.Second):
+		t.Fatal("no event")
+	}
+	return SessionEvent{}
+}
+
+func TestEventsStream(t *testing.T) {
+	step := eventStep
+	eventStep = 20 * time.Millisecond
+	t.Cleanup(func() { eventStep = step })
+	home := t.TempDir()
+	t.Setenv("ITHIL_CHATS_HOME", home)
+	e := setup(t)
+	reg, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "sessionId": "s1", "status": "busy", "procStart": "unknown"})
+	path := filepath.Join(home, ".claude", "sessions", "s1.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, reg, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	open := func(tok string) *http.Response {
+		req, _ := http.NewRequest("GET", e.srv.URL+"/events", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		return resp
+	}
+
+	_, other, _ := e.d.Store.AddAgent("other", []string{"fake"}, 0)
+	if resp := open(other); resp.StatusCode != http.StatusForbidden {
+		t.Errorf("token without chats: status %d", resp.StatusCode)
+	}
+	if resp := open("ith_bad"); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("bad token: status %d", resp.StatusCode)
+	}
+
+	agent, tok, err := e.d.Store.AddAgent("office", []string{"chats"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := open(tok)
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("status %d, %s", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	evs := sseReader(resp)
+	if ev := next(t, evs); ev.Session != "claude:s1" || ev.State != "working" {
+		t.Fatalf("snapshot = %+v", ev)
+	}
+
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	p := &hub.Pending{Server: "fake", Tool: "write", Session: "claude:s1"}
+	go func() { _ = e.d.Hub.Approvals.Request(ctx, p) }()
+	ev := next(t, evs)
+	pending := e.d.Hub.Approvals.List()
+	if len(pending) != 1 || ev.State != "waiting" || ev.Activity != chats.ActApproval || ev.Approval != pending[0].ID {
+		t.Fatalf("approval event = %+v, pending %+v", ev, pending)
+	}
+	e.d.Hub.Approvals.Decide(pending[0].ID, false)
+	if ev := next(t, evs); ev.State != "working" || ev.Approval != "" {
+		t.Fatalf("decision event = %+v", ev)
+	}
+
+	if _, err := e.d.Store.RevokeAgent(agent.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case _, ok := <-evs:
+		if ok {
+			t.Fatal("event after revoke")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream open after revoke")
+	}
+	// Shutdown ends open streams, or it would wait for them.
+	_, tok2, _ := e.d.Store.AddAgent("office2", []string{"chats:active"}, 0)
+	evs = sseReader(open(tok2))
+	next(t, evs)
+	e.d.stopEvents()
+	for range evs {
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		e.d.watch.mu.Lock()
+		idle := e.d.watch.stop == nil
+		e.d.watch.mu.Unlock()
+		if idle {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("sessions still polled without subscribers")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestEventsStreamSendsAgentApprovals(t *testing.T) {
+	t.Setenv("ITHIL_CHATS_HOME", t.TempDir())
+	e := setup(t)
+	if code := e.api(t, "POST", "/api/servers/fake/approval", map[string]string{"mode": "writes"}, nil); code != 200 {
+		t.Fatalf("set writes: %d", code)
+	}
+	office, tok, _ := e.d.Store.AddAgent("office", []string{"chats", "fake", "ithil:agent_approvals"}, 0)
+	_, childTok, err := e.d.Store.AddChild(office.ID, "e1", []string{"fake"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest("GET", e.srv.URL+"/events", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	lists := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(resp.Body)
+		kind := ""
+		for sc.Scan() {
+			line := sc.Text()
+			if v, ok := strings.CutPrefix(line, "event: "); ok {
+				kind = v
+			} else if v, ok := strings.CutPrefix(line, "data: "); ok && kind == "approvals" {
+				lists <- v
+			}
+		}
+	}()
+	next := func() string {
+		select {
+		case v := <-lists:
+			return v
+		case <-time.After(5 * time.Second):
+			t.Fatal("no approvals event")
+			return ""
+		}
+	}
+	if v := next(); v != "[]" {
+		t.Fatalf("first approvals event %s", v)
+	}
+	go func() {
+		_, _ = e.client(t, childTok).CallTool(context.Background(), &mcp.CallToolParams{Name: "fake__send_message", Arguments: map[string]any{"q": "hi"}})
+	}()
+	var got []struct{ ID, Agent string }
+	if err := json.Unmarshal([]byte(next()), &got); err != nil || len(got) != 1 || got[0].Agent != "office/e1" {
+		t.Fatalf("pending %+v: %v", got, err)
+	}
+	e.api(t, "POST", "/api/approvals/"+got[0].ID, map[string]bool{"allow": false}, nil)
+	if v := next(); v != "[]" {
+		t.Fatalf("after the decision %s", v)
+	}
+}

@@ -11,6 +11,8 @@ final class Store: ObservableObject {
     @Published var secrets: [SecretInfo] = []
     @Published var agents: [AgentInfo] = []
     @Published var pending: [Pending] = []
+    /// False until the daemon first returns the queue, so a request opened at launch is not reported as gone.
+    @Published var pendingLoaded = false
     @Published var activity: [Event] = []
     @Published var sessions: [LiveSession] = []
     @Published var settings: Settings?
@@ -92,6 +94,7 @@ final class Store: ObservableObject {
 
     private func apply(pending list: [Pending]) {
         assign(\.pending, list)
+        assign(\.pendingLoaded, true)
         for p in list where !notified.contains(p.id) {
             notified.insert(p.id)
             Notifier.post(title: T("\(p.agent) wants to run \(p.server).\(p.tool)", "\(p.agent) хочет выполнить \(p.server).\(p.tool)"),
@@ -119,7 +122,7 @@ final class Store: ObservableObject {
         assign(\.online, true)
         assign(\.secrets, (try? await s) ?? secrets)
         assign(\.agents, (try? await a) ?? agents)
-        apply(pending: (try? await p) ?? pending)
+        if let list = try? await p { apply(pending: list) }
         assign(\.activity, (try? await e) ?? activity)
         assign(\.settings, (try? await set) ?? settings)
         assign(\.integrations, (try? await ints) ?? integrations)
@@ -152,18 +155,27 @@ final class Store: ObservableObject {
         act { try await API.shared.send("POST", "/api/integrations/\(name)", body: ["enabled": on]) }
     }
 
-    func decide(_ p: Pending, allow: Bool) {
-        act { try await API.shared.send("POST", "/api/approvals/\(p.id)", body: ["allow": allow]) }
-        pending.removeAll { $0.id == p.id }
+    func decide(_ id: String, allow: Bool) {
+        act { try await API.shared.send("POST", "/api/approvals/\(id)", body: ["allow": allow]) }
+        pending.removeAll { $0.id == id }
+        // Otherwise the window would report the request just decided here as gone.
+        if MainSelection.shared.approval == id { MainSelection.shared.approval = nil }
     }
 }
 
 enum Notifier {
+    static let approvalCategory = "approval"
+    static let denyAction = "deny"
     static var available: Bool { Bundle.main.bundleIdentifier != nil }
 
-    static func requestPermission() {
+    /// Registers the click handler and the Deny action. Permission is asked with the first approval request, not here.
+    static func setUp() {
         guard available else { return }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = NotificationHandler.shared
+        // No Allow action: approving must happen in the app, where the call's arguments are visible.
+        let deny = UNNotificationAction(identifier: denyAction, title: T("Deny", "Отклонить"), options: [.destructive])
+        center.setNotificationCategories([UNNotificationCategory(identifier: approvalCategory, actions: [deny], intentIdentifiers: [])])
     }
 
     static func post(title: String, body: String, id: String) {
@@ -172,6 +184,64 @@ enum Notifier {
         c.title = title
         c.body = body
         c.sound = .default
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
+        c.categoryIdentifier = approvalCategory
+        let center = UNUserNotificationCenter.current()
+        // Shows the system prompt only the first time; later calls return the saved answer.
+        center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+            guard granted else { return NSLog("Ithildin: notifications not allowed: \(String(describing: error))") }
+            center.add(UNNotificationRequest(identifier: id, content: c, trigger: nil)) { error in
+                if let error { NSLog("Ithildin: notification failed: \(error)") }
+            }
+        }
+    }
+
+    static func status() async -> UNAuthorizationStatus {
+        guard available else { return .denied }
+        return await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+    }
+
+    /// Returns why macOS refused, e.g. "Notifications are not allowed for this application" for an ad hoc signed build.
+    static func requestPermission() async -> String? {
+        guard available else { return nil }
+        do {
+            _ = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+            return nil
+        } catch {
+            NSLog("Ithildin: notification permission failed: \(error)")
+            return error.localizedDescription
+        }
+    }
+
+    /// macOS lets an app ask only once; after a refusal only System Settings can turn notifications on.
+    static func openSystemSettings() {
+        let id = Bundle.main.bundleIdentifier ?? ""
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
+
+/// Handles clicks on approval notifications; the notification ID is the approval ID.
+final class NotificationHandler: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = NotificationHandler()
+
+    // Without this macOS hides banners while the app is active, e.g. with the window open on another section.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .list, .sound])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler done: @escaping () -> Void) {
+        let id = response.notification.request.identifier
+        let action = response.actionIdentifier
+        Task { @MainActor in
+            switch action {
+            case Notifier.denyAction: Store.shared.decide(id, allow: false)
+            case UNNotificationDefaultActionIdentifier: Windows.showApproval(id)
+            default: break
+            }
+            done()
+        }
     }
 }

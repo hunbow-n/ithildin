@@ -69,7 +69,7 @@ struct ChatImportButton: View {
                     systemImage: "square.and.arrow.down")
             }
             .disabled(importing)
-            Text("Claude Code · Codex · Qwen Code · OpenCode").font(.caption).foregroundStyle(.secondary)
+            Text("Claude Code · Codex · Qwen Code · OpenCode · DeepSeek Harness").font(.caption).foregroundStyle(.secondary)
             if let result {
                 Text(result).font(.caption).foregroundStyle(warning ? Color.orange : Color.secondary)
                     .textSelection(.enabled)
@@ -112,12 +112,13 @@ func agentLabel(_ s: String) -> String {
     case "codex": return "Codex"
     case "qwen": return "Qwen"
     case "opencode": return "OpenCode"
+    case "dsh": return "DeepSeek Harness"
     default: return s
     }
 }
 
 /// The agents the archive knows, in the order the filter shows them.
-let chatAgents = ["claude", "codex", "qwen", "opencode"]
+let chatAgents = ["claude", "codex", "qwen", "opencode", "dsh"]
 
 func agentShortLabel(_ s: String) -> String {
     switch s {
@@ -125,6 +126,7 @@ func agentShortLabel(_ s: String) -> String {
     case "codex": return "Codex"
     case "qwen": return "Qwen"
     case "opencode": return "OpenCode"
+    case "dsh": return "DeepSeek"
     default: return s
     }
 }
@@ -135,6 +137,7 @@ func agentColor(_ s: String) -> Color {
     case "codex": return .teal
     case "qwen": return .purple
     case "opencode": return .indigo
+    case "dsh": return .blue
     default: return .gray
     }
 }
@@ -471,7 +474,7 @@ struct ChatsView: View {
 
     private func hitList(_ hits: [ChatHit]) -> some View {
         List {
-            Text(T("\(hits.count) results · \(String(format: "%.0f", m.searchMs)) ms", "Найдено: \(hits.count) · \(String(format: "%.0f", m.searchMs)) мс"))
+            Text(T("\(hits.count) \(enForm(hits.count, "result", "results")) · \(String(format: "%.0f", m.searchMs)) ms", "Найдено: \(hits.count) · \(String(format: "%.0f", m.searchMs)) мс"))
                 .font(.caption).foregroundStyle(.secondary)
             if hits.isEmpty {
                 Text(T("Nothing found. Try other words or a synonym.", "Ничего не нашлось. Попробуйте другие слова или синоним."))
@@ -517,7 +520,18 @@ struct ChatsView: View {
                     Text([agentLabel(d.thread.source), d.thread.model, d.thread.project, d.thread.cwd].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1).textSelection(.enabled)
                     HStack {
-                        if !d.resume.isEmpty {
+                        if d.thread.source == "dsh" && !d.resume.isEmpty {
+                            // dsh sessions continue in the app; the daemon sends no command without it.
+                            Button {
+                                // dsh://open also shows a hidden window; sent only to this app.
+                                if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.deepseek.dsh"),
+                                   let url = URL(string: "dsh://open") {
+                                    NSWorkspace.shared.open([url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+                                }
+                            } label: { Label(T("Open DeepSeek Harness", "Открыть DeepSeek Harness"), systemImage: "arrow.up.forward.app") }
+                                .buttonStyle(.borderedProminent)
+                                .help(T("Find this session in the app by its title", "Найдите сессию в приложении по названию"))
+                        } else if !d.resume.isEmpty {
                             Button {
                                 continueInTerminal(d.resume)
                             } label: { Label(T("Continue in Terminal", "Продолжить в Терминале"), systemImage: "terminal") }

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -230,6 +231,15 @@ func TestWriteToolWaitsForApproval(t *testing.T) {
 		if !allow && (!r.IsError || !strings.Contains(resultText(r), "denied")) {
 			t.Fatalf("denied call: %q", resultText(r))
 		}
+		// The app finds how a request it was linked to ended by its id.
+		var events []struct{ Kind, Outcome, Approval string }
+		e.api(t, "GET", "/api/activity?n=10", nil, &events)
+		want := map[bool]string{true: "ok", false: "denied"}[allow]
+		if !slices.ContainsFunc(events, func(ev struct{ Kind, Outcome, Approval string }) bool {
+			return ev.Kind == "approval" && ev.Approval == pending[0].ID && ev.Outcome == want
+		}) {
+			t.Errorf("no %s approval event for %s in %+v", want, pending[0].ID, events)
+		}
 	}
 }
 
@@ -441,5 +451,159 @@ func TestAwaitsKeepsBody(t *testing.T) {
 				t.Errorf("body after awaits: %q", rest)
 			}
 		}
+	}
+}
+
+func TestIssuedAgentIsTracedAndRevoked(t *testing.T) {
+	e := setup(t)
+	if code := e.api(t, "POST", "/api/servers/fake/approval", map[string]string{"mode": "writes"}, nil); code != 200 {
+		t.Fatalf("set writes: %d", code)
+	}
+	var shared, office struct {
+		Token string `json:"token"`
+	}
+	e.api(t, "POST", "/api/agents", map[string]any{"name": "claude", "scopes": []string{"*"}}, &shared)
+	e.api(t, "POST", "/api/agents", map[string]any{"name": "office", "scopes": []string{"fake", "ithil:issue_agent", "ithil:revoke_agent"}}, &office)
+	if names := toolNames(t, e.client(t, shared.Token)); slices.Contains(names, "ithil__issue_agent") || slices.Contains(names, "ithil__revoke_agent") {
+		t.Fatalf("a * token sees the token tools: %v", names)
+	}
+	sys := e.client(t, office.Token)
+	issue := func(scopes ...string) (*mcp.CallToolResult, error) {
+		return sys.CallTool(context.Background(), &mcp.CallToolParams{Name: "ithil__issue_agent", Arguments: map[string]any{"name": "e1", "scopes": scopes}})
+	}
+	if r, err := issue("*"); err != nil || !r.IsError {
+		t.Fatalf("issued wider scopes: %v %q", err, resultText(r))
+	}
+	r, err := issue("fake")
+	if err != nil || r.IsError {
+		t.Fatalf("issue: %v %q", err, resultText(r))
+	}
+	var child struct{ ID, Name, Token string }
+	if err := json.Unmarshal([]byte(resultText(r)), &child); err != nil || child.Name != "office/e1" || child.Token == "" {
+		t.Fatalf("issued %q: %v", resultText(r), err)
+	}
+
+	emp := e.client(t, child.Token)
+	done := make(chan *mcp.CallToolResult, 1)
+	go func() {
+		r, err := emp.CallTool(context.Background(), &mcp.CallToolParams{Name: "fake__send_message", Arguments: map[string]any{"q": "hi"}})
+		if err != nil {
+			t.Error(err)
+		}
+		done <- r
+	}()
+	var pending []struct{ ID, Agent string }
+	for deadline := time.Now().Add(5 * time.Second); len(pending) == 0 && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		e.api(t, "GET", "/api/approvals", nil, &pending)
+	}
+	if len(pending) != 1 || pending[0].Agent != "office/e1" {
+		t.Fatalf("pending %+v", pending)
+	}
+	r, err = sys.CallTool(context.Background(), &mcp.CallToolParams{Name: "ithil__revoke_agent", Arguments: map[string]any{"agent": "office/e1"}})
+	if err != nil || r.IsError {
+		t.Fatalf("revoke: %v %q", err, resultText(r))
+	}
+	if r := <-done; !r.IsError || !strings.Contains(resultText(r), "revoked") {
+		t.Fatalf("pending call after revocation: %q", resultText(r))
+	}
+	if e.api(t, "GET", "/api/approvals", nil, &pending); len(pending) != 0 {
+		t.Fatalf("still pending: %+v", pending)
+	}
+	req, _ := http.NewRequest("POST", e.srv.URL+"/mcp", strings.NewReader("{}"))
+	req.Header.Set("Authorization", "Bearer "+child.Token)
+	if resp, _ := http.DefaultClient.Do(req); resp.StatusCode != 401 {
+		t.Fatalf("revoked token: %d", resp.StatusCode)
+	}
+}
+
+func TestDroppedCallLeavesApprovalQueue(t *testing.T) {
+	e := setup(t)
+	if code := e.api(t, "POST", "/api/servers/fake/approval", map[string]string{"mode": "writes"}, nil); code != 200 {
+		t.Fatalf("set writes: %d", code)
+	}
+	var created struct {
+		Token string `json:"token"`
+	}
+	e.api(t, "POST", "/api/agents", map[string]any{"name": "claude"}, &created)
+	// A plain POST like curl's, without initialize: the SDK serves it with a
+	// protocol version whose tool context ignores the request's end.
+	ctx, cancel := context.WithCancel(context.Background())
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fake__send_message","arguments":{"q":"hi"}}}`
+	req, _ := http.NewRequestWithContext(ctx, "POST", e.srv.URL+"/mcp", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+created.Token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	go func() {
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	pending := func() int {
+		var p []struct{ ID string }
+		e.api(t, "GET", "/api/approvals", nil, &p)
+		return len(p)
+	}
+	for deadline := time.Now().Add(5 * time.Second); pending() == 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the call never reached the approval queue")
+		}
+	}
+	cancel()
+	for deadline := time.Now().Add(5 * time.Second); pending() != 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the dropped call still waits for approval")
+		}
+	}
+}
+
+func TestAgentSystemSeesItsAgentsApprovals(t *testing.T) {
+	e := setup(t)
+	if code := e.api(t, "POST", "/api/servers/fake/approval", map[string]string{"mode": "writes"}, nil); code != 200 {
+		t.Fatalf("set writes: %d", code)
+	}
+	var shared, office struct {
+		Token string `json:"token"`
+	}
+	e.api(t, "POST", "/api/agents", map[string]any{"name": "claude", "scopes": []string{"*"}}, &shared)
+	e.api(t, "POST", "/api/agents", map[string]any{"name": "office", "scopes": []string{"fake", "ithil:issue_agent", "ithil:agent_approvals"}}, &office)
+	other := e.client(t, shared.Token)
+	if slices.Contains(toolNames(t, other), "ithil__agent_approvals") {
+		t.Fatal("a * token sees ithil__agent_approvals")
+	}
+	sys := e.client(t, office.Token)
+	r, err := sys.CallTool(context.Background(), &mcp.CallToolParams{Name: "ithil__issue_agent", Arguments: map[string]any{"name": "e1", "scopes": []string{"fake"}}})
+	if err != nil || r.IsError {
+		t.Fatalf("issue: %v %q", err, resultText(r))
+	}
+	var child struct{ Token string }
+	_ = json.Unmarshal([]byte(resultText(r)), &child)
+
+	send := func(s *mcp.ClientSession) {
+		go func() {
+			_, _ = s.CallTool(context.Background(), &mcp.CallToolParams{Name: "fake__send_message", Arguments: map[string]any{"q": "hi"}})
+		}()
+	}
+	send(e.client(t, child.Token))
+	send(other)
+	var pending []struct{ ID string }
+	for deadline := time.Now().Add(5 * time.Second); len(pending) < 2 && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		e.api(t, "GET", "/api/approvals", nil, &pending)
+	}
+	if len(pending) != 2 {
+		t.Fatalf("pending %+v", pending)
+	}
+	r, err = sys.CallTool(context.Background(), &mcp.CallToolParams{Name: "ithil__agent_approvals"})
+	if err != nil || r.IsError {
+		t.Fatalf("agent_approvals: %v %q", err, resultText(r))
+	}
+	var seen []struct{ Agent, Server, Tool, Args string }
+	if err := json.Unmarshal([]byte(resultText(r)), &seen); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 1 || seen[0].Agent != "office/e1" || seen[0].Tool != "send_message" || !strings.Contains(seen[0].Args, "hi") {
+		t.Fatalf("seen %+v", seen)
+	}
+	for _, p := range pending {
+		e.api(t, "POST", "/api/approvals/"+p.ID, map[string]bool{"allow": false}, nil)
 	}
 }

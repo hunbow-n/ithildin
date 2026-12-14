@@ -30,21 +30,22 @@ MCP servers
   ithil server add-http NAME URL [--header K=ref:secret]...
   ithil server confirm|enable|disable|reconnect|rm NAME
   ithil server approval NAME none|writes|all   when to ask (default none)
-  ithil import claude|opencode [--apply]  move MCP servers and their keys from Claude Code or OpenCode
+  ithil import claude|opencode|dsh [--apply]  move MCP servers and their keys from Claude Code, OpenCode or DeepSeek Harness
 
 Agents
   ithil agent ls
   ithil agent add NAME [--scopes a,b] [--ttl 720h]   prints the token once
+  ithil agent add NAME --save PATH [--force]   saves it to a 600 file instead
   ithil agent revoke NAME|ID
   ithil agents                        which agents work through Ithildin
-  ithil connect claude|codex|qwen|opencode|cursor      MCP, masking and archive for that agent
-  ithil disconnect claude|codex|qwen|opencode|cursor
+  ithil connect claude|codex|qwen|opencode|dsh|cursor      MCP, masking and archive for that agent
+  ithil disconnect claude|codex|qwen|opencode|dsh|cursor
   ithil claude add NAME EMAIL CONFIG | list | use NAME [--reinstall] [-- ARGS...]
   ithil claude reinstall | restore [NAME]
   ithil claude copy-config FROM TO    copy rules and memory (FROM: an account or legacy)
   ithil run [--] COMMAND [ARGS...]    run an agent with masked model traffic
 
-Chat archive (Claude Code, Codex, Qwen, OpenCode)
+Chat archive (Claude Code, Codex, Qwen, OpenCode, DeepSeek Harness)
   ithil chats search QUERY | show ID | projects | sync | status
 
 Other

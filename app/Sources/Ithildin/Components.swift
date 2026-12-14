@@ -93,6 +93,7 @@ struct EmptyHint: View {
 /// Approve / deny row, used in the menu and the window.
 struct ApprovalRow: View {
     @EnvironmentObject var store: Store
+    @ObservedObject var selection = MainSelection.shared
     var p: Pending
     var compact = false
 
@@ -112,14 +113,17 @@ struct ApprovalRow: View {
             HStack {
                 Spacer()
                 // No keyboard shortcuts: a decision on a call must be a deliberate click, never a stray Return or Esc.
-                Button(T("Deny", "Отклонить")) { store.decide(p, allow: false) }
-                Button(T("Allow", "Разрешить")) { store.decide(p, allow: true) }
+                Button(T("Deny", "Отклонить")) { store.decide(p.id, allow: false) }
+                Button(T("Allow", "Разрешить")) { store.decide(p.id, allow: true) }
                     .buttonStyle(.borderedProminent)
             }
             .controlSize(compact ? .small : .regular)
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.08)))
+        // The request opened from a notification.
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.orange, lineWidth: selection.approval == p.id ? 2 : 0))
+        .id(p.id)
     }
 }
 

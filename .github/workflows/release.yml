@@ -5,7 +5,7 @@ name: Build and release Ithildin
 # same checks run locally before a PR (AGENTS.md). Running it by hand on a
 # branch builds without releasing, for changes to the build or this workflow.
 # A push to main with feat, fix, perf or breaking commits is a release: a tag, a
-# GitHub release (the repository is private) and the DMG on the website server,
+# GitHub release and the DMG on the website server,
 # where https://ithildin.ru/download/Ithildin.dmg serves it. The commits decide
 # how far the version moves: fix/perf → patch, feat → minor, breaking → minor
 # on 0.x, major from 1.0.0. Other commits only build.
@@ -49,8 +49,7 @@ jobs:
           persist-credentials: false
           fetch-depth: ${{ github.event_name != 'pull_request' && '0' || '1' }}
 
-      # Pin to a commit SHA once verified, like the other actions here.
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: go.mod
 
@@ -154,6 +153,11 @@ jobs:
           echo "ITHIL_SIGN_CERT_SHA1=$sha1" >> "$GITHUB_ENV"
           echo "ITHIL_SIGN_IDENTITY=$sha1" >> "$GITHUB_ENV"
 
+      # Fails the build on a known vulnerability in the code paths used,
+      # including the standard library of the toolchain above.
+      - name: Vulnerability check
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
       - name: Go tests
         run: go test ./...
 
@@ -220,7 +224,7 @@ jobs:
           gh release create "$RELEASE_TAG" Ithildin.dmg SHA256SUMS.txt --target "$GITHUB_SHA" \
             --title "Ithildin ${RELEASE_TAG#v}" --notes-file release-notes.md --latest
 
-      # The repository is private, so the public download is served by the website.
+      # The website serves the stable download link users get.
       # The key can only run ithildin-receive on the server (tools/deploy/): it takes
       # the tar, checks SHA256SUMS.txt and swaps the files in /srv/ithildin-releases.
       # Set up once with tools/setup-release-deploy.sh.

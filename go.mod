@@ -2,6 +2,9 @@ module github.com/hunbow-n/ithildin
 
 go 1.26.0
 
+// CI installs this exact toolchain (setup-go reads it); keep it on the latest patch.
+toolchain go1.27.5
+
 require (
 	github.com/google/jsonschema-go v0.4.4
 	github.com/klauspost/compress v1.20.5
@@ -10,6 +13,7 @@ require (
 	github.com/ncruces/go-sqlite3 v0.39.0
 	github.com/petar-dambovaliev/aho-corasick v0.0.0-20250424160509-463d218d4745
 	github.com/tailscale/hujson v0.0.0-20261208193648-91791f591629
+	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/crypto v0.61.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.49.0

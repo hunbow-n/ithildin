@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -74,11 +75,78 @@ func TestAgentTokens(t *testing.T) {
 	}
 	_, old, _ := s.AddAgent("old", nil, -time.Hour)
 	_ = old
-	if err := s.RevokeAgent("claude"); err != nil {
+	if _, err := s.RevokeAgent("claude", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Authenticate(tok); err == nil {
 		t.Fatal("revoked token accepted")
+	}
+}
+
+func TestChildTokensNarrowAndGoWithTheirParent(t *testing.T) {
+	s, _ := open(t)
+	p, _, err := s.AddAgent("office", []string{"sentry", "telegram:get_updates", "ithil:issue_agent"}, 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range [][]string{nil, {"*"}, {"telegram"}, {"telegram:*"}, {"telegram:send_message"}, {"ithil"}, {"ithil:revoke_agent"}, {""}, {":x"}} {
+		if _, _, err := s.AddChild(p.ID, "x", bad, 0); err == nil {
+			t.Errorf("scopes %q issued under %q", bad, p.Scopes)
+		}
+	}
+	if _, _, err := s.AddChild(p.ID, "x", []string{"sentry"}, 3*time.Hour); err == nil {
+		t.Error("child outlives its parent")
+	}
+	if _, _, err := s.AddChild(p.ID, "a/b", []string{"sentry"}, 0); err == nil {
+		t.Error("suffix with a slash")
+	}
+	c, tok, err := s.AddChild(p.ID, "e1", []string{"sentry:search", "telegram:get_updates", "ithil:issue_agent"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Name != "office/e1" || c.Parent != p.ID || !c.Expires.Equal(p.Expires) {
+		t.Fatalf("child %+v", c)
+	}
+	if a, err := s.Authenticate(tok); err != nil || a.ID != c.ID {
+		t.Fatalf("child auth: %v", err)
+	}
+	if _, _, err := s.AddChild(p.ID, "e1", []string{"sentry"}, 0); err == nil {
+		t.Error("duplicate child name")
+	}
+	g, gtok, err := s.AddChild(c.ID, "g", []string{"sentry:search"}, time.Hour)
+	if err != nil || g.Name != "office/e1/g" {
+		t.Fatalf("grandchild %+v: %v", g, err)
+	}
+	sib, _, _ := s.AddChild(p.ID, "e2", []string{"sentry"}, 0)
+	if _, err := s.RevokeAgent(sib.ID, c.ID); err == nil {
+		t.Error("revoked a sibling, not a descendant")
+	}
+	if _, err := s.RevokeAgent(p.ID, c.ID); err == nil {
+		t.Error("revoked its own parent")
+	}
+	gone, err := s.RevokeAgent("office/e1", p.ID)
+	if err != nil || len(gone) != 2 || !slices.Contains(gone, c.ID) || !slices.Contains(gone, g.ID) {
+		t.Fatalf("revoke: %v %v", gone, err)
+	}
+	if _, err := s.Authenticate(gtok); err == nil || s.Active(g.ID) {
+		t.Error("grandchild outlived the revoked child")
+	}
+	if !s.Active(p.ID) || !s.Active(sib.ID) {
+		t.Error("revoke took the parent or a sibling")
+	}
+}
+
+func TestExplicitToolsNeedTheirExactScope(t *testing.T) {
+	for _, scopes := range [][]string{{"*"}, {"ithil"}, {"ithil:*"}} {
+		if (Agent{Scopes: scopes}).Allows("ithil", "issue_agent") {
+			t.Errorf("%q reaches ithil:issue_agent", scopes)
+		}
+	}
+	if a := (Agent{Scopes: []string{"ithil:issue_agent"}}); !a.Allows("ithil", "issue_agent") || a.Allows("ithil", "revoke_agent") {
+		t.Error("exact scope")
+	}
+	if !(Agent{Scopes: []string{"*"}}).Allows("ithil", "status") {
+		t.Error("* lost ordinary tools")
 	}
 }
 

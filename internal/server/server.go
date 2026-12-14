@@ -16,10 +16,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/hunbow-n/ithildin/internal/builtin"
 	"github.com/hunbow-n/ithildin/internal/chats"
@@ -50,8 +54,10 @@ type Daemon struct {
 	start        time.Time
 
 	claudeIntegrationMu sync.Mutex
+	instructionsMu      sync.Mutex
 	saveMu              sync.Mutex
 	saveTimer           *time.Timer
+	watch               sessionWatch
 }
 
 // Info is written to daemon.json so the CLI and the app can find the
@@ -114,7 +120,10 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 	d.table.OnChange = d.scheduleSave
 	d.rebuildMasker()
 	d.Hub = hub.New(store, audit, d.Tunlock, logDir)
-	d.Hub.AddBuiltin(&builtin.Ithil{Hub: d.Hub, Status: func() any { return d.boxStatus() }})
+	d.Hub.Redact = d.redactSecrets
+	d.Hub.Instructions = d.mcpInstructions
+	d.Hub.AddBuiltin(&builtin.Ithil{Hub: d.Hub, Status: func() any { return d.boxStatus() },
+		Instructions: d.instructionsForAgents, ProposeInstructions: d.proposeInstructions, AgentApprovals: d.agentApprovals})
 	d.Hub.AddBuiltin(&builtin.Telegram{Store: store})
 	if os.Getenv("ITHIL_CHATS") != "0" {
 		cs, err := chats.Open(filepath.Join(dir, "chats.ith"), store.DeriveKey("chats"))
@@ -162,11 +171,69 @@ func (d *Daemon) rebuildMasker() {
 	m := mask.New(d.table, opts)
 	for _, v := range d.Store.SecretValues() {
 		if len(v) >= 6 {
-			m.Register(mask.Secret, v)
+			for _, f := range jsonForms(v) {
+				m.Register(mask.Secret, f)
+			}
 		}
 	}
 	d.masker.Store(m)
 	d.secretMasker.Store(mask.New(d.table, mask.Options{Types: map[mask.Type]bool{mask.Secret: true}}))
+}
+
+// jsonForms returns v and the forms it takes inside a JSON string literal
+// (raw call arguments): escaped as JavaScript does, as Go does (it also
+// escapes <, > and &), with every non-ASCII character as \uXXXX as Python
+// does, and each of these escaped once more for JSON carried as a string
+// inside JSON. A placeholder stands for the exact text it replaced, so
+// restoring an escaped form keeps the JSON valid.
+func jsonForms(v string) []string {
+	goEsc, _ := json.Marshal(v)
+	js := jsEscape(v)
+	once := []string{js, string(goEsc[1 : len(goEsc)-1]), asciiEscape(js)}
+	forms := []string{v}
+	for _, f := range append(once, jsEscape(once[0]), jsEscape(once[1]), jsEscape(once[2])) {
+		if !slices.Contains(forms, f) {
+			forms = append(forms, f)
+		}
+	}
+	return forms
+}
+
+// jsEscape escapes s as JSON.stringify does: Go's encoder without HTML
+// escaping, but with U+2028 and U+2029 left as they are.
+func jsEscape(s string) string {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(s)
+	out := strings.TrimSuffix(b.String(), "\n")
+	return strings.NewReplacer(`\u2028`, "\u2028", `\u2029`, "\u2029").Replace(out[1 : len(out)-1])
+}
+
+// asciiEscape writes every non-ASCII character of an escaped string as
+// \uxxxx, with surrogate pairs above U+FFFF, as Python's json.dumps does.
+func asciiEscape(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			b.WriteRune(r)
+			continue
+		}
+		for _, u := range utf16.Encode([]rune{r}) {
+			fmt.Fprintf(&b, `\u%04x`, u)
+		}
+	}
+	return b.String()
+}
+
+// maskText masks secrets and personal data, as the proxy does for the model.
+func (d *Daemon) maskText(s string) string {
+	m := d.masker.Load()
+	if m == nil {
+		return s
+	}
+	out, _ := m.Mask(s)
+	return out
 }
 
 // redactSecrets replaces secrets (key formats and vault values) with
@@ -254,6 +321,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	go d.keepIntegrations(ctx)
 	srv := &http.Server{Handler: d.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	srv.RegisterOnShutdown(d.stopEvents) // Shutdown waits for open streams otherwise
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -338,9 +406,10 @@ func (d *Daemon) Handler() http.Handler {
 			a, _ := r.Context().Value(ctxKey{}).(vault.Agent)
 			d.Hub.Settle(r.Context(), a, tool, 15*time.Second)
 		}
-		mcpHandler.ServeHTTP(w, r)
+		mcpHandler.ServeHTTP(w, r.WithContext(hub.WithRequestDone(r.Context(), r.Context().Done())))
 	})
 	mux.Handle("/mcp", d.agentAuth(settled))
+	mux.Handle("GET /events", d.agentAuth(http.HandlerFunc(d.events)))
 	mux.HandleFunc("/anthropic/{token}/", func(w http.ResponseWriter, r *http.Request) {
 		a, err := d.Store.Authenticate(r.PathValue("token"))
 		if err != nil || !(a.Allows("proxy", "") || a.Allows("*", "")) {
@@ -394,30 +463,91 @@ func (d *Daemon) syncChats(ctx context.Context) {
 // sessions lists running agent sessions and marks those whose tool call
 // waits in the approval queue.
 func (d *Daemon) sessions(ctx context.Context) []chats.Session {
-	ss := markApprovals(d.Live.Sessions(ctx), d.Hub.Approvals.List())
+	ss := markApprovals(d.Live.Sessions(ctx), d.Hub.Approvals.List(), d.Hub.Approvals.Timeout, d.Hub.Approvals.Bind)
+	for _, s := range ss {
+		if s.Ask != nil {
+			// Full masking: chats__active can reach a model without the masking proxy.
+			s.Ask.Args = shorten(d.maskText(s.Ask.Args), argsPreview)
+		}
+	}
 	chats.SortSessions(ss)
 	return ss
 }
 
-// markApprovals matches a session's running tool by its agent-facing name:
-// MCP calls carry no session id, but the agent names the tool
-// mcp__<ithildin alias>__<server>__<tool>.
-func markApprovals(ss []chats.Session, pending []hub.Pending) []chats.Session {
-	used := map[string]bool{}
-	for i := range ss {
-		s := &ss[i]
-		if s.Activity != chats.ActTool {
-			continue
-		}
-		for _, p := range pending {
-			if !used[p.ID] && strings.HasSuffix(s.Tool, "__"+hub.ToolName(p.Server, p.Tool)) {
-				used[p.ID] = true
-				s.State, s.Activity, s.Approval = "waiting", chats.ActApproval, p.ID
-				break
+// markApprovals finds the session of each pending call and remembers it with
+// bind, so the mark stays when the session moves on (Claude Code sends a long
+// MCP call to the background). A Claude call carries the transcript's
+// tool_use id, found in the session's transcript. Other calls carry no
+// session id, so they fall back to the running tool's agent-facing name
+// mcp__<ithildin alias>__<server>__<tool>. The request's arguments leave
+// shortened; the hub masked their secrets when it queued the call.
+func markApprovals(ss []chats.Session, pending []hub.Pending, timeout time.Duration, bind func(id, session string)) []chats.Session {
+	key := func(s chats.Session) string { return s.Source + ":" + s.ID }
+	marked := map[int]bool{}
+	find := func(p hub.Pending) int {
+		for i, s := range ss {
+			switch {
+			case p.Session != "":
+				if key(s) == p.Session {
+					return i
+				}
+			case p.ToolUse != "":
+				if s.HasToolUse(p.ToolUse) {
+					return i
+				}
+			case !marked[i] && s.Activity == chats.ActTool && strings.HasSuffix(s.Tool, "__"+hub.ToolName(p.Server, p.Tool)):
+				return i
 			}
 		}
+		return -1
+	}
+	// Known sessions first, so a name guess cannot take their place.
+	sort.SliceStable(pending, func(i, j int) bool { return pending[i].Session != "" && pending[j].Session == "" })
+	for _, p := range pending {
+		i := find(p)
+		if i < 0 {
+			continue
+		}
+		if p.Session == "" {
+			bind(p.ID, key(ss[i]))
+		}
+		if marked[i] {
+			continue // one card shows one request; the session's next one shows after it
+		}
+		marked[i] = true
+		s := &ss[i]
+		s.State, s.Activity, s.Approval, s.StateSince = "waiting", chats.ActApproval, p.ID, p.Created
+		s.WaitingFor, s.Ask = "", nil
+		s.Request = &chats.PendingApproval{ID: p.ID, Agent: p.Agent, Server: p.Server, Tool: p.Tool,
+			Args: shorten(p.Args, argsPreview), Created: p.Created, Expires: p.Created.Add(timeout), OpenURL: "ithildin://approval/" + p.ID}
 	}
 	return ss
+}
+
+const argsPreview = 500 // runes of arguments in a session's approval request
+
+// agentApprovals is ithil__agent_approvals: the pending calls of a and the
+// tokens it issued, for an agent system to show where its agents wait.
+func (d *Daemon) agentApprovals(a vault.Agent) any {
+	out := []chats.PendingApproval{}
+	for _, p := range d.Hub.Approvals.List() {
+		if !d.Store.Descends(p.AgentID(), a.ID) {
+			continue
+		}
+		// Full masking: the list can reach a model, as chats__active does.
+		out = append(out, chats.PendingApproval{ID: p.ID, Agent: p.Agent, Server: p.Server, Tool: p.Tool,
+			Args: shorten(d.maskText(p.Args), argsPreview), Created: p.Created,
+			Expires: p.Created.Add(d.Hub.Approvals.Timeout), OpenURL: "ithildin://approval/" + p.ID})
+	}
+	return out
+}
+
+// shorten cuts s to n runes.
+func shorten(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return s
 }
 
 func (d *Daemon) chatStatus() map[string]any {

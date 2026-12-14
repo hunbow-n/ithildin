@@ -61,7 +61,8 @@ type Agent struct {
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
 	TokenHash string    `json:"token_hash"`
-	Scopes    []string  `json:"scopes"` // "*", "server", "server:tool"
+	Scopes    []string  `json:"scopes"`           // "*", "server", "server:tool"
+	Parent    string    `json:"parent,omitempty"` // ID of the agent that issued this one
 	Created   time.Time `json:"created"`
 	Expires   time.Time `json:"expires,omitempty"`
 	LastUsed  time.Time `json:"last_used,omitempty"`
@@ -81,6 +82,12 @@ type Settings struct {
 	// Integrations: agents the user turned on; each gets MCP, masking
 	// (where the agent allows it) and the chat archive.
 	Integrations map[string]bool `json:"integrations,omitempty"`
+	// Instructions: agents that get the shared instructions (claude means
+	// every Claude account).
+	Instructions map[string]bool `json:"instructions,omitempty"`
+	// InstructionsMCP: the shared instructions also go to every agent
+	// connected to the MCP endpoint. Nil means off.
+	InstructionsMCP *bool `json:"instructions_mcp,omitempty"`
 	// Fallback: what agents with masking do while Ithildin is down.
 	// "block" (default): model calls fail until it is back. "direct":
 	// masking is switched off on shutdown and back on at start.

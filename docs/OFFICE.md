@@ -1,0 +1,231 @@
+# Engine for agent systems
+
+Goal: Ithildin is the engine that agent systems build on, not one of those
+systems. An agent system (an "office" of agents, an orchestrator with
+workers, a script) gets identities, approvals and sessions from Ithildin and
+keeps its own domain: who its agents are, their tasks, roles and workflow.
+The first client is the agent office `hunbow-n/aiant-agetns-office`. Decided
+in #73 for the epic #72 and narrowed in #72 to the engine; measurements are
+in #73, taken on the earlier `agents_office`.
+
+## Boundary
+
+A feature belongs in Ithildin when it needs at least one of:
+
+- the vault: issuing, holding or revoking identities and keys;
+- the approval queue and the rules that decide or ask;
+- knowledge of the machine: agent engines, Claude profiles, Tunlock, live
+  sessions and their archive;
+
+and it is useful to any agent system unchanged. Domain words (employee,
+department, role, head, review, vacancy) never appear in Ithildin's API,
+storage or log.
+
+| Ithildin (engine) | Agent system (for example, an office) |
+| --- | --- |
+| Agent identities: delegated tokens, narrowing, revocation | Its agents and roles; which identity is which agent or run |
+| Caller identity passed to the system's own MCP server | The system's own tools and their role checks |
+| Sessions: start, resume, stop, send input, on each engine | Task queue, routing, retries, results |
+| Approval rules on what an action grants (deny / ask / allow), limits on sessions | Workflow: delegation, review rounds, escalation |
+| Engine permission prompts through the approval queue | Messages between its agents, their memory and limits |
+| Activity log and events with the acting identity | Its UI, history, telemetry, schedule |
+
+A system that must work while its UI is closed runs its logic in a headless
+backend. One way is to register it in Ithildin as an agent system server
+(below): Ithildin keeps it running with the daemon. A change to the system's
+workflow needs a release of the system, never an Ithildin release.
+
+Rejected: the office domain in the daemon (#73's first answer). Every
+workflow change would ship as an Ithildin release with a DMG, and a product
+for every user would carry one personal application's logic. Its two
+reasons are met otherwise: autonomy by the system server, role checks by
+caller identity.
+
+## Security boundary
+
+Rules and tokens stop only what cannot reach the daemon in another way. What
+protects against which agent:
+
+| Agent can | Example | Token and rules |
+| --- | --- | --- |
+| Only MCP | ACP agent whose every command asks; Kimi web | Real boundary |
+| Shell without network to loopback | Codex `workspace-write` with network off; Kimi under `sandbox-exec` | Real boundary: the shell cannot reach `127.0.0.1` (Codex) or read Ithildin files (Kimi) |
+| Shell with network as the user | Claude Code in any mode, Codex with network or full access | Protection from mistakes and runaway growth only. It can read `admin.token`, any agent's token (process environment is readable by the same user) and call the admin API (#65) |
+
+So agent tokens are identity for the log, routing and limits, not secrecy.
+Rights checks still apply to everyone, because for the first two rows they
+are the only barrier. README and README.ru describe the same boundary.
+
+## Identity
+
+### Delegated tokens
+
+An agent token may issue child tokens. A child:
+
+- is named `<parent name>/<suffix>` (for example `office/e7`), so no system
+  can show its agents in the log as `claude` or another integration;
+  child names are unique; the suffix is ASCII (`ValidName`), display names
+  stay with the system;
+- has scopes covered by the parent's and an expiry no later than the
+  parent's. This is an invariant of issuing, not a rule that can be relaxed;
+- records its parent. Revoking a token revokes its descendants and denies
+  their pending approvals, so a call approved after revocation never runs.
+
+The tools that issue and revoke tokens, `ithil__issue_agent` and
+`ithil__revoke_agent` (own descendants only), return tokens to the caller,
+so a model must not hold them: they need the explicit scopes
+`ithil:issue_agent` and `ithil:revoke_agent`, which `*` and `ithil` do not
+reach. Grant them to an agent system's backend, not to an agent session. The
+owner keeps issuing top-level tokens through the app and `ithil agent add`.
+
+`ithil__agent_approvals` (explicit scope `ithil:agent_approvals`) lists the
+calls of the caller's token and its descendants that wait for approval,
+masked as in `chats__active`. It is read-only: a system shows which of its
+agents waits, the owner decides in Ithildin. `GET /events` sends the same
+list as `approvals` events whenever it changes, without polling the tool. Short runs (`codex exec`,
+`qwen -p`) do not always map to a live session, so this list does not
+depend on sessions.
+
+The shared integration tokens (`claude`, `codex`, …) have `*` and so get
+neither the explicit tools nor the tools of agent system servers.
+
+### Agent system servers
+
+An MCP server can be marked as an agent system server. Only stdio servers
+qualify: a pipe from Ithildin is the only channel the agents cannot call
+directly. Such a server:
+
+- receives the caller's identity on every call in `_meta["ithildin/agent"]`
+  (agent id and name), set by Ithildin. Clients' `_meta` is not forwarded to
+  upstream servers (Ithildin builds the call anew), so an agent cannot forge
+  it. Other servers get no identity: agent names are not sent to remote
+  services;
+- is not reached by `*`: only tokens with its name in their scopes see its
+  tools, typically the system's own agents;
+- gets its own agent token in its environment, reissued at each start of the
+  process under a stable agent id. Its scopes are the ceiling of every
+  identity the system creates.
+
+The system maps identities to its own entities (an agent id to one of its
+agents or runs) and checks roles from the identity, never from arguments.
+
+### How a session gets its token
+
+The token never goes into argv, logs or chat. Per engine:
+
+| Engine | How | Status |
+| --- | --- | --- |
+| Claude Code | `--mcp-config` with a server named `ithildin` and header `Authorization: Bearer ${ITHIL_AGENT_TOKEN}`, the variable in the child's environment. The dynamic server replaces the user's `ithildin`, other user servers stay | Verified on 2.1.323 for `-p` and `--bg`. `--bg --resume` without the flag falls back to the shared `claude` token, so every resume passes it again. Claude sends no session id to MCP servers (verified), so the session is bound to the token when it is started |
+| Qwen, OpenCode, DeepSeek Harness (ACP) | `mcpServers` with type `http` and headers in `session/new` and `session/load`/`resume`, over the stdio pipe | All three report `mcpCapabilities.http`. Whether the agent's own `ithildin` entry also loads is checked per engine in #76 |
+| Codex | `-c mcp_servers.ithildin.url=…` and `bearer_token_env_var` | To verify in #76. MCP calls come from the Codex process, so they work under `workspace-write` with network off (verified on 0.175) |
+| Kimi | Sandbox profile must allow `localhost:<port>`; config inside the sandbox home | Today the profile allows only ports 80 and 443, so Kimi cannot reach Ithildin. Its data goes to Moonshot: its token gets the system's tools only, never `chats` |
+
+Until Ithildin starts sessions (#76), a system that starts them itself issues
+a child token and passes it the same way.
+
+## Sessions
+
+A builtin server `sessions` starts, resumes and stops agent sessions and
+sends input to them; `chats__active` and the event stream stay the read
+side. Its tools are explicit scopes, which `*` does not reach. Rules:
+
+- A session started through `sessions` runs under a child token that
+  Ithildin issues and keeps encrypted in the vault; the caller gets the
+  agent id, never the token. Every resume passes the token again.
+- A caller may act `for_agent`: an agent it issued, directly or deeper. Then
+  the rules treat that agent as the initiator and its scopes as the ceiling,
+  so an agent that asks its system for a new session gets no more than that
+  agent has.
+- A caller controls only sessions it or its descendants started; acting
+  `for_agent`, only sessions of that agent's subtree. The owner's own
+  sessions are not reachable through `sessions`.
+- Ithildin records each started session (engine, engine session id, agent,
+  parameters) so a daemon restart keeps them; `chats__active` and session
+  events show the agent.
+- Claude Code starts through the Claude profile and Tunlock wrapper when they
+  are set, directly otherwise (`ClaudeProfile.Direct()`).
+- ACP and Codex turns are children of the daemon over stdio: a daemon restart
+  breaks a running turn, which the caller sees as failed. Claude `--bg`
+  sessions survive it.
+
+Input sent to a session is typed as the user. Ithildin does not know who the
+text comes from, so the system decides what may use that channel (below).
+
+## Rules
+
+The decision depends on what the action grants, never on the tool name or on
+a "confirmed" argument from the model. Rules are checked deny → ask → allow;
+the first match decides. No decision before the approval timeout denies.
+
+Capability of a session, the highest of its parameters:
+
+| Level | Parameters |
+| --- | --- |
+| 1 | No shell, or every command asks the owner |
+| 2 | Shell in a sandbox without loopback network |
+| 3 | Shell with network as the user (Claude `default`, `acceptEdits`, `auto`, `plan`; Codex with network) |
+| 4 | No checks: Claude `bypassPermissions`, Codex `danger-full-access` with `approval_policy=never`, ACP auto-approve |
+
+Default table:
+
+| Action | Initiated by the calling token | Initiated by an agent (`for_agent`) |
+| --- | --- | --- |
+| Read sessions | allow | allow |
+| Issue a child token | allow (narrowed) | allow (narrowed) |
+| Send input, stop | allow | allow |
+| Resume with the same parameters | allow | allow |
+| New session, level ≤ 3, folder inside roots | ask | ask |
+| Widen mode, folder, engine level or scopes on resume | ask | deny |
+| Level 4 | ask | deny |
+| Folder outside the allowed roots | deny | deny |
+
+Scopes wider than the initiator's are refused by issuing itself. An agent
+as the initiator gets no level above that of its own session; for a token
+without a session the ceiling is level 4, which asks.
+
+A call with a system's token does not prove the owner is present: any
+process that can read that token can make it. So new sessions ask even
+then, until #86 proves presence.
+
+Default limits: 5 new sessions per hour and 10 running sessions per
+top-level token, with its descendants counted. Going over rejects the action
+and logs it.
+
+## Engine permission prompts
+
+Engine prompts guard shell commands and edits, which matters more than MCP
+approvals. For sessions Ithildin starts they go to the Ithildin approval
+queue with the session bound, masked arguments and the same decision paths
+as other approvals:
+
+- Claude Code: a `PermissionRequest` hook (passed with `--settings`) asks the
+  daemon and returns `allow` or `deny`. It gets `session_id`, `tool_name`,
+  `tool_input`. `AskUserQuestion` is an owner question, answered with
+  `updatedInput`, not an approval.
+- ACP `session/request_permission` and Codex app-server approvals arrive at
+  the daemon, which owns those processes.
+
+Pressing keys in `claude attach` (as `agents_office` did) is not an approval
+channel: Ithildin never answers prompts on its own, and no client answers
+them without a decision in the approval queue.
+
+## What an agent system keeps
+
+The system owns its model and storage. Rules from #73 that apply to any
+system:
+
+- An agent's identity is stable while its sessions change (a copy on
+  `--resume` of a running session, a new file after `/clear`, a new engine);
+  the system maps its agents or runs to agent ids and to the sessions
+  Ithildin reports. A system that starts short runs gives each run its own
+  child token and revokes it when the run ends.
+- Agent text is data, not the owner's voice: session input carries only tasks
+  the owner created; messages from other agents arrive as a tool result with
+  the sender marked; tasks one agent assigns another state their origin;
+  shared memory written by agents is inserted fenced and attributed.
+- Task states, if the system needs them, follow A2A (`submitted`, `working`,
+  `input-required`, `auth-required`, `completed`, `failed`, `canceled`,
+  `rejected`).
+
+Without Ithildin the system either works on its own as before or shows that
+Ithildin is not running and how to start it.

@@ -297,7 +297,7 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 		writeJSON(w, 200, map[string]any{"agent": a, "token": tok})
 	})
 	h("DELETE /api/agents/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if err := d.Store.RevokeAgent(r.PathValue("id")); err != nil {
+		if err := d.Hub.RevokeAgent(r.PathValue("id"), ""); err != nil {
 			fail(w, 404, err)
 			return
 		}
@@ -328,7 +328,7 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			return
 		}
 		if !d.Hub.Approvals.Decide(r.PathValue("id"), in.Allow) {
-			fail(w, 404, fmt.Errorf("no pending call %q", r.PathValue("id")))
+			fail(w, 404, fmt.Errorf("no pending call %q: already decided or expired", r.PathValue("id")))
 			return
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
@@ -372,6 +372,12 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			if s.Integrations == nil {
 				s.Integrations = st.Settings.Integrations
 			}
+			if s.Instructions == nil {
+				s.Instructions = st.Settings.Instructions
+			}
+			if s.InstructionsMCP == nil {
+				s.InstructionsMCP = st.Settings.InstructionsMCP
+			}
 			if s.ClaudeStatusLine == nil {
 				s.ClaudeStatusLine = st.Settings.ClaudeStatusLine
 			}
@@ -409,6 +415,7 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 	})
 
 	d.registerClaudeProfiles(h)
+	d.registerInstructions(h)
 
 	// Chat archive.
 	chatsOn := func(w http.ResponseWriter) bool {

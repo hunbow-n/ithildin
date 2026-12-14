@@ -18,6 +18,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hunbow-n/ithildin/internal/vault"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -87,6 +88,11 @@ type Hub struct {
 	Audit     *Audit
 	Gate      Gate
 	LogDir    string
+	// Redact masks secrets in approval previews; nil leaves them as they are.
+	Redact func(string) string
+	// Instructions adds text for one agent to the server instructions
+	// (the user's shared rules); nil adds nothing.
+	Instructions func(vault.Agent) string
 
 	mu       sync.RWMutex
 	ups      map[string]*Upstream
@@ -511,6 +517,10 @@ func usesServer(agent vault.Agent, server string) bool {
 
 // ServerFor builds the MCP server an agent sees.
 func (h *Hub) ServerFor(agent vault.Agent) *mcp.Server {
+	extra := ""
+	if h.Instructions != nil {
+		extra = h.Instructions(agent)
+	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "ithildin", Title: "Ithildin", Version: Version}, &mcp.ServerOptions{
 		Instructions: "Ithildin: one endpoint for the user's integrations. Tool names are <server>__<tool>. " +
 			"Secrets are injected by Ithildin; never ask the user for keys or tokens. " +
@@ -519,7 +529,7 @@ func (h *Hub) ServerFor(agent vault.Agent) *mcp.Server {
 			"The user's past conversations with every agent are archived: before starting a task that the user may have done before " +
 			"(a report, a setup, a document, a recurring chore), call chats__search with the task in the user's words plus 2-4 variants, " +
 			"read the best match with chats__get_thread, and follow how it was done then (sources, format, where the result was put). " +
-			"Tell the user which past chat you used. Also search when the user refers to something discussed earlier.",
+			"Tell the user which past chat you used. Also search when the user refers to something discussed earlier." + extra,
 	})
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -533,7 +543,7 @@ func (h *Hub) ServerFor(agent vault.Agent) *mcp.Server {
 			orig := t.Name
 			tool.Name = ToolName(b.Name(), t.Name)
 			srv.AddTool(&tool, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				return h.callBuiltin(ctx, agent, b, orig, req.Params.Arguments)
+				return h.callBuiltin(ctx, agent, b, orig, req.Params.Arguments, toolUseID(req))
 			})
 		}
 	}
@@ -553,38 +563,90 @@ func (h *Hub) ServerFor(agent vault.Agent) *mcp.Server {
 				tool.Description = "[" + cfg.Name + "] " + tool.Description
 			}
 			srv.AddTool(&tool, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				return h.callUpstream(ctx, agent, cfg, orig, req.Params.Arguments)
+				return h.callUpstream(ctx, agent, cfg, orig, req.Params.Arguments, toolUseID(req))
 			})
 		}
 	}
 	return srv
 }
 
+// toolUseID is the agent's id for this call: Claude Code sends the id of the
+// transcript's tool_use block in _meta, which ties the call to its session.
+func toolUseID(req *mcp.CallToolRequest) string {
+	id, _ := req.Params.Meta["claudecode/toolUseId"].(string)
+	return id
+}
+
 func errResult(msg string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: msg}}}
 }
 
-func preview(args json.RawMessage) string {
+// preview masks the arguments before cutting them, so the cut cannot leave
+// a secret's fragment the masker no longer recognises.
+func (h *Hub) preview(args json.RawMessage) string {
 	s := string(args)
+	if h.Redact != nil {
+		s = h.Redact(s)
+	}
 	if len(s) > 4000 {
-		s = s[:4000] + "…"
+		cut := 4000
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut] + "…"
 	}
 	return s
 }
 
-func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool string, args json.RawMessage) error {
+type requestDoneKey struct{}
+
+// WithRequestDone records when the agent's HTTP request ends. The MCP SDK
+// keeps request values in a tool's context but, for protocol versions
+// before 2026-07-28, not its cancellation: without this a call waiting for
+// approval would stay queued after its client went away.
+func WithRequestDone(ctx context.Context, done <-chan struct{}) context.Context {
+	return context.WithValue(ctx, requestDoneKey{}, done)
+}
+
+func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool string, args json.RawMessage, toolUse string) error {
 	start := time.Now()
-	err := h.Approvals.Request(ctx, Pending{Agent: agent.Name, Server: server, Tool: tool, Args: preview(args)})
+	if done, _ := ctx.Value(requestDoneKey{}).(<-chan struct{}); done != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			select {
+			case <-done:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	p := Pending{Agent: agent.Name, Server: server, Tool: tool, Args: h.preview(args), ToolUse: toolUse, agentID: agent.ID}
+	err := h.Approvals.Request(ctx, &p)
+	// The token may be revoked after its call was authenticated but before it
+	// was queued, where RevokeAgent's denial does not reach it.
+	if h.Store != nil && !h.Store.Active(agent.ID) {
+		err = ErrRevoked
+	}
 	outcome := "ok"
 	switch {
-	case errors.Is(err, ErrDenied):
+	case errors.Is(err, ErrDenied), errors.Is(err, ErrRevoked):
 		outcome = "denied"
 	case errors.Is(err, ErrTimeout):
 		outcome = "timeout"
 	case err != nil:
 		outcome = "error"
 	}
-	h.Audit.Add(Event{Kind: "approval", Agent: agent.Name, Server: server, Tool: tool, Outcome: outcome, Millis: ms(start)})
+	h.Audit.Add(Event{Kind: "approval", Agent: agent.Name, Server: server, Tool: tool, Outcome: outcome, Millis: ms(start), Approval: p.ID})
+	return err
+}
+
+// RevokeAgent revokes an agent with its descendants (with under set, only a
+// descendant of under) and denies their pending calls.
+func (h *Hub) RevokeAgent(nameOrID, under string) error {
+	ids, err := h.Store.RevokeAgent(nameOrID, under)
+	h.Approvals.DenyAgents(ids)
 	return err
 }
 
@@ -601,10 +663,10 @@ func (h *Hub) liveConfig(cfg vault.Server) vault.Server {
 
 func ms(t time.Time) float64 { return float64(time.Since(t).Microseconds()) / 1000 }
 
-func (h *Hub) callBuiltin(ctx context.Context, agent vault.Agent, b Builtin, tool string, args json.RawMessage) (*mcp.CallToolResult, error) {
+func (h *Hub) callBuiltin(ctx context.Context, agent vault.Agent, b Builtin, tool string, args json.RawMessage, toolUse string) (*mcp.CallToolResult, error) {
 	start := time.Now()
 	if ap, ok := b.(interface{ NeedsApproval(string) bool }); ok && ap.NeedsApproval(tool) {
-		if err := h.approve(ctx, agent, b.Name(), tool, args); err != nil {
+		if err := h.approve(ctx, agent, b.Name(), tool, args, toolUse); err != nil {
 			return errResult(err.Error()), nil
 		}
 	}
@@ -633,7 +695,7 @@ func localURL(u string) bool {
 	return strings.HasPrefix(u, "http://127.0.0.1") || strings.HasPrefix(u, "http://localhost") || strings.HasPrefix(u, "http://[::1]")
 }
 
-func (h *Hub) callUpstream(ctx context.Context, agent vault.Agent, cfg vault.Server, t *mcp.Tool, args json.RawMessage) (*mcp.CallToolResult, error) {
+func (h *Hub) callUpstream(ctx context.Context, agent vault.Agent, cfg vault.Server, t *mcp.Tool, args json.RawMessage, toolUse string) (*mcp.CallToolResult, error) {
 	start := time.Now()
 	if h.Gate != nil && !(cfg.Kind == "http" && localURL(cfg.URL)) {
 		if err := h.Gate.Wait(ctx); err != nil {
@@ -642,7 +704,7 @@ func (h *Hub) callUpstream(ctx context.Context, agent vault.Agent, cfg vault.Ser
 		}
 	}
 	if NeedsApproval(h.liveConfig(cfg), t) {
-		if err := h.approve(ctx, agent, cfg.Name, t.Name, args); err != nil {
+		if err := h.approve(ctx, agent, cfg.Name, t.Name, args, toolUse); err != nil {
 			return errResult(err.Error()), nil
 		}
 	}

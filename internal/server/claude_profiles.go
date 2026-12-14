@@ -199,6 +199,8 @@ func (d *Daemon) registerClaudeProfiles(handle func(string, func(http.ResponseWr
 			fail(w, http.StatusNotFound, fmt.Errorf("Claude profile not found"))
 			return
 		}
+		// A new account gets the shared instructions before its first session.
+		d.repairInstructions()
 		if err := d.syncClaudeStatusLine(name); err != nil {
 			fail(w, http.StatusInternalServerError, err)
 			return

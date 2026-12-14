@@ -414,7 +414,7 @@ private struct ClaudeAccountsSheet: View {
                     + (kept.count > 5 ? "…" : "")
             }
             if let merged = r.merged, !merged.isEmpty {
-                text += "\n" + T("Added missing entries to \(merged.count) memory index(es) (MEMORY.md).",
+                text += "\n" + T("Added missing entries to \(merged.count) \(enForm(merged.count, "memory index", "memory indexes")) (MEMORY.md).",
                                   "Дописаны недостающие строки в оглавления памяти (MEMORY.md): \(merged.count).")
             }
             copyResult = text
