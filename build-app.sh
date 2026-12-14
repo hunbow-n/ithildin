@@ -72,6 +72,10 @@ lipo -create "$TMP/ithil-arm64" "$TMP/ithil-amd64" -output "$OUT/ithil"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD@/$BUILD/g" app/Info.plist > "$APP/Contents/Info.plist"
 if [[ -f app/Resources/AppIcon.icns ]]; then cp app/Resources/AppIcon.icns "$APP/Contents/Resources/"; fi
 chmod 755 "$APP/Contents/Resources/ithil"
-codesign --force --deep --sign - "$APP"
+# ITHIL_SIGN_IDENTITY: the release certificate (docs/RELEASES.md); ad hoc without it.
+# Inside out, without --deep: ithil first, then the app that seals it.
+SIGN=${ITHIL_SIGN_IDENTITY:--}
+codesign --force --sign "$SIGN" "$APP/Contents/Resources/ithil"
+codesign --force --sign "$SIGN" "$APP"
 echo "Built $APP"
 echo "Install: cp -R \"$APP\" /Applications/ && open /Applications/Ithildin.app"

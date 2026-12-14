@@ -20,7 +20,7 @@ Named after the moon-letters on the Doors of Durin: writing only the right eyes 
 
 ## Install
 
-Download [Ithildin.dmg](https://ithildin.ru/download/Ithildin.dmg), drag Ithildin to Applications and open it. On first launch the app installs and starts its daemon (launchd); it then starts at login. The app is signed ad hoc, not with an Apple Developer ID, so macOS asks once to allow it in System Settings → Privacy & Security. How releases are built: [docs/RELEASES.md](docs/RELEASES.md).
+Download [Ithildin.dmg](https://ithildin.ru/download/Ithildin.dmg), drag Ithildin to Applications and open it. On first launch the app installs and starts its daemon (launchd); it then starts at login. The app is signed with the project’s own certificate, not an Apple Developer ID, so macOS asks once to allow it in System Settings → Privacy & Security. Permissions you give the app stay when you install the next release over it. How releases are built: [docs/RELEASES.md](docs/RELEASES.md).
 
 ## Quick start from source
 

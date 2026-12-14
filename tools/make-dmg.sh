@@ -16,6 +16,7 @@ if [[ -f app/Resources/AppIcon.icns ]]; then cp app/Resources/AppIcon.icns "$STA
 rm -f "$DMG"
 hdiutil create -quiet -volname Ithildin -srcfolder "$STAGE" -fs HFS+ -format UDZO -imagekey zlib-level=9 "$DMG"
 hdiutil verify -quiet "$DMG"
+if [[ -n ${ITHIL_SIGN_IDENTITY:-} ]]; then codesign --force --sign "$ITHIL_SIGN_IDENTITY" "$DMG"; fi
 (cd build && shasum -a 256 Ithildin.dmg > SHA256SUMS.txt)
 echo "Built $DMG ($(du -h "$DMG" | cut -f1))"
 cat build/SHA256SUMS.txt
