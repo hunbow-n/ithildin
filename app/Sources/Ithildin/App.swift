@@ -34,6 +34,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // No setActivationPolicy(.accessory) here: LSUIElement already starts the app without a Dock icon,
         // and a notification or link that launched the app has made it .regular to show the window by now.
         Task { @MainActor in Store.shared.start() }
+        // Starts Sparkle's daily schedule even if no updates UI is ever opened.
+        MainActor.assumeIsolated { _ = Updates.shared }
     }
 
     /// ithildin:// links from external clients. Any of them opens Approvals; only a valid id selects a request.

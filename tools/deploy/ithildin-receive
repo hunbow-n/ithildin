@@ -1,18 +1,30 @@
 #!/bin/sh
 # Forced command of the release key on the website server (authorized_keys:
 # restrict,command="/usr/local/bin/ithildin-receive"). The key can do nothing
-# but this: read a tar with Ithildin.dmg and SHA256SUMS.txt from stdin, check
-# the checksum and replace the published files. The website serves the folder
-# as /download/ (aintegration: ithildin-site).
+# but this: read a tar with Ithildin.dmg, SHA256SUMS.txt and, from releases
+# with in-app updates, appcast.xml from stdin, check the checksums and replace
+# the published files. The website serves the folder as /download/
+# (aintegration: ithildin-site).
 set -eu
 dest=/srv/ithildin-releases
 tmp=$(mktemp -d "$dest/.incoming.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-# At most 500 MB, only the two expected names.
-head -c 500000000 | tar -x -C "$tmp" -f - Ithildin.dmg SHA256SUMS.txt
+# At most 500 MB, only the expected names; appcast.xml is optional so older
+# release jobs keep working.
+head -c 500000000 > "$tmp/upload.tar"
+names=$(tar -tf "$tmp/upload.tar" | grep -xE 'Ithildin\.dmg|SHA256SUMS\.txt|appcast\.xml' || true)
+# Without names tar would extract everything.
+[ -n "$names" ] || { echo "no expected files in the upload" >&2; exit 1; }
+# shellcheck disable=SC2086 # names are fixed words without spaces
+tar -x -C "$tmp" -f "$tmp/upload.tar" $names
 cd "$tmp"
+[ -f Ithildin.dmg ] && [ -f SHA256SUMS.txt ] || { echo "Ithildin.dmg and SHA256SUMS.txt are required" >&2; exit 1; }
+# Checks every file the sums list, so a listed appcast.xml must be present.
 sha256sum -c --status SHA256SUMS.txt
 chmod 644 Ithildin.dmg SHA256SUMS.txt
+# DMG first: a client that reads the new feed then finds the new DMG. In the
+# short window between the moves Sparkle sees a signature mismatch and retries.
 mv -f Ithildin.dmg "$dest/Ithildin.dmg"
+if [ -f appcast.xml ]; then chmod 644 appcast.xml && mv -f appcast.xml "$dest/appcast.xml"; fi
 mv -f SHA256SUMS.txt "$dest/SHA256SUMS.txt"
-echo "published $(cut -c1-12 "$dest/SHA256SUMS.txt")"
+echo "published $(cut -c1-12 "$dest/SHA256SUMS.txt" | head -1)"

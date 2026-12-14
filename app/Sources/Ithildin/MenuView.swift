@@ -80,6 +80,15 @@ struct MenuView: View {
 
             Divider()
             HStack {
+                Text("Ithildin \(Updates.version)").foregroundStyle(.secondary)
+                Spacer()
+                if Updates.inApplications {
+                    Button(T("Check for Updates…", "Проверить обновления…")) { Updates.shared.check() }
+                        .buttonStyle(.link)
+                }
+            }
+            .font(.caption)
+            HStack {
                 Button(T("Open Ithildin", "Открыть Ithildin")) { Windows.showMain(openWindow) }
                     .keyboardShortcut("o")
                 Spacer()

@@ -845,6 +845,7 @@ struct SettingsView: View {
                        "«Ждать» задерживает запросы агентов, пока Tunlock не подтвердит выход (до 3 минут): агент видит паузу, а не ошибку. Без Tunlock запросы к модели так же пережидают пропавшую сеть. Ithildin только читает состояние Tunlock и никогда его не включает и не выключает."))
                     .font(.caption).foregroundStyle(.secondary)
             }
+            UpdatesCard()
             Card(title: T("Service", "Служба")) {
                 LabeledContent(T("Address", "Адрес"), value: s.listen)
                 LabeledContent(T("Model API", "API модели"), value: s.upstream)
