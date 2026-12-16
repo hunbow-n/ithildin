@@ -85,6 +85,9 @@ type Settings struct {
 	// Instructions: agents that get the shared instructions (claude means
 	// every Claude account).
 	Instructions map[string]bool `json:"instructions,omitempty"`
+	// InstructionsDefaulted: the shared instructions were turned on for
+	// every agent once, as the default; later switches are the user's.
+	InstructionsDefaulted bool `json:"instructions_defaulted,omitempty"`
 	// InstructionsMCP: the shared instructions also go to every agent
 	// connected to the MCP endpoint. Nil means off.
 	InstructionsMCP *bool `json:"instructions_mcp,omitempty"`

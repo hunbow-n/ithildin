@@ -3,11 +3,13 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hunbow-n/ithildin/internal/vault"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -30,6 +32,11 @@ func TestSharedInstructionsReachEveryClaudeAccountAndCodex(t *testing.T) {
 		_ = os.MkdirAll(vault.ClaudeProfileDir(env.d.Dir, n), 0o700) // made when the account is first used
 	}
 	var v instructionsView
+	// Every agent starts turned on; switch them off to see that saving the
+	// text alone touches none.
+	for _, a := range instructionAgents {
+		env.api(t, http.MethodPost, "/api/instructions/"+a, map[string]bool{"enabled": false}, nil)
+	}
 	if env.d.instructionsView().History == nil {
 		t.Fatal("history is null; the app cannot decode it")
 	}
@@ -211,5 +218,89 @@ func TestSplitSectionsKeepsCodeFences(t *testing.T) {
 	titles, texts := splitSections("intro\n# Git\nrule\n```sh\n# not a heading\n```\n## Logs\nlogs\n")
 	if strings.Join(titles, "|") != "(top)|Git|Logs" || !strings.Contains(texts[1], "# not a heading") {
 		t.Fatalf("titles %q texts %q", titles, texts)
+	}
+}
+
+func TestRememberReachesEveryAgentAfterApproval(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("ITHIL_AGENTS_HOME", home)
+	env := setup(t)
+	codex := filepath.Join(home, ".codex", "AGENTS.md")
+	_ = os.MkdirAll(filepath.Dir(codex), 0o700)
+	for _, n := range []string{"home", "work"} {
+		env.api(t, http.MethodPut, "/api/claude-profiles", vault.ClaudeProfile{Name: n, Email: n + "@example.org"}, nil)
+		_ = os.MkdirAll(vault.ClaudeProfileDir(env.d.Dir, n), 0o700)
+	}
+	// On by default, yet nothing is written while the set is empty.
+	var v instructionsView
+	env.api(t, http.MethodGet, "/api/instructions", nil, &v)
+	for _, a := range v.Agents {
+		if !a.Enabled {
+			t.Fatalf("%s is off by default", a.Name)
+		}
+	}
+	if _, err := os.Stat(codex); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an empty set wrote to Codex: %v", err)
+	}
+
+	var created struct {
+		Token string `json:"token"`
+	}
+	env.api(t, http.MethodPost, "/api/agents", map[string]any{"name": "claude-code", "scopes": []string{"*"}}, &created)
+	s := env.client(t, created.Token)
+	if !strings.Contains(s.InitializeResult().Instructions, "ithil__remember") {
+		t.Fatal("agents are not told about ithil__remember")
+	}
+	remember := func(rule string, allow bool) string {
+		done := make(chan *mcp.CallToolResult, 1)
+		go func() {
+			r, _ := s.CallTool(context.Background(), &mcp.CallToolParams{Name: "ithil__remember", Arguments: map[string]any{"rule": rule}})
+			done <- r
+		}()
+		var pending []struct{ ID, Tool string }
+		for deadline := time.Now().Add(5 * time.Second); len(pending) == 0 && time.Now().Before(deadline); {
+			env.api(t, http.MethodGet, "/api/approvals", nil, &pending)
+			time.Sleep(20 * time.Millisecond)
+		}
+		if len(pending) != 1 || pending[0].Tool != "remember" {
+			t.Fatalf("remember did not wait for approval: %+v", pending)
+		}
+		env.api(t, http.MethodPost, "/api/approvals/"+pending[0].ID, map[string]bool{"allow": allow}, nil)
+		return resultText(<-done)
+	}
+	if remember("Never add AI co-author lines.", false); func() bool { s, _ := env.d.sharedInstructions(); return s != "" }() {
+		t.Fatal("a denied call changed the set")
+	}
+	remember("Never add AI co-author lines.", true)
+	if got := remember("Never add AI co-author lines.", true); !strings.Contains(got, "already") {
+		t.Fatalf("duplicate: %q", got)
+	}
+	for _, p := range []string{codex,
+		filepath.Join(vault.ClaudeProfileDir(env.d.Dir, "home"), "rules", "ithildin.md"),
+		filepath.Join(vault.ClaudeProfileDir(env.d.Dir, "work"), "rules", "ithildin.md")} {
+		if b, _ := os.ReadFile(p); strings.Count(string(b), "- Never add AI co-author lines.") != 1 {
+			t.Fatalf("%s = %q", p, b)
+		}
+	}
+	// A user who turned an agent off keeps it off after a restart.
+	env.api(t, http.MethodPost, "/api/instructions/codex", map[string]bool{"enabled": false}, nil)
+	if env.d.Store.Snapshot().Settings.Instructions["codex"] || !env.d.Store.Snapshot().Settings.InstructionsDefaulted {
+		t.Fatal("switch lost")
+	}
+}
+
+func TestAddRemembered(t *testing.T) {
+	for _, tt := range []struct{ in, want string }{
+		{"", "## Remembered\n\n- b\n"},
+		{"Be brief.\n", "Be brief.\n\n## Remembered\n\n- b\n"},
+		{"## Remembered\n\n- a\n\n## Style\n\nx\n", "## Remembered\n\n- a\n- b\n\n## Style\n\nx\n"},
+		{"top\n\n## Remembered\n\n- a\n", "top\n\n## Remembered\n\n- a\n- b\n"},
+	} {
+		if ok, got := addRemembered(tt.in, "- b"); !ok || got != tt.want {
+			t.Errorf("addRemembered(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+	if ok, _ := addRemembered("## Remembered\n\n- b\n", "- b"); ok {
+		t.Error("duplicate added")
 	}
 }

@@ -126,6 +126,71 @@ func (d *Daemon) proposeInstructions(agent, text, note string) error {
 	return writeAtomic(d.instructionsDraftFile(), b)
 }
 
+// rememberedHeading opens the part of the shared set ithil__remember fills.
+const rememberedHeading = "## Remembered"
+
+// remember adds one rule to the shared set, under rememberedHeading, and
+// hands the set to the agents. A rule already there is not added twice.
+func (d *Daemon) remember(rule string) (bool, error) {
+	rule = strings.Join(strings.Fields(rule), " ")
+	if rule == "" {
+		return false, errors.New("rule is empty")
+	}
+	if utf8.RuneCountInString(rule) > 1000 {
+		return false, errors.New("rule is over 1000 characters; save one short rule")
+	}
+	d.rememberMu.Lock()
+	defer d.rememberMu.Unlock()
+	text, err := d.sharedInstructions()
+	if err != nil {
+		return false, err
+	}
+	added, next := addRemembered(text, "- "+rule)
+	if !added {
+		return false, nil
+	}
+	if err := d.saveInstructions(next); err != nil {
+		return false, err
+	}
+	return true, d.syncInstructions()
+}
+
+// addRemembered puts item at the end of the remembered section, adding the
+// section at the end of the set when it has none.
+func addRemembered(text, item string) (bool, string) {
+	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	if strings.TrimSpace(text) == "" {
+		lines = nil
+	}
+	start := -1
+	for i, l := range lines {
+		if strings.TrimSpace(l) == item {
+			return false, text
+		}
+		if start < 0 && strings.TrimSpace(l) == rememberedHeading {
+			start = i
+		}
+	}
+	if start < 0 {
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		return true, strings.Join(append(lines, rememberedHeading, "", item), "\n") + "\n"
+	}
+	end := len(lines)
+	for i := start + 1; i < len(lines); i++ {
+		if t := strings.TrimSpace(lines[i]); strings.HasPrefix(t, "# ") || strings.HasPrefix(t, "## ") {
+			end = i
+			break
+		}
+	}
+	for end > start+1 && strings.TrimSpace(lines[end-1]) == "" {
+		end--
+	}
+	out := append(append(append([]string{}, lines[:end]...), item), lines[end:]...)
+	return true, strings.Join(out, "\n") + "\n"
+}
+
 func (d *Daemon) instructionsMCPOn() bool {
 	p := d.Store.Snapshot().Settings.InstructionsMCP
 	return p != nil && *p
@@ -135,6 +200,15 @@ func (d *Daemon) instructionsMCPOn() bool {
 // the shared set itself when it fits, otherwise where to read it. Agents
 // that get the set in their own instructions files get nothing here.
 func (d *Daemon) mcpInstructions(a vault.Agent) string {
+	hint := ""
+	if a.Allows("ithil", "remember") {
+		hint = " When the user asks you to remember a rule or preference for future work, save it with ithil__remember " +
+			"(the user's global memory, shared by every agent and Claude account) as well as in your own memory."
+	}
+	return hint + d.sharedRulesForMCP(a)
+}
+
+func (d *Daemon) sharedRulesForMCP(a vault.Agent) string {
 	if !d.instructionsMCPOn() {
 		return ""
 	}
