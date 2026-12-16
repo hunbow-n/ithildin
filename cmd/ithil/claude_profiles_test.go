@@ -1,11 +1,65 @@
 package main
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/hunbow-n/ithildin/internal/chats"
 )
+
+func TestSyncClaudeArchive(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		status    int
+		warnings  []string
+		wantError string
+	}{
+		{
+			name:     "unrelated OpenCode import failure",
+			status:   http.StatusOK,
+			warnings: []string{"opencode: sqlite3: SQL logic error: no such table: session_v2"},
+		},
+		{
+			name:      "Claude import failure after OpenCode warning",
+			status:    http.StatusOK,
+			warnings:  []string{"opencode: no such table: session_v2", "claude profiles: permission denied"},
+			wantError: "Claude chat archive: claude profiles: permission denied",
+		},
+		{
+			name:      "archive unavailable",
+			status:    http.StatusServiceUnavailable,
+			wantError: "sync chat archive:",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/api/chats/sync" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(tt.status)
+				if err := json.NewEncoder(w).Encode(chats.Report{Errors: tt.warnings}); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer srv.Close()
+
+			err := syncClaudeArchive(&client{base: srv.URL, http: srv.Client()})
+			if tt.wantError == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Errorf("got error %v, want %q", err, tt.wantError)
+			}
+		})
+	}
+}
 
 func TestClaudeProfileClearsOnlyItsCache(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "config")

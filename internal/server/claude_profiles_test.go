@@ -48,6 +48,40 @@ func TestClaudeProfileManualCascade(t *testing.T) {
 	}
 }
 
+func TestClaudeProfileListMarksActiveAccount(t *testing.T) {
+	env := setup(t)
+	if err := env.d.Store.Update(func(st *vault.State) error {
+		st.ClaudeProfiles = map[string]vault.ClaudeProfile{
+			"personal": {Name: "personal", Email: "personal@example.com"},
+			"work":     {Name: "work", Email: "work@example.com"},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, current := range []string{"", "work", "removed"} {
+		if current != "" {
+			path := filepath.Join(env.d.Dir, "claude-active-profile")
+			if err := os.WriteFile(path, []byte(current+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var profiles []struct {
+			Name   string `json:"name"`
+			Active bool   `json:"active"`
+		}
+		if status := env.api(t, http.MethodGet, "/api/claude-profiles", nil, &profiles); status != http.StatusOK || len(profiles) != 2 {
+			t.Fatalf("list profiles: HTTP %d, count %d", status, len(profiles))
+		}
+		for _, profile := range profiles {
+			if profile.Active != (profile.Name == current) {
+				t.Errorf("active file %q: profile %q has active=%t", current, profile.Name, profile.Active)
+			}
+		}
+	}
+}
+
 func TestClaudeAccountTitleDoesNotBecomeAFilePath(t *testing.T) {
 	if _, err := os.Stat(tunlock.InstalledCLI); err != nil {
 		t.Skip("installed Tunlock parser is unavailable")

@@ -205,8 +205,8 @@ func switchTunlockFor(profile vault.ClaudeProfile) (*tunlock.EffectiveConfig, er
 	if selected.Anchor() == "" || selected.Anchor() != current.Anchor() {
 		return nil, errors.New("profile cannot change the active Tunlock firewall anchor")
 	}
-	if selected == current && tunlockProtected(context.Background()) {
-		return &selected, nil
+	if selected.SameProfile(current) && tunlockProtected(context.Background()) {
+		return &current, nil
 	}
 	if tunlockCanApply() {
 		fmt.Fprintln(os.Stderr, "Tunlock is switching to this profile. Enter your Mac password to confirm.")
