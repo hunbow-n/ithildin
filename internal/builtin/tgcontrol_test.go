@@ -1,0 +1,292 @@
+package builtin
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/hunbow-n/ithildin/internal/hub"
+	"github.com/hunbow-n/ithildin/internal/vault"
+)
+
+const (
+	testChat  = -500
+	testOwner = 77
+)
+
+// fakeBot is a Bot API that hands out queued updates and records what the
+// bot sent, edited and answered.
+type fakeBot struct {
+	mu      sync.Mutex
+	next    int64
+	updates []string // JSON of updates not yet fetched
+	msgID   int64
+	sent    []form
+	edits   []form
+	answers []string
+}
+
+type form = map[string]string
+
+func (b *fakeBot) push(update string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.next++
+	b.updates = append(b.updates, fmt.Sprintf(`{"update_id":%d,%s}`, b.next, update))
+}
+
+func (b *fakeBot) handler(t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		f := form{}
+		for k := range r.Form {
+			f[k] = r.Form.Get(k)
+		}
+		method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		switch method {
+		case "getUpdates":
+			out := b.updates
+			b.updates = nil
+			if len(out) == 0 {
+				b.mu.Unlock()
+				time.Sleep(20 * time.Millisecond)
+				b.mu.Lock()
+			}
+			fmt.Fprintf(w, `{"ok":true,"result":[%s]}`, strings.Join(out, ","))
+		case "sendMessage":
+			b.msgID++
+			f["message_id"] = fmt.Sprint(b.msgID)
+			b.sent = append(b.sent, f)
+			fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d}}`, b.msgID)
+		case "editMessageText":
+			b.edits = append(b.edits, f)
+			fmt.Fprint(w, `{"ok":true,"result":true}`)
+		case "answerCallbackQuery":
+			b.answers = append(b.answers, f["text"])
+			fmt.Fprint(w, `{"ok":true,"result":true}`)
+		default:
+			t.Errorf("unexpected method %s", method)
+		}
+	}
+}
+
+func (b *fakeBot) snapshot() (sent, edits []form, answers []string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]form{}, b.sent...), append([]form{}, b.edits...), append([]string{}, b.answers...)
+}
+
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func newControl(t *testing.T, approvals bool) (*Control, *Telegram, *fakeBot, *hub.Approvals) {
+	bot := &fakeBot{}
+	srv := httptest.NewServer(bot.handler(t))
+	t.Cleanup(srv.Close)
+	dir := t.TempDir()
+	store, err := vault.Open(dir, vault.FileKey{Path: filepath.Join(dir, "key")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.SetSecret("telegram/bot", "123:abc", "")
+	tg := &Telegram{Store: store, BaseURL: srv.URL}
+	ap := hub.NewApprovals()
+	c := &Control{T: tg, Approvals: ap, PollWait: time.Second,
+		Settings: func() vault.TelegramSettings {
+			return vault.TelegramSettings{ChatID: testChat, OwnerID: testOwner, Approvals: approvals}
+		}}
+	tg.Control = c
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go c.Run(ctx)
+	return c, tg, bot, ap
+}
+
+func callback(from int64, chat, msg int64, data string) string {
+	return fmt.Sprintf(`"callback_query":{"id":"cb","from":{"id":%d},"data":%q,"message":{"message_id":%d,"chat":{"id":%d}}}`, from, data, msg, chat)
+}
+
+func message(from int64, chat int64, text string, replyTo int64) string {
+	reply := ""
+	if replyTo != 0 {
+		reply = fmt.Sprintf(`,"reply_to_message":{"message_id":%d}`, replyTo)
+	}
+	return fmt.Sprintf(`"message":{"message_id":900,"date":1700000000,"text":%q,"chat":{"id":%d,"type":"group"},"from":{"id":%d,"first_name":"Owner"}%s}`, text, chat, from, reply)
+}
+
+func TestControlApprovalButtons(t *testing.T) {
+	_, _, bot, ap := newControl(t, true)
+	result := make(chan error, 1)
+	go func() {
+		p := &hub.Pending{Agent: "office", Server: "gitlab", Tool: "merge", Args: `{"mr":42}`}
+		result <- ap.Request(context.Background(), p)
+	}()
+	var card form
+	waitFor(t, "approval card", func() bool {
+		sent, _, _ := bot.snapshot()
+		if len(sent) == 1 {
+			card = sent[0]
+		}
+		return card != nil
+	})
+	if card["chat_id"] != fmt.Sprint(testChat) || !strings.Contains(card["text"], "office просит выполнить gitlab.merge") || !strings.Contains(card["text"], `{"mr":42}`) {
+		t.Fatalf("card %+v", card)
+	}
+	id := ap.List()[0].ID
+	if !strings.Contains(card["reply_markup"], "a:"+id+":1") || !strings.Contains(card["reply_markup"], "a:"+id+":0") {
+		t.Fatalf("buttons %s", card["reply_markup"])
+	}
+
+	// someone else in the chat presses Allow: nothing is decided
+	bot.push(callback(999, testChat, 1, "a:"+id+":1"))
+	waitFor(t, "stranger answered", func() bool { _, _, a := bot.snapshot(); return len(a) == 1 })
+	if len(ap.List()) != 1 {
+		t.Fatal("a stranger decided the call")
+	}
+
+	bot.push(callback(testOwner, testChat, 1, "a:"+id+":1"))
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("allowed call returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("owner's Allow did not reach the queue")
+	}
+	waitFor(t, "card closed", func() bool { _, e, _ := bot.snapshot(); return len(e) >= 1 })
+	time.Sleep(100 * time.Millisecond) // a late queue sync must not overwrite the outcome
+	_, edits, answers := bot.snapshot()
+	if len(edits) != 1 || !strings.Contains(edits[0]["text"], "✅ Разрешено") || edits[0]["reply_markup"] != "" {
+		t.Fatalf("edits %+v", edits)
+	}
+	if answers[0] != "Решает только владелец" || answers[1] != "Разрешено" {
+		t.Fatalf("answers %v", answers)
+	}
+}
+
+func TestControlCardClosesWhenDecidedElsewhere(t *testing.T) {
+	_, _, bot, ap := newControl(t, true)
+	result := make(chan error, 1)
+	go func() { result <- ap.Request(context.Background(), &hub.Pending{Agent: "a", Server: "s", Tool: "t"}) }()
+	waitFor(t, "card", func() bool { s, _, _ := bot.snapshot(); return len(s) == 1 })
+	ap.Decide(ap.List()[0].ID, false) // in the app
+	if err := <-result; err == nil {
+		t.Fatal("denied call allowed")
+	}
+	waitFor(t, "card closed", func() bool { _, e, _ := bot.snapshot(); return len(e) == 1 })
+	_, edits, _ := bot.snapshot()
+	if !strings.Contains(edits[0]["text"], "Больше не ждёт") {
+		t.Fatalf("edit %+v", edits[0])
+	}
+}
+
+func TestControlNoCardsWithoutApprovals(t *testing.T) {
+	_, _, bot, ap := newControl(t, false)
+	go func() { _ = ap.Request(context.Background(), &hub.Pending{Agent: "a", Server: "s", Tool: "t"}) }()
+	waitFor(t, "pending", func() bool { return len(ap.List()) == 1 })
+	time.Sleep(200 * time.Millisecond)
+	if s, _, _ := bot.snapshot(); len(s) != 0 {
+		t.Fatalf("card sent with approvals off: %+v", s)
+	}
+	ap.Decide(ap.List()[0].ID, false)
+}
+
+func call(t *testing.T, tg *Telegram, tool string, args map[string]any) map[string]any {
+	t.Helper()
+	b, _ := json.Marshal(args)
+	r, err := tg.Call(context.Background(), vault.Agent{Name: "Тимлид"}, tool, b)
+	if err != nil {
+		t.Fatalf("%s: %v", tool, err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(resultText(r)), &out); err != nil {
+		return map[string]any{"text": resultText(r)}
+	}
+	return out
+}
+
+func TestControlQuestions(t *testing.T) {
+	_, tg, bot, _ := newControl(t, true)
+
+	// a button answers
+	go func() {
+		waitFor(t, "question", func() bool { s, _, _ := bot.snapshot(); return len(s) == 1 })
+		s, _, _ := bot.snapshot()
+		if !strings.Contains(s[0]["text"], "❓ Тимлид:\nМержим в прод?") || !strings.Contains(s[0]["reply_markup"], "Да") {
+			t.Errorf("question %+v", s[0])
+		}
+		var kb struct {
+			Rows [][]struct {
+				Data string `json:"callback_data"`
+			} `json:"inline_keyboard"`
+		}
+		_ = json.Unmarshal([]byte(s[0]["reply_markup"]), &kb)
+		bot.push(callback(testOwner, testChat, 1, kb.Rows[0][0].Data))
+	}()
+	got := call(t, tg, "ask", map[string]any{"text": "Мержим в прод?", "options": []string{"Да", "Нет"}, "wait_seconds": 5})
+	if got["answer"] != "Да" || got["by"] != "button" {
+		t.Fatalf("button answer %v", got)
+	}
+
+	// no answer yet: pending, then a reply to the question answers it
+	got = call(t, tg, "ask", map[string]any{"text": "Что с тестами?", "wait_seconds": 0})
+	if got["pending"] != true {
+		t.Fatalf("expected pending, got %v", got)
+	}
+	qid := got["question_id"].(string)
+	s, _, _ := bot.snapshot()
+	bot.push(message(testOwner, testChat, "Запусти ещё раз", 2))
+	_ = s
+	got = call(t, tg, "wait_answer", map[string]any{"question_id": qid, "wait_seconds": 5})
+	if got["answer"] != "Запусти ещё раз" || got["by"] != "reply" {
+		t.Fatalf("reply answer %v", got)
+	}
+
+	// a plain message answers the only open question
+	got = call(t, tg, "ask", map[string]any{"text": "Куда выкатывать?", "wait_seconds": 0})
+	bot.push(message(testOwner, testChat, "в stage", 0))
+	got = call(t, tg, "wait_answer", map[string]any{"question_id": got["question_id"], "wait_seconds": 5})
+	if got["answer"] != "в stage" {
+		t.Fatalf("plain answer %v", got)
+	}
+
+	// with no open question, messages go to the inbox; strangers never answer
+	bot.push(message(testOwner, testChat, "сделай отчёт", 0))
+	waitFor(t, "inbox", func() bool { return len(tg.Control.take(10, false)) == 1 })
+	got = call(t, tg, "get_updates", nil)
+	if got["count"].(float64) != 1 || !strings.Contains(fmt.Sprint(got["messages"]), "сделай отчёт") {
+		t.Fatalf("inbox %v", got)
+	}
+	if got = call(t, tg, "get_updates", nil); got["count"].(float64) != 0 {
+		t.Fatalf("inbox not drained %v", got)
+	}
+	got = call(t, tg, "ask", map[string]any{"text": "Ещё вопрос", "wait_seconds": 0})
+	bot.push(message(999, testChat, "не владелец", 0))
+	waitFor(t, "stranger in inbox", func() bool { return len(tg.Control.take(10, false)) == 1 })
+	if w := call(t, tg, "wait_answer", map[string]any{"question_id": got["question_id"], "wait_seconds": 0}); w["pending"] != true {
+		t.Fatalf("a stranger answered: %v", w)
+	}
+
+	// notify goes to the control chat
+	call(t, tg, "notify", map[string]any{"text": "MR !42 в stage"})
+	s, _, _ = bot.snapshot()
+	if last := s[len(s)-1]; last["chat_id"] != fmt.Sprint(testChat) || last["text"] != "Тимлид: MR !42 в stage" {
+		t.Fatalf("notify %+v", last)
+	}
+}

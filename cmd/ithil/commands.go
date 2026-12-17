@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -843,4 +844,48 @@ func cmdMask() error {
 	fmt.Println(r.Masked)
 	fmt.Fprintf(os.Stderr, "found %v in %.2f ms; round trip ok: %v\n", r.Found, r.Ms, r.Restored == string(in))
 	return nil
+}
+
+func cmdTelegram(args []string) error {
+	c := mustClient()
+	type settings struct {
+		ChatID    int64 `json:"chat_id"`
+		OwnerID   int64 `json:"owner_id"`
+		Approvals bool  `json:"approvals"`
+	}
+	usage := fmt.Errorf("usage: ithil telegram setup CHAT_ID OWNER_ID [--no-approvals] | status | off")
+	if len(args) == 0 {
+		return usage
+	}
+	switch args[0] {
+	case "status":
+		var s settings
+		if err := c.do("GET", "/api/telegram", nil, &s); err != nil {
+			return err
+		}
+		if s.ChatID == 0 {
+			fmt.Println("Telegram control chat: off")
+			return nil
+		}
+		fmt.Printf("Telegram control chat: %d, owner %d, approvals %v\n", s.ChatID, s.OwnerID, s.Approvals)
+		return nil
+	case "off":
+		return c.do("PUT", "/api/telegram", settings{}, nil)
+	case "setup":
+		if len(args) < 3 {
+			return usage
+		}
+		chat, err1 := strconv.ParseInt(args[1], 10, 64)
+		owner, err2 := strconv.ParseInt(args[2], 10, 64)
+		if err1 != nil || err2 != nil || chat == 0 || owner <= 0 {
+			return fmt.Errorf("CHAT_ID and OWNER_ID are Telegram numeric IDs (a group ID is negative)")
+		}
+		s := settings{ChatID: chat, OwnerID: owner, Approvals: !slices.Contains(args[3:], "--no-approvals")}
+		if err := c.do("PUT", "/api/telegram", s, nil); err != nil {
+			return err
+		}
+		fmt.Println("Telegram control chat is on. Approvals:", s.Approvals)
+		return nil
+	}
+	return usage
 }

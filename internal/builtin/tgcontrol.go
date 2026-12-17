@@ -1,0 +1,514 @@
+package builtin
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hunbow-n/ithildin/internal/hub"
+	"github.com/hunbow-n/ithildin/internal/vault"
+)
+
+// Control turns one Telegram chat into the owner's remote for Ithildin.
+// Calls that wait for approval show up there with Allow and Deny buttons;
+// agents ask the owner questions and get the answer, a button or a reply;
+// other messages to the bot wait in an inbox for telegram__get_updates.
+// Only the owner's user ID in the configured chat can decide or answer.
+type Control struct {
+	T         *Telegram
+	Approvals *hub.Approvals
+	// Settings returns the current configuration; a zero ChatID means off.
+	Settings func() vault.TelegramSettings
+	// PollWait is the long-poll timeout of getUpdates (default 20 s).
+	PollWait time.Duration
+	// Now is for tests.
+	Now func() time.Time
+
+	mu        sync.Mutex
+	offset    int64
+	cards     map[string]*card     // approval ID -> its message
+	decided   map[string]bool      // approval ID -> allowed, decided from Telegram
+	questions map[string]*question // question ID -> question
+	inbox     []Message
+}
+
+type card struct {
+	msgID int64
+	text  string
+}
+
+type question struct {
+	id      string
+	msgID   int64
+	text    string
+	options []string
+	created time.Time
+	answer  string
+	by      string
+	done    chan struct{}
+}
+
+const inboxCap = 200
+
+// questionTTL: an unanswered question is forgotten after this.
+const questionTTL = 24 * time.Hour
+
+func (c *Control) now() time.Time {
+	if c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
+}
+
+// On reports whether a control chat is configured.
+func (c *Control) On() bool { return c != nil && c.Settings != nil && c.Settings().ChatID != 0 }
+
+func (c *Control) init() {
+	if c.cards == nil {
+		c.cards = map[string]*card{}
+		c.decided = map[string]bool{}
+		c.questions = map[string]*question{}
+	}
+}
+
+// Run polls the bot and mirrors the approval queue until ctx ends.
+func (c *Control) Run(ctx context.Context) {
+	c.mu.Lock()
+	c.init()
+	c.mu.Unlock()
+	go c.watchApprovals(ctx)
+	for ctx.Err() == nil {
+		s := c.Settings()
+		if s.ChatID == 0 {
+			sleepCtx(ctx, 10*time.Second)
+			continue
+		}
+		if err := c.poll(ctx, s); err != nil && ctx.Err() == nil {
+			slog.Warn("telegram control", "err", err)
+			sleepCtx(ctx, 5*time.Second)
+		}
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+	}
+}
+
+type ctlChat struct {
+	ID    int64  `json:"id"`
+	Type  string `json:"type"`
+	Title string `json:"title"`
+}
+
+type ctlUser struct {
+	ID        int64  `json:"id"`
+	FirstName string `json:"first_name"`
+	LastName  string `json:"last_name"`
+	Username  string `json:"username"`
+}
+
+type ctlMessage struct {
+	MessageID int64    `json:"message_id"`
+	Date      int64    `json:"date"`
+	Text      string   `json:"text"`
+	Caption   string   `json:"caption"`
+	Chat      ctlChat  `json:"chat"`
+	From      *ctlUser `json:"from"`
+	ReplyTo   *struct {
+		MessageID int64 `json:"message_id"`
+	} `json:"reply_to_message"`
+}
+
+type ctlUpdate struct {
+	UpdateID int64       `json:"update_id"`
+	Message  *ctlMessage `json:"message"`
+	Callback *struct {
+		ID      string      `json:"id"`
+		From    ctlUser     `json:"from"`
+		Message *ctlMessage `json:"message"`
+		Data    string      `json:"data"`
+	} `json:"callback_query"`
+}
+
+func (c *Control) poll(ctx context.Context, s vault.TelegramSettings) error {
+	wait := c.PollWait
+	if wait <= 0 {
+		wait = 20 * time.Second
+	}
+	c.mu.Lock()
+	off := c.offset
+	c.mu.Unlock()
+	p := url.Values{"timeout": {strconv.Itoa(int(wait.Seconds()))}, "allowed_updates": {`["message","callback_query"]`}}
+	if off > 0 {
+		p.Set("offset", strconv.FormatInt(off, 10))
+	}
+	r, err := c.T.call(ctx, "getUpdates", p, wait+15*time.Second)
+	if err != nil {
+		return err
+	}
+	var ups []ctlUpdate
+	if err := json.Unmarshal(r, &ups); err != nil {
+		return err
+	}
+	for _, u := range ups {
+		c.mu.Lock()
+		if u.UpdateID+1 > c.offset {
+			c.offset = u.UpdateID + 1
+		}
+		c.mu.Unlock()
+		switch {
+		case u.Callback != nil:
+			c.onCallback(ctx, s, u.Callback.ID, u.Callback.From.ID, u.Callback.Message, u.Callback.Data)
+		case u.Message != nil:
+			c.onMessage(ctx, s, u.UpdateID, u.Message)
+		}
+	}
+	return nil
+}
+
+func (c *Control) onCallback(ctx context.Context, s vault.TelegramSettings, id string, from int64, m *ctlMessage, data string) {
+	if from != s.OwnerID || m == nil || m.Chat.ID != s.ChatID {
+		c.answerCallback(ctx, id, "Решает только владелец")
+		return
+	}
+	kind, rest, _ := strings.Cut(data, ":")
+	ref, choice, _ := strings.Cut(rest, ":")
+	switch kind {
+	case "a":
+		allow := choice == "1"
+		// marked before Decide: the queue sync that Decide triggers leaves
+		// this card to us instead of closing it as "no longer waiting"
+		c.mu.Lock()
+		c.init()
+		c.decided[ref] = allow
+		c.mu.Unlock()
+		if !c.Approvals.Decide(ref, allow) {
+			c.answerCallback(ctx, id, "Уже решено или истекло")
+			c.closeCard(ctx, s, ref, "⌛ Больше не ждёт: решено в другом месте или истекло")
+			return
+		}
+		if allow {
+			c.answerCallback(ctx, id, "Разрешено")
+			c.closeCard(ctx, s, ref, "✅ Разрешено")
+		} else {
+			c.answerCallback(ctx, id, "Отклонено")
+			c.closeCard(ctx, s, ref, "❌ Отклонено")
+		}
+	case "q":
+		i, err := strconv.Atoi(choice)
+		c.mu.Lock()
+		q := c.questions[ref]
+		c.mu.Unlock()
+		if q == nil || err != nil || i < 0 || i >= len(q.options) {
+			c.answerCallback(ctx, id, "Вопрос уже закрыт")
+			return
+		}
+		if c.resolve(q, q.options[i], "button") {
+			c.answerCallback(ctx, id, "Ответ отправлен агенту")
+			c.edit(ctx, s.ChatID, q.msgID, q.text+"\n\n→ "+q.options[i])
+		} else {
+			c.answerCallback(ctx, id, "Вопрос уже закрыт")
+		}
+	default:
+		c.answerCallback(ctx, id, "")
+	}
+}
+
+func (c *Control) onMessage(ctx context.Context, s vault.TelegramSettings, updateID int64, m *ctlMessage) {
+	body := m.Text
+	if body == "" {
+		body = m.Caption
+	}
+	if m.Chat.ID == s.ChatID && m.From != nil && m.From.ID == s.OwnerID && body != "" {
+		if q := c.questionFor(m); q != nil && c.resolve(q, body, "reply") {
+			c.edit(ctx, s.ChatID, q.msgID, q.text+"\n\n→ "+body)
+			return
+		}
+	}
+	msg := Message{UpdateID: updateID, ChatID: m.Chat.ID, ChatType: m.Chat.Type, ChatTitle: m.Chat.Title,
+		MessageID: m.MessageID, Date: time.Unix(m.Date, 0).UTC().Format(time.RFC3339), Text: body}
+	if m.From != nil {
+		msg.From = strings.TrimSpace(m.From.FirstName + " " + m.From.LastName)
+		if m.From.Username != "" {
+			msg.From += " (@" + m.From.Username + ")"
+		}
+	}
+	c.mu.Lock()
+	c.inbox = append(c.inbox, msg)
+	if len(c.inbox) > inboxCap {
+		c.inbox = c.inbox[len(c.inbox)-inboxCap:]
+	}
+	c.mu.Unlock()
+}
+
+// questionFor: the question the owner's message answers. A reply to the
+// question's message answers it; a plain message answers the only open
+// question. With several open questions a plain message goes to the inbox.
+func (c *Control) questionFor(m *ctlMessage) *question {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var open []*question
+	for _, q := range c.questions {
+		if q.answer != "" {
+			continue
+		}
+		if m.ReplyTo != nil && q.msgID == m.ReplyTo.MessageID {
+			return q
+		}
+		open = append(open, q)
+	}
+	if m.ReplyTo == nil && len(open) == 1 {
+		return open[0]
+	}
+	return nil
+}
+
+func (c *Control) resolve(q *question, answer, by string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if q.answer != "" {
+		return false
+	}
+	q.answer, q.by = answer, by
+	close(q.done)
+	return true
+}
+
+// take returns up to limit inbox messages; mark removes them.
+func (c *Control) take(limit int, mark bool) []Message {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := min(limit, len(c.inbox))
+	out := append([]Message{}, c.inbox[:n]...)
+	if mark {
+		c.inbox = c.inbox[n:]
+	}
+	return out
+}
+
+// Ask sends a question to the control chat. options become buttons; the
+// owner may also answer with a reply.
+func (c *Control) Ask(ctx context.Context, from, body string, options []string) (string, error) {
+	s := c.Settings()
+	if s.ChatID == 0 {
+		return "", fmt.Errorf("no Telegram control chat: ithil telegram setup CHAT_ID OWNER_ID")
+	}
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	q := &question{id: hex.EncodeToString(b), created: c.now(), done: make(chan struct{})}
+	for _, o := range options {
+		if o = strings.TrimSpace(o); o != "" && len(q.options) < 8 {
+			q.options = append(q.options, truncRunes(o, 60))
+		}
+	}
+	q.text = "❓ " + from + ":\n" + truncRunes(body, 3500)
+	hint := "\n\nОтветьте реплаем на это сообщение."
+	if len(q.options) > 0 {
+		hint = "\n\nНажмите вариант или ответьте реплаем."
+	}
+	var rows [][]map[string]string
+	for i, o := range q.options {
+		rows = append(rows, []map[string]string{{"text": o, "callback_data": "q:" + q.id + ":" + strconv.Itoa(i)}})
+	}
+	id, err := c.send(ctx, s.ChatID, q.text+hint, rows)
+	if err != nil {
+		return "", err
+	}
+	q.msgID = id
+	c.mu.Lock()
+	c.init()
+	c.gc()
+	c.questions[q.id] = q
+	c.mu.Unlock()
+	return q.id, nil
+}
+
+// Await waits up to wait for the answer to question id.
+func (c *Control) Await(ctx context.Context, id string, wait time.Duration) (answer, by string, done bool, err error) {
+	c.mu.Lock()
+	q := c.questions[id]
+	c.mu.Unlock()
+	if q == nil {
+		return "", "", false, fmt.Errorf("no question %q: it expired or Ithildin restarted; ask again", id)
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-q.done:
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		delete(c.questions, id)
+		return q.answer, q.by, true, nil
+	case <-t.C:
+		return "", "", false, nil
+	case <-ctx.Done():
+		return "", "", false, ctx.Err()
+	}
+}
+
+// Notify sends a message to the control chat.
+func (c *Control) Notify(ctx context.Context, from, body string) error {
+	s := c.Settings()
+	if s.ChatID == 0 {
+		return fmt.Errorf("no Telegram control chat: ithil telegram setup CHAT_ID OWNER_ID")
+	}
+	_, err := c.send(ctx, s.ChatID, from+": "+truncRunes(body, 3900), nil)
+	return err
+}
+
+// gc forgets old questions. c.mu is held.
+func (c *Control) gc() {
+	for id, q := range c.questions {
+		if c.now().Sub(q.created) > questionTTL {
+			delete(c.questions, id)
+		}
+	}
+}
+
+func (c *Control) watchApprovals(ctx context.Context) {
+	ch, cancel := c.Approvals.Subscribe()
+	defer cancel()
+	tick := time.NewTicker(30 * time.Second)
+	defer tick.Stop()
+	for {
+		c.syncCards(ctx)
+		select {
+		case <-ch:
+		case <-tick.C:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// syncCards posts a card for each new pending call and closes the cards
+// of calls that left the queue.
+func (c *Control) syncCards(ctx context.Context) {
+	s := c.Settings()
+	if s.ChatID == 0 || !s.Approvals {
+		return
+	}
+	pending := c.Approvals.List()
+	live := map[string]bool{}
+	for _, p := range pending {
+		live[p.ID] = true
+		c.mu.Lock()
+		c.init()
+		_, known := c.cards[p.ID]
+		if !known {
+			c.cards[p.ID] = &card{} // claimed; filled after sending
+		}
+		c.mu.Unlock()
+		if known {
+			continue
+		}
+		body := cardText(p, c.Approvals.Timeout)
+		rows := [][]map[string]string{{
+			{"text": "✅ Разрешить", "callback_data": "a:" + p.ID + ":1"},
+			{"text": "❌ Отклонить", "callback_data": "a:" + p.ID + ":0"},
+		}}
+		id, err := c.send(ctx, s.ChatID, body, rows)
+		c.mu.Lock()
+		if err != nil {
+			delete(c.cards, p.ID)
+			slog.Warn("telegram control: approval card", "err", err)
+		} else {
+			c.cards[p.ID] = &card{msgID: id, text: body}
+		}
+		c.mu.Unlock()
+	}
+	c.mu.Lock()
+	var gone []string
+	for id, cd := range c.cards {
+		if _, mine := c.decided[id]; !live[id] && cd.msgID != 0 && !mine {
+			gone = append(gone, id)
+		}
+	}
+	c.mu.Unlock()
+	for _, id := range gone {
+		c.closeCard(ctx, s, id, "⌛ Больше не ждёт: решено в другом месте или истекло")
+	}
+}
+
+func cardText(p hub.Pending, timeout time.Duration) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "🔐 %s просит выполнить %s.%s\n", p.Agent, p.Server, p.Tool)
+	if p.Session != "" {
+		fmt.Fprintf(&b, "Сессия: %s\n", p.Session)
+	}
+	if a := strings.TrimSpace(p.Args); a != "" {
+		b.WriteString("\n" + truncRunes(a, 2500) + "\n")
+	}
+	if timeout > 0 {
+		fmt.Fprintf(&b, "\nЖдёт решения до %s", p.Created.Add(timeout).Local().Format("15:04"))
+	}
+	return b.String()
+}
+
+// closeCard replaces a card's buttons with the outcome. The first outcome
+// stays: a later queue sync does not overwrite "Разрешено".
+func (c *Control) closeCard(ctx context.Context, s vault.TelegramSettings, id, outcome string) {
+	c.mu.Lock()
+	cd := c.cards[id]
+	delete(c.cards, id)
+	delete(c.decided, id)
+	c.mu.Unlock()
+	if cd == nil || cd.msgID == 0 {
+		return
+	}
+	c.edit(ctx, s.ChatID, cd.msgID, cd.text+"\n\n"+outcome)
+}
+
+func (c *Control) send(ctx context.Context, chat int64, body string, rows [][]map[string]string) (int64, error) {
+	p := url.Values{"chat_id": {strconv.FormatInt(chat, 10)}, "text": {body}}
+	if len(rows) > 0 {
+		kb, _ := json.Marshal(map[string]any{"inline_keyboard": rows})
+		p.Set("reply_markup", string(kb))
+	}
+	r, err := c.T.api(ctx, "sendMessage", p)
+	if err != nil {
+		return 0, err
+	}
+	var sent struct {
+		MessageID int64 `json:"message_id"`
+	}
+	_ = json.Unmarshal(r, &sent)
+	return sent.MessageID, nil
+}
+
+// edit replaces a message's text; without reply_markup its buttons go away.
+func (c *Control) edit(ctx context.Context, chat, msg int64, body string) {
+	p := url.Values{"chat_id": {strconv.FormatInt(chat, 10)}, "message_id": {strconv.FormatInt(msg, 10)}, "text": {truncRunes(body, 4096)}}
+	if _, err := c.T.api(ctx, "editMessageText", p); err != nil {
+		slog.Warn("telegram control: edit", "err", err)
+	}
+}
+
+func (c *Control) answerCallback(ctx context.Context, id, note string) {
+	p := url.Values{"callback_query_id": {id}}
+	if note != "" {
+		p.Set("text", note)
+	}
+	_, _ = c.T.api(ctx, "answerCallbackQuery", p)
+}
+
+func truncRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
+}

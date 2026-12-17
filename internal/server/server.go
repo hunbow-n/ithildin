@@ -37,10 +37,12 @@ import (
 
 // Daemon holds the running services.
 type Daemon struct {
-	Dir      string
-	Store    *vault.Store
-	Hub      *hub.Hub
-	Audit    *hub.Audit
+	Dir   string
+	Store *vault.Store
+	Hub   *hub.Hub
+	Audit *hub.Audit
+	// Control: the owner's Telegram control chat (approvals, questions).
+	Control  *builtin.Control
 	Tunlock  *tunlock.Reader
 	Proxy    *proxy.Proxy
 	Chats    *chats.Store
@@ -154,7 +156,15 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 		Instructions: d.instructionsForAgents, ProposeInstructions: d.proposeInstructions, Remember: d.remember,
 		AgentApprovals: d.agentApprovals, Integrations: func() any { return d.agentIntegrations() },
 		ResolveProjects: d.resolveProjects})
-	d.Hub.AddBuiltin(&builtin.Telegram{Store: store})
+	tg := &builtin.Telegram{Store: store}
+	d.Control = &builtin.Control{T: tg, Approvals: d.Hub.Approvals, Settings: func() vault.TelegramSettings {
+		if t := d.Store.Snapshot().Settings.Telegram; t != nil {
+			return *t
+		}
+		return vault.TelegramSettings{}
+	}}
+	tg.Control = d.Control
+	d.Hub.AddBuiltin(tg)
 	if os.Getenv("ITHIL_CHATS") != "0" {
 		cs, err := chats.Open(filepath.Join(dir, "chats.ith"), store.DeriveKey("chats"))
 		if err != nil {
@@ -376,6 +386,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		go d.syncChats(ctx)
 	}
 	go d.keepIntegrations(ctx)
+	go d.Control.Run(ctx)
 	srv := &http.Server{Handler: d.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	srv.RegisterOnShutdown(func() {
 		d.Hub.Approvals.InterruptAll()

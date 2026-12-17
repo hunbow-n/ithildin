@@ -51,6 +51,10 @@ Agents
 Chat archive (Claude Code, Codex, Qwen, OpenCode, DeepSeek Harness, Antigravity)
   ithil chats search QUERY | show ID | projects | sync | status
 
+Telegram control chat (bot token in secret telegram/bot)
+  ithil telegram setup CHAT_ID OWNER_ID [--no-approvals]   approvals with buttons, agents' questions
+  ithil telegram status | off
+
 Other
   ithil approvals [allow|deny ID]
   ithil activity [-n 50]
@@ -89,6 +93,8 @@ func main() {
 		err = cmdRun(args)
 	case "approvals":
 		err = cmdApprovals(args)
+	case "telegram":
+		err = cmdTelegram(args)
 	case "activity":
 		err = cmdActivity(args)
 	case "mask":

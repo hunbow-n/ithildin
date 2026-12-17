@@ -24,6 +24,9 @@ type Telegram struct {
 	SecretName string // default "telegram/bot"
 	BaseURL    string // default https://api.telegram.org
 	Client     *http.Client
+	// Control, when set and configured, owns the bot's updates: get_updates
+	// reads its inbox, and ask, wait_answer and notify use its chat.
+	Control *Control
 
 	mu     sync.Mutex
 	offset int64
@@ -50,6 +53,19 @@ func (t *Telegram) Tools() []*mcp.Tool {
 				"text":                str("Message text, up to 4096 characters"),
 				"reply_to_message_id": {Type: "integer"},
 			}, "chat_id", "text")},
+		{Name: "notify", Description: "Send a message to the owner's Ithildin control chat in Telegram (set with `ithil telegram setup`): results, short reports, heads-up. No chat_id needed.",
+			InputSchema: obj(map[string]*jsonschema.Schema{"text": str("Message text, up to 3900 characters")}, "text")},
+		{Name: "ask", Description: "Ask the owner a question in the Ithildin control chat in Telegram and wait for the answer: a button from options or a reply with any text. Waits up to wait_seconds; if there is no answer yet, returns pending with question_id — call wait_answer with it. Use it instead of stopping when you need the owner's decision.",
+			InputSchema: obj(map[string]*jsonschema.Schema{
+				"text":         str("The question: what you need decided, the options and what happens after each, briefly"),
+				"options":      {Type: "array", Items: &jsonschema.Schema{Type: "string"}, Description: "Up to 8 answer buttons, e.g. [\"Да, мержим\", \"Нет\"]. The owner can also reply with text"},
+				"wait_seconds": {Type: "integer", Description: "How long to wait for the answer in this call, 0-600, default 50"},
+			}, "text")},
+		{Name: "wait_answer", Description: "Wait for the owner's answer to a question from ask.",
+			InputSchema: obj(map[string]*jsonschema.Schema{
+				"question_id":  str("question_id from ask"),
+				"wait_seconds": {Type: "integer", Description: "0-600, default 50"},
+			}, "question_id"), Annotations: readOnly()},
 	}
 }
 
@@ -60,6 +76,11 @@ type tgResp struct {
 }
 
 func (t *Telegram) api(ctx context.Context, method string, params url.Values) (json.RawMessage, error) {
+	return t.call(ctx, method, params, 30*time.Second)
+}
+
+// call is api with its own timeout, for long polling.
+func (t *Telegram) call(ctx context.Context, method string, params url.Values, timeout time.Duration) (json.RawMessage, error) {
 	name := t.SecretName
 	if name == "" {
 		name = "telegram/bot"
@@ -74,7 +95,7 @@ func (t *Telegram) api(ctx context.Context, method string, params url.Values) (j
 	}
 	c := t.Client
 	if c == nil {
-		c = &http.Client{Timeout: 30 * time.Second}
+		c = &http.Client{Timeout: timeout}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/bot"+token+"/"+method, strings.NewReader(params.Encode()))
 	if err != nil {
@@ -134,11 +155,14 @@ type Message struct {
 
 func (t *Telegram) Call(ctx context.Context, agent vault.Agent, tool string, args json.RawMessage) (*mcp.CallToolResult, error) {
 	var in struct {
-		Limit    int    `json:"limit"`
-		MarkRead *bool  `json:"mark_read"`
-		ChatID   int64  `json:"chat_id"`
-		Text     string `json:"text"`
-		ReplyTo  int64  `json:"reply_to_message_id"`
+		Limit      int      `json:"limit"`
+		MarkRead   *bool    `json:"mark_read"`
+		ChatID     int64    `json:"chat_id"`
+		Text       string   `json:"text"`
+		ReplyTo    int64    `json:"reply_to_message_id"`
+		Options    []string `json:"options"`
+		Wait       *int     `json:"wait_seconds"`
+		QuestionID string   `json:"question_id"`
 	}
 	if len(args) > 0 {
 		if err := json.Unmarshal(args, &in); err != nil {
@@ -155,6 +179,10 @@ func (t *Telegram) Call(ctx context.Context, agent vault.Agent, tool string, arg
 	case "get_updates":
 		if in.Limit <= 0 || in.Limit > 100 {
 			in.Limit = 50
+		}
+		if t.Control.On() {
+			msgs := t.Control.take(in.Limit, in.MarkRead == nil || *in.MarkRead)
+			return text(map[string]any{"messages": msgs, "count": len(msgs)}), nil
 		}
 		t.mu.Lock()
 		off := t.offset
@@ -217,6 +245,51 @@ func (t *Telegram) Call(ctx context.Context, agent vault.Agent, tool string, arg
 		}
 		_ = json.Unmarshal(r, &sent)
 		return text(fmt.Sprintf("Sent, message_id %d", sent.MessageID)), nil
+	case "notify":
+		if t.Control == nil {
+			return nil, fmt.Errorf("the control chat is not available")
+		}
+		if strings.TrimSpace(in.Text) == "" {
+			return nil, fmt.Errorf("text is required")
+		}
+		if err := t.Control.Notify(ctx, agentLabel(agent), in.Text); err != nil {
+			return nil, err
+		}
+		return text("Sent to the control chat"), nil
+	case "ask", "wait_answer":
+		if t.Control == nil {
+			return nil, fmt.Errorf("the control chat is not available")
+		}
+		wait := 50
+		if in.Wait != nil {
+			wait = max(0, min(*in.Wait, 600))
+		}
+		id := in.QuestionID
+		if tool == "ask" {
+			if strings.TrimSpace(in.Text) == "" {
+				return nil, fmt.Errorf("text is required")
+			}
+			var err error
+			if id, err = t.Control.Ask(ctx, agentLabel(agent), in.Text, in.Options); err != nil {
+				return nil, err
+			}
+		}
+		answer, by, done, err := t.Control.Await(ctx, id, time.Duration(wait)*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		if !done {
+			return text(map[string]any{"pending": true, "question_id": id, "hint": "No answer yet; call wait_answer with this question_id"}), nil
+		}
+		return text(map[string]any{"answer": answer, "by": by, "question_id": id}), nil
 	}
 	return nil, fmt.Errorf("unknown tool %q", tool)
+}
+
+// agentLabel is how an agent is named in the control chat.
+func agentLabel(a vault.Agent) string {
+	if a.Name != "" {
+		return a.Name
+	}
+	return "агент"
 }

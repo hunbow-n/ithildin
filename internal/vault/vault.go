@@ -112,6 +112,18 @@ type Settings struct {
 	// ClaudeStatusLine: Ithildin's status line (limits, context) in every
 	// Claude account. Nil means on.
 	ClaudeStatusLine *bool `json:"claude_status_line,omitempty"`
+	// Telegram: the owner's control chat for the bot in secret telegram/bot.
+	// Nil means off.
+	Telegram *TelegramSettings `json:"telegram,omitempty"`
+}
+
+// TelegramSettings: the chat where approvals and agents' questions go,
+// and the only user whose buttons and replies count.
+type TelegramSettings struct {
+	ChatID  int64 `json:"chat_id"`
+	OwnerID int64 `json:"owner_id"`
+	// Approvals: post calls that wait for approval with Allow/Deny buttons.
+	Approvals bool `json:"approvals"`
 }
 
 // ClaudeStatusLineOn reports whether Ithildin's status line is wanted.
