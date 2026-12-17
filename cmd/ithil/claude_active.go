@@ -135,6 +135,9 @@ func runActiveClaude(c *client, name string, args []string, adopt bool) error {
 				return err
 			}
 			syncClaudeStatusLine(c, profile.Name)
+			if err := bringActiveClaudeSession(dir, args); err != nil {
+				return err
+			}
 		}
 		return runUnderTunlock(effective, "/usr/bin/env", claudeEnvironment(dir, bin, args)...)
 	}
