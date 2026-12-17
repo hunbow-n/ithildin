@@ -226,7 +226,7 @@ func (c *Control) onCallback(ctx context.Context, s vault.TelegramSettings, id s
 		}
 		if c.resolve(q, q.options[i], "button") {
 			c.answerCallback(ctx, id, "Ответ отправлен агенту")
-			c.edit(ctx, q.chat, q.msgID, q.text+"\n\n→ "+q.options[i])
+			c.markAnswered(ctx, q, q.options[i])
 		} else {
 			c.answerCallback(ctx, id, "Вопрос уже закрыт")
 		}
@@ -242,7 +242,7 @@ func (c *Control) onMessage(ctx context.Context, s vault.TelegramSettings, updat
 	}
 	if s.ChatID != 0 && m.Chat.ID == s.ChatID && m.From != nil && m.From.ID == s.OwnerID && body != "" {
 		if q := c.questionFor(m); q != nil && c.resolve(q, body, "reply") {
-			c.edit(ctx, q.chat, q.msgID, q.text+"\n\n→ "+body)
+			c.markAnswered(ctx, q, body)
 			return
 		}
 	}
@@ -273,7 +273,7 @@ func (c *Control) questionFor(m *ctlMessage) *question {
 		if q.answer != "" || q.chat != m.Chat.ID || c.expired(q) {
 			continue
 		}
-		if m.ReplyTo != nil && q.msgID == m.ReplyTo.MessageID {
+		if m.ReplyTo != nil && q.msgID != 0 && q.msgID == m.ReplyTo.MessageID {
 			return q
 		}
 		open = append(open, q)
@@ -282,6 +282,17 @@ func (c *Control) questionFor(m *ctlMessage) *question {
 		return open[0]
 	}
 	return nil
+}
+
+// markAnswered shows the answer under the question. Before Ask has the
+// message ID there is nothing to edit yet; Ask does it then.
+func (c *Control) markAnswered(ctx context.Context, q *question, answer string) {
+	c.mu.Lock()
+	chat, id, text := q.chat, q.msgID, q.text+"\n\n→ "+answer
+	c.mu.Unlock()
+	if id != 0 {
+		c.edit(ctx, chat, id, text)
+	}
 }
 
 // expired: an old question no longer takes answers.
@@ -348,6 +359,10 @@ func (c *Control) Ask(ctx context.Context, from, body string, options []string) 
 		return "", err
 	}
 	q.msgID = id
+	if q.answer != "" { // answered before the send returned: show it now
+		chat, text := q.chat, q.text+"\n\n→ "+q.answer
+		go c.edit(context.WithoutCancel(ctx), chat, id, text)
+	}
 	return q.id, nil
 }
 
@@ -355,6 +370,10 @@ func (c *Control) Ask(ctx context.Context, from, body string, options []string) 
 func (c *Control) Await(ctx context.Context, id string, wait time.Duration) (answer, by string, done bool, err error) {
 	c.mu.Lock()
 	q := c.questions[id]
+	if q != nil && q.answer == "" && c.expired(q) {
+		delete(c.questions, id)
+		q = nil
+	}
 	c.mu.Unlock()
 	if q == nil {
 		return "", "", false, fmt.Errorf("no question %q: it expired or Ithildin restarted; ask again", id)
@@ -437,6 +456,14 @@ func (c *Control) syncCards(ctx context.Context) {
 		c.mu.Unlock()
 		if known {
 			continue
+		}
+		// the chat may change while cards are being sent: never post
+		// arguments to a chat that is no longer the control chat
+		if s = c.Settings(); s.ChatID == 0 || !s.Approvals {
+			c.mu.Lock()
+			delete(c.cards, p.ID)
+			c.mu.Unlock()
+			return
 		}
 		body := cardText(p, c.Approvals.Timeout)
 		rows := [][]map[string]string{{

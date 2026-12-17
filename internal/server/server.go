@@ -158,10 +158,13 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 		ResolveProjects: d.resolveProjects})
 	tg := &builtin.Telegram{Store: store}
 	d.Control = &builtin.Control{T: tg, Approvals: d.Hub.Approvals, Settings: func() vault.TelegramSettings {
-		if t := d.Store.Snapshot().Settings.Telegram; t != nil {
-			return *t
-		}
-		return vault.TelegramSettings{}
+		var t vault.TelegramSettings // read for every update: View, not a copy of the whole vault
+		d.Store.View(func(st *vault.State) {
+			if st.Settings.Telegram != nil {
+				t = *st.Settings.Telegram
+			}
+		})
+		return t
 	}}
 	tg.Control = d.Control
 	d.Hub.AddBuiltin(tg)

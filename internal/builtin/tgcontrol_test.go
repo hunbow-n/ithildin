@@ -31,6 +31,8 @@ type fakeBot struct {
 	sent    []form
 	edits   []form
 	answers []string
+	// sendHook runs inside sendMessage with mu held (it may unlock and relock)
+	sendHook func()
 }
 
 type form = map[string]string
@@ -63,6 +65,10 @@ func (b *fakeBot) handler(t *testing.T) http.HandlerFunc {
 			}
 			fmt.Fprintf(w, `{"ok":true,"result":[%s]}`, strings.Join(out, ","))
 		case "sendMessage":
+			if h := b.sendHook; h != nil {
+				b.sendHook = nil
+				h()
+			}
 			b.msgID++
 			f["message_id"] = fmt.Sprint(b.msgID)
 			b.sent = append(b.sent, f)
@@ -404,5 +410,49 @@ func TestTelegramBadTokenNotLeaked(t *testing.T) {
 	_, err = tg.Call(context.Background(), vault.Agent{}, "get_me", nil)
 	if err == nil || strings.Contains(err.Error(), "secret%zz") || strings.Contains(err.Error(), "123:abc") {
 		t.Fatalf("error %v", err)
+	}
+}
+
+// Review of #185, second pass: an answer that comes before Ask has the
+// message ID is kept and shown once the ID is known; no data race.
+func TestControlAnswerBeforeMessageID(t *testing.T) {
+	c, _, bot, _ := newControl(t, true)
+	bot.mu.Lock()
+	bot.sendHook = func() { // the owner answers while sendMessage is in flight
+		bot.mu.Unlock()
+		waitFor(t, "registered", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.questions) == 1 })
+		bot.push(message(testOwner, testChat, "да", 0))
+		waitFor(t, "answered", func() bool {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			for _, q := range c.questions {
+				return q.answer != ""
+			}
+			return false
+		})
+		bot.mu.Lock()
+	}
+	bot.mu.Unlock()
+	id, err := c.Ask(context.Background(), "a", "Вопрос", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, _, done, _ := c.Await(context.Background(), id, 0); !done || a != "да" {
+		t.Fatalf("answer lost: %q %v", a, done)
+	}
+	waitFor(t, "edited", func() bool { _, e, _ := bot.snapshot(); return len(e) == 1 })
+}
+
+func TestControlExpiredQuestionNotAwaited(t *testing.T) {
+	c, _, _, _ := newControl(t, true)
+	id, err := c.Ask(context.Background(), "a", "q", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	c.questions[id].created = time.Now().Add(-questionTTL - time.Minute)
+	c.mu.Unlock()
+	if _, _, _, err := c.Await(context.Background(), id, time.Second); err == nil {
+		t.Fatal("waited on an expired question")
 	}
 }
