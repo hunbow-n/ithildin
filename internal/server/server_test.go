@@ -722,3 +722,81 @@ func TestPendingApprovalInterruptedAcrossRestartCannotReplay(t *testing.T) {
 		t.Fatalf("interrupted approval %s not found in activity: %+v", approvalID, events)
 	}
 }
+
+func TestIthilStatusAndInstructionsShowEffectiveApprovalMode(t *testing.T) {
+	e := setup(t)
+	var created struct {
+		Token string `json:"token"`
+	}
+	e.api(t, "POST", "/api/agents", map[string]any{"name": "claude"}, &created)
+	s := e.client(t, created.Token)
+
+	// Default mode is none: instructions and ithil__status both report fake=none.
+	instr := s.InitializeResult().Instructions
+	if strings.Contains(instr, "Tools that change something wait for the user's approval") {
+		t.Fatalf("instructions still promise unconditional approval: %q", instr)
+	}
+	if !strings.Contains(instr, "fake=none") || !strings.Contains(instr, "ithil__remember") {
+		t.Fatalf("initial instructions missing effective policy: %q", instr)
+	}
+
+	readStatus := func(cs *mcp.ClientSession) map[string]struct {
+		Approval   string   `json:"approval"`
+		WriteTools []string `json:"write_tools"`
+		ReadTools  []string `json:"read_tools"`
+	} {
+		t.Helper()
+		r, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "ithil__status"})
+		if err != nil || r.IsError {
+			t.Fatalf("ithil__status: %v %q", err, resultText(r))
+		}
+		var body struct {
+			Servers []struct {
+				Name       string   `json:"name"`
+				Approval   string   `json:"approval"`
+				WriteTools []string `json:"write_tools"`
+				ReadTools  []string `json:"read_tools"`
+			} `json:"servers"`
+		}
+		if err := json.Unmarshal([]byte(resultText(r)), &body); err != nil {
+			t.Fatalf("decode ithil__status: %v\n%s", err, resultText(r))
+		}
+		out := map[string]struct {
+			Approval   string   `json:"approval"`
+			WriteTools []string `json:"write_tools"`
+			ReadTools  []string `json:"read_tools"`
+		}{}
+		for _, srv := range body.Servers {
+			out[srv.Name] = struct {
+				Approval   string   `json:"approval"`
+				WriteTools []string `json:"write_tools"`
+				ReadTools  []string `json:"read_tools"`
+			}{Approval: srv.Approval, WriteTools: srv.WriteTools, ReadTools: srv.ReadTools}
+		}
+		return out
+	}
+
+	st := readStatus(s)
+	if st["fake"].Approval != "none" {
+		t.Fatalf("initial ithil__status fake approval = %q, want none", st["fake"].Approval)
+	}
+	if !slices.Equal(st["ithil"].WriteTools, []string{"remember"}) {
+		t.Fatalf("ithil built-in write_tools = %v, want [remember]", st["ithil"].WriteTools)
+	}
+
+	// Switch fake to writes: existing open session sees live effective mode via ithil__status,
+	// and a new session sees fake=writes in its instructions.
+	if code := e.api(t, "POST", "/api/servers/fake/approval", map[string]string{"mode": "writes"}, nil); code != 200 {
+		t.Fatalf("set writes: %d", code)
+	}
+	e.d.Hub.Sync(context.Background())
+
+	st = readStatus(s)
+	if st["fake"].Approval != "writes" {
+		t.Fatalf("live ithil__status fake approval = %q, want writes", st["fake"].Approval)
+	}
+	s2 := e.client(t, created.Token)
+	if !strings.Contains(s2.InitializeResult().Instructions, "fake=writes") {
+		t.Fatalf("new session instructions missing fake=writes: %q", s2.InitializeResult().Instructions)
+	}
+}

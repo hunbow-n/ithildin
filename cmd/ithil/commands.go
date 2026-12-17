@@ -83,6 +83,9 @@ func cmdStatus() error {
 		Box     map[string]any `json:"box"`
 		Servers []struct {
 			Name, Kind, State, Error string
+			Approval                 string   `json:"approval,omitempty"`
+			WriteTools               []string `json:"write_tools,omitempty"`
+			ReadTools                []string `json:"read_tools,omitempty"`
 			Tools                    int
 		} `json:"servers"`
 	}
@@ -118,15 +121,44 @@ func cmdStatus() error {
 	}
 	fmt.Printf("Vault     %v secrets, %v agents, %v pending approvals\n\n", b["secrets"], b["agents"], b["pending"])
 	w := table()
-	fmt.Fprintln(w, "SERVER\tKIND\tSTATE\tTOOLS\tNOTE")
+	fmt.Fprintln(w, "SERVER\tKIND\tSTATE\tAPPROVAL\tTOOLS\tNOTE")
 	for _, s := range st.Servers {
 		note := s.Error
 		if len(note) > 70 {
 			note = note[:70] + "…"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\n", s.Name, s.Kind, s.State, s.Tools, note)
+		approval := formatApproval(s.Kind, s.Approval, s.WriteTools, s.ReadTools)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%s\n", s.Name, s.Kind, s.State, approval, s.Tools, note)
 	}
 	return w.Flush()
+}
+
+func formatApproval(kind, mode string, writeTools, readTools []string) string {
+	if kind == "builtin" || mode == "" {
+		return "-"
+	}
+	readSet := map[string]bool{}
+	for _, t := range readTools {
+		readSet[t] = true
+	}
+	ask := 0
+	for _, t := range writeTools {
+		if !readSet[t] {
+			ask++
+		}
+	}
+	skip := len(readSet)
+	if ask == 0 && skip == 0 {
+		return mode
+	}
+	var ex []string
+	if ask > 0 {
+		ex = append(ex, fmt.Sprintf("+%d ask", ask))
+	}
+	if skip > 0 {
+		ex = append(ex, fmt.Sprintf("-%d skip", skip))
+	}
+	return fmt.Sprintf("%s (%s)", mode, strings.Join(ex, ", "))
 }
 
 // --- secrets ---------------------------------------------------------------
@@ -181,20 +213,22 @@ func cmdSecret(args []string) error {
 // --- servers ---------------------------------------------------------------
 
 type serverJSON struct {
-	Name     string            `json:"name"`
-	Kind     string            `json:"kind"`
-	Command  string            `json:"command,omitempty"`
-	Args     []string          `json:"args,omitempty"`
-	Env      map[string]string `json:"env,omitempty"`
-	URL      string            `json:"url,omitempty"`
-	Headers  map[string]string `json:"headers,omitempty"`
-	Enabled  bool              `json:"enabled"`
-	Draft    bool              `json:"draft,omitempty"`
-	Approval string            `json:"approval,omitempty"`
-	Note     string            `json:"note,omitempty"`
-	State    string            `json:"state,omitempty"`
-	Error    string            `json:"error,omitempty"`
-	Tools    int               `json:"tools,omitempty"`
+	Name       string            `json:"name"`
+	Kind       string            `json:"kind"`
+	Command    string            `json:"command,omitempty"`
+	Args       []string          `json:"args,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	URL        string            `json:"url,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	Enabled    bool              `json:"enabled"`
+	Draft      bool              `json:"draft,omitempty"`
+	Approval   string            `json:"approval,omitempty"`
+	WriteTools []string          `json:"write_tools,omitempty"`
+	ReadTools  []string          `json:"read_tools,omitempty"`
+	Note       string            `json:"note,omitempty"`
+	State      string            `json:"state,omitempty"`
+	Error      string            `json:"error,omitempty"`
+	Tools      int               `json:"tools,omitempty"`
 }
 
 type oauthClientInfo struct {
@@ -257,10 +291,7 @@ func cmdServer(args []string) error {
 					state = state[:50] + "…"
 				}
 			}
-			approval := s.Approval
-			if approval == "" {
-				approval = "-" // built-in servers have no approval mode
-			}
+			approval := formatApproval(s.Kind, s.Approval, s.WriteTools, s.ReadTools)
 			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%s\n", s.Name, s.Kind, state, approval, s.Tools, target)
 		}
 		return w.Flush()
@@ -325,7 +356,7 @@ func cmdServer(args []string) error {
 		return c.do("DELETE", "/api/servers/"+url.PathEscape(args[1]), nil, nil)
 	case "approval":
 		if len(args) != 3 {
-			return errors.New("usage: ithil server approval NAME none|writes|all")
+			return errors.New("usage: ithil server approval NAME none|writes|all (default none; writes is heuristic: tool name and untrusted upstream hints)")
 		}
 		return c.do("POST", "/api/servers/"+url.PathEscape(args[1])+"/approval", map[string]string{"mode": args[2]}, nil)
 	case "confirm", "enable", "disable", "reconnect":
