@@ -107,8 +107,8 @@ func approvalOverviewSummary(_ specs: [ApprovalSpec], ru: Bool) -> (text: String
                 : "Подтверждения MCP: выключены для всех \(active.count) серверов (по умолчанию: none)")
             : "MCP approvals: off for all \(active.count) \(enForm(active.count, "server", "servers")) (default: none)"
         let detail = ru
-            ? "Вызовы выполняются без вопросов (кроме встроенного ithil__remember). Настраивается для каждого сервера в разделе «Серверы»."
-            : "Tool calls run without asking (except built-in ithil__remember). Configure per server in Servers."
+            ? "Вызовы выполняются без вопросов (кроме встроенного ithil__remember). Настраивается для каждого сервера в разделе «MCP-серверы»."
+            : "Tool calls run without asking (except built-in ithil__remember). Configure per server in MCP servers."
         return (text, detail, true)
     }
 
@@ -132,8 +132,8 @@ func approvalOverviewSummary(_ specs: [ApprovalSpec], ru: Bool) -> (text: String
     let detail: String
     if writesCount > 0 {
         detail = ru
-            ? "writes — эвристика по имени и недоверенным подсказкам upstream (не гарантия безопасности). Настраивается в разделе «Серверы»."
-            : "writes is heuristic (tool name and untrusted upstream hints, not proof of safety). Configure per server in Servers."
+            ? "writes — эвристика по имени и недоверенным подсказкам upstream (не гарантия безопасности). Настраивается в разделе «MCP-серверы»."
+            : "writes is heuristic (tool name and untrusted upstream hints, not proof of safety). Configure per server in MCP servers."
     } else if noneCount > 0 {
         detail = ru
             ? "Серверы в режиме none выполняются без вопросов, если инструмент не указан в write_tools."
@@ -156,8 +156,8 @@ func approvalsEmptyHint(_ specs: [ApprovalSpec], ru: Bool) -> String {
     }
     if !anyAsks {
         return ru
-            ? "Ничего не ждёт. У всех активных серверов выбран режим «Никогда» (none), поэтому подтверждение просит только встроенный ithil__remember. Включить подтверждения можно в разделе «Серверы»."
-            : "Nothing is waiting. All active servers are set to Never (none), so only built-in ithil__remember asks for approval. Enable approvals per server in Servers."
+            ? "Ничего не ждёт. У всех активных серверов выбран режим «Никогда» (none), поэтому подтверждение просит только встроенный ithil__remember. Включить подтверждения можно в разделе «MCP-серверы»."
+            : "Nothing is waiting. All active servers are set to Never (none), so only built-in ithil__remember asks for approval. Enable approvals per server in MCP servers."
     }
     return ru
         ? "Ничего не ждёт. Здесь появляются вызовы серверов с включённым подтверждением (и встроенного ithil__remember); серверы в режиме none выполняются без вопросов."
