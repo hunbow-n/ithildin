@@ -59,6 +59,8 @@ type Daemon struct {
 	saveMu              sync.Mutex
 	saveTimer           *time.Timer
 	watch               sessionWatch
+	scopesMu            sync.Mutex
+	scopesSignal        chan struct{}
 }
 
 // Info is written to daemon.json so the CLI and the app can find the
@@ -437,7 +439,7 @@ func (d *Daemon) Handler() http.Handler {
 	mux.Handle("GET /events", d.agentAuth(http.HandlerFunc(d.events)))
 	mux.HandleFunc("/anthropic/{token}/", func(w http.ResponseWriter, r *http.Request) {
 		a, err := d.Store.Authenticate(r.PathValue("token"))
-		if err != nil || !(a.Allows("proxy", "") || a.Allows("*", "")) {
+		if err != nil || !a.Allows("proxy", "") {
 			http.Error(w, "unknown or expired Ithildin token", http.StatusUnauthorized)
 			return
 		}
@@ -449,6 +451,24 @@ func (d *Daemon) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok\n")) })
 	d.adminRoutes(mux)
 	return mux
+}
+
+func (d *Daemon) scopesChangedCh() <-chan struct{} {
+	d.scopesMu.Lock()
+	defer d.scopesMu.Unlock()
+	if d.scopesSignal == nil {
+		d.scopesSignal = make(chan struct{})
+	}
+	return d.scopesSignal
+}
+
+func (d *Daemon) notifyScopesChanged() {
+	d.scopesMu.Lock()
+	if d.scopesSignal != nil {
+		close(d.scopesSignal)
+		d.scopesSignal = nil
+	}
+	d.scopesMu.Unlock()
 }
 
 func (d *Daemon) agentAuth(next http.Handler) http.Handler {

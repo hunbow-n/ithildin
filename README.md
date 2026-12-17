@@ -40,7 +40,7 @@ Then open Ithildin from the menu bar.
 
 ```
 ithil status | secret set|ls|rm | server ls|add-stdio|add-http|confirm|enable|disable|reconnect|rm
-ithil agent ls|add|revoke | connect claude|codex|cursor|qwen|opencode|dsh|antigravity | run -- CMD
+ithil agent ls|add|scopes|deny|allow|revoke | connect claude|codex|cursor|qwen|opencode|dsh|antigravity | run -- CMD
 ithil import claude|opencode|dsh|antigravity [--apply] | approvals [allow|deny ID] | activity | mask
 ithil chats search QUERY | show ID | projects | sync | status
 ```
@@ -58,7 +58,18 @@ A client of your own (a dashboard of live sessions, a script) needs the daemon's
    ithil agent add office --scopes chats --save ~/.config/office/ithildin.token
    ```
 
-   Scopes are `*`, `server` or `server:tool`; without `--scopes` the token gets `*`. `--save` writes the token with mode 600, creates a missing parent folder with mode 700, and prints nothing to stdout, so an agent that runs the command never sees the token in its chat. An existing file is replaced only with `--force`. Send the token as `Authorization: Bearer <token>`.
+   Scopes are `*`, `server`, `server:tool`, or denies `-server` and `-server:tool`; without `--scopes` the token gets `*`. Denies override any allow, including `*` and exact tool scopes, and parent denies apply to all child tokens (even ones issued earlier). `--save` writes the token with mode 600, creates a missing parent folder with mode 700, and prints nothing to stdout, so an agent that runs the command never sees the token in its chat. An existing file is replaced only with `--force`. Send the token as `Authorization: Bearer <token>`.
+
+   To disable a server or one tool for an existing agent without losing access to other (or future) servers:
+
+   ```bash
+   ithil agent deny claude gitlab                  # block the whole server
+   ithil agent deny claude gitlab:create_issue     # block one tool
+   ithil agent allow claude gitlab                 # remove the deny
+   ithil agent scopes claude '*' -gitlab           # replace scopes directly
+   ```
+
+   Calls to denied tools are blocked immediately (and pending approvals for them are cancelled); in Claude Code, the removed server disappears from the tool list in a new session. An "agent" here is a token: all sessions of Claude Code share the `claude` token (and when using per-account profiles via `ithil claude`, each profile has its own `ccp-<profile>` token). Re-running `ithil connect` or toggling an integration off and on preserves its denies. Note that this limits what the model sees and can call, not a security boundary: an agent with shell access can still invoke `ithil` with `admin.token` (see #62).
 3. **Startup wait.** For up to 15 seconds after the daemon starts, `tools/list`, and calls to a server that is still connecting, wait for the servers the token's scopes reach. Built-in servers (`chats`, `ithil`) never wait, so a token scoped to `chats` answers at once.
 4. **Tokens for your agents.** A client that runs agents of its own gives each one its own token, so the activity log, approval requests and `chats__active` tell them apart. Add `ithil:issue_agent` and `ithil:revoke_agent` to the client's scopes: `*` and `ithil` do not include them, because they return tokens and an agent session must not get those. `ithil__issue_agent` issues a token named `<client>/<name>` with scopes no wider than the client's and an expiry no later than its own. `ithil__revoke_agent` revokes a token the client issued. Revoking a token, by tool, `ithil agent revoke` or in the app, also revokes every token it issued and denies their calls waiting for approval. With `ithil:agent_approvals`, `ithil__agent_approvals` lists the calls of the client's tokens that wait for approval (masked, read-only; `GET /events` sends it as `approvals` events), so the client can show which of its agents waits; only you decide, in Ithildin. With `ithil:integrations`, `ithil__integrations` lists the agent engines (name, title, installed, enabled, connected over MCP, masking, can mask; no tokens or paths), so the client can offer only the engines you turned on; switching them stays in the app. Pass the token in the agent's environment, never in its arguments. For Claude Code, use `--mcp-config` with a server named `ithildin` and the header `Authorization: Bearer ${ITHIL_AGENT_TOKEN}`.
 

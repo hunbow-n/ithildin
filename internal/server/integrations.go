@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -155,6 +156,59 @@ func (d *Daemon) issue(name string, scopes []string) (string, error) {
 	return tok, err
 }
 
+// integrationScopes returns the scopes to use when (re-)issuing an integration
+// token: the existing agent's scopes if present, otherwise remembered scopes
+// from Settings.IntegrationScopes, defaulting to ["*"].
+func (d *Daemon) integrationScopes(name string) []string {
+	st := d.Store.Snapshot()
+	for _, ag := range st.Agents {
+		if ag.Name == name && len(ag.Scopes) > 0 {
+			return append([]string(nil), ag.Scopes...)
+		}
+	}
+	if saved := st.Settings.IntegrationScopes[name]; len(saved) > 0 {
+		return append([]string(nil), saved...)
+	}
+	return []string{"*"}
+}
+
+// syncIntegrationScopes updates Settings.IntegrationScopes when an integration
+// token's scopes are edited, so a disconnect/reconnect cycle preserves them.
+func (d *Daemon) syncIntegrationScopes(name string, scopes []string) {
+	if !d.isIntegrationTokenName(name) {
+		return
+	}
+	_ = d.Store.Update(func(st *vault.State) error {
+		if slices.Equal(scopes, []string{"*"}) {
+			delete(st.Settings.IntegrationScopes, name)
+			return nil
+		}
+		if st.Settings.IntegrationScopes == nil {
+			st.Settings.IntegrationScopes = map[string][]string{}
+		}
+		st.Settings.IntegrationScopes[name] = append([]string(nil), scopes...)
+		return nil
+	})
+}
+
+func (d *Daemon) isIntegrationTokenName(name string) bool {
+	if strings.HasPrefix(name, "ccp-") && !strings.HasSuffix(name, "-proxy") {
+		return true
+	}
+	_, err := d.agentEnv().Get(name)
+	return err == nil
+}
+
+func (d *Daemon) rememberIntegrationScopes(name string) {
+	st := d.Store.Snapshot()
+	for _, ag := range st.Agents {
+		if ag.Name == name {
+			d.syncIntegrationScopes(name, ag.Scopes)
+			return
+		}
+	}
+}
+
 func (d *Daemon) validIntegrationToken(name, token string) bool {
 	a, err := d.Store.Authenticate(token)
 	return err == nil && a.Name == name
@@ -238,7 +292,7 @@ func (d *Daemon) applyIntegration(a agents.Agent, force bool) error {
 	}
 	st := a.Status()
 	if force || !st.MCP || !d.validIntegrationToken(a.Name(), st.MCPToken) {
-		tok, err := d.issue(a.Name(), []string{"*"})
+		tok, err := d.issue(a.Name(), d.integrationScopes(a.Name()))
 		if err != nil {
 			return err
 		}
@@ -259,6 +313,7 @@ func (d *Daemon) applyIntegration(a agents.Agent, force bool) error {
 }
 
 func (d *Daemon) removeIntegration(a agents.Agent) error {
+	d.rememberIntegrationScopes(a.Name())
 	err1 := a.DisableMCP()
 	err2 := a.DisableMasking()
 	_ = d.Hub.RevokeAgent(a.Name(), "")

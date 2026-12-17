@@ -136,6 +136,30 @@ func (a *Approvals) DenyAgents(ids []string) {
 	}
 }
 
+// DenyMatching removes every pending call for which match returns a non-nil
+// error and resolves it with that error.
+func (a *Approvals) DenyMatching(match func(Pending) error) {
+	type hit struct {
+		w   *waiter
+		err error
+	}
+	a.mu.Lock()
+	var hits []hit
+	for id, w := range a.pending {
+		if err := match(w.p); err != nil {
+			delete(a.pending, id)
+			hits = append(hits, hit{w: w, err: err})
+		}
+	}
+	a.mu.Unlock()
+	for _, h := range hits {
+		h.w.ch <- h.err
+	}
+	if len(hits) > 0 {
+		a.notify()
+	}
+}
+
 // InterruptAll cancels every pending call when the daemon is shutting down.
 func (a *Approvals) InterruptAll() {
 	a.mu.Lock()

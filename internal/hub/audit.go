@@ -71,6 +71,9 @@ type Event struct {
 	Masked   map[string]int `json:"masked,omitempty"`
 	Model    string         `json:"model,omitempty"`
 	Approval string         `json:"approval,omitempty"` // request id, so a link to a decided request can say how it ended
+	Actor    string         `json:"actor,omitempty"`
+	Before   []string       `json:"before,omitempty"`
+	After    []string       `json:"after,omitempty"`
 }
 
 // AuditStatus reports write and rotation diagnostics for the audit log.

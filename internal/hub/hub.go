@@ -558,17 +558,7 @@ func (h *Hub) connecting(agent vault.Agent, tool string) bool {
 		if tool != "" && !strings.HasPrefix(tool, safeName(u.Name)+"__") {
 			continue
 		}
-		if u.State == "connecting" && !u.retry && usesServer(agent, u.Name) {
-			return true
-		}
-	}
-	return false
-}
-
-// usesServer reports whether any of the agent's scopes reaches the server.
-func usesServer(agent vault.Agent, server string) bool {
-	for _, sc := range agent.Scopes {
-		if sc == "*" || sc == server || strings.HasPrefix(sc, server+":") {
+		if u.State == "connecting" && !u.retry && agent.UsesServer(u.Name) {
 			return true
 		}
 	}
@@ -587,7 +577,7 @@ func (h *Hub) approvalInstructionsLocked(agent vault.Agent) string {
 
 	var upNames []string
 	for name, u := range h.ups {
-		if u.cfg.Draft || !u.cfg.Enabled || !usesServer(agent, name) {
+		if u.cfg.Draft || !u.cfg.Enabled || !agent.UsesServer(name) {
 			continue
 		}
 		upNames = append(upNames, name)
@@ -792,21 +782,37 @@ func bindRequestDone(ctx context.Context) (context.Context, context.CancelFunc) 
 	return cctx, cancel
 }
 
-func (h *Hub) checkAuth(agent vault.Agent, server, tool string) error {
+func (h *Hub) checkAuthAgent(agent vault.Agent, server, tool string) (vault.Agent, error) {
 	if h.Store == nil {
 		if !agent.Allows(server, tool) {
-			return ErrUnauthorized
+			return vault.Agent{}, ErrUnauthorized
 		}
-		return nil
+		return agent, nil
 	}
 	cur, ok := h.Store.ActiveAgent(agent.ID)
 	if !ok {
-		return ErrRevoked
+		return vault.Agent{}, ErrRevoked
 	}
 	if !cur.Allows(server, tool) {
-		return ErrUnauthorized
+		return vault.Agent{}, ErrUnauthorized
 	}
-	return nil
+	return cur, nil
+}
+
+func (h *Hub) checkAuth(agent vault.Agent, server, tool string) error {
+	_, err := h.checkAuthAgent(agent, server, tool)
+	return err
+}
+
+// EnforceScopes immediately denies any pending approval whose agent (or any
+// ancestor) is no longer authorised for the requested server and tool.
+func (h *Hub) EnforceScopes() {
+	if h.Approvals == nil || h.Store == nil {
+		return
+	}
+	h.Approvals.DenyMatching(func(p Pending) error {
+		return h.checkAuth(vault.Agent{ID: p.AgentID()}, p.Server, p.Tool)
+	})
 }
 
 // canRetryAfterSend reports whether an in-flight call may be retried after a
@@ -919,12 +925,13 @@ func (h *Hub) callBuiltin(ctx context.Context, agent vault.Agent, b Builtin, too
 		h.Audit.Add(Event{Kind: "tool", Agent: agent.Name, Server: b.Name(), Tool: tool, Outcome: "error", Error: msg, Millis: ms(start), ArgBytes: len(args)})
 		return errResult(msg), nil
 	}
-	if err := h.checkAuth(agent, b.Name(), tool); err != nil {
+	curAgent, err := h.checkAuthAgent(agent, b.Name(), tool)
+	if err != nil {
 		msg := h.sanitizeDiag(err.Error())
 		h.Audit.Add(Event{Kind: "tool", Agent: agent.Name, Server: b.Name(), Tool: tool, Outcome: "denied", Error: msg, Millis: ms(start), ArgBytes: len(args)})
 		return errResult(msg), nil
 	}
-	res, err := b.Call(ctx, agent, tool, args)
+	res, err := b.Call(ctx, curAgent, tool, args)
 	ev := Event{Kind: "tool", Agent: agent.Name, Server: b.Name(), Tool: tool, Outcome: "ok", Millis: ms(start), ArgBytes: len(args)}
 	if err != nil {
 		ev.Outcome, ev.Error = "error", h.sanitizeDiag(err.Error())
@@ -1020,6 +1027,9 @@ func (h *Hub) callUpstream(ctx context.Context, agent vault.Agent, cfg vault.Ser
 	if h.needsGate(baseline) {
 		if err := h.Gate.Wait(ctx); err != nil {
 			return reject("blocked", err)
+		}
+		if err := h.checkAuth(agent, cfg.Name, t.Name); err != nil {
+			return reject("denied", err)
 		}
 	}
 
