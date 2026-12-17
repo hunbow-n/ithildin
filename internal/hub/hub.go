@@ -1,6 +1,6 @@
 // Package hub connects to upstream MCP servers and exposes all their tools
-// through one MCP endpoint, filtered per agent, with approvals for tools
-// that change state.
+// through one MCP endpoint, filtered per agent, with per-server approval
+// policies (default none).
 package hub
 
 import (
@@ -49,13 +49,16 @@ type Gate interface {
 
 // Upstream is the live state of one configured server.
 type Upstream struct {
-	Name      string    `json:"name"`
-	Kind      string    `json:"kind"`
-	State     string    `json:"state"` // connecting | ready | error | disabled | draft
-	Error     string    `json:"error,omitempty"`
-	Tools     int       `json:"tools"`
-	ToolNames []string  `json:"tool_names,omitempty"`
-	Since     time.Time `json:"since"`
+	Name       string    `json:"name"`
+	Kind       string    `json:"kind"`
+	State      string    `json:"state"` // connecting | ready | error | disabled | draft
+	Error      string    `json:"error,omitempty"`
+	Approval   string    `json:"approval,omitempty"`
+	WriteTools []string  `json:"write_tools,omitempty"`
+	ReadTools  []string  `json:"read_tools,omitempty"`
+	Tools      int       `json:"tools"`
+	ToolNames  []string  `json:"tool_names,omitempty"`
+	Since      time.Time `json:"since"`
 
 	cfg     vault.Server
 	session *mcp.ClientSession
@@ -317,13 +320,27 @@ func (h *Hub) Status() []Upstream {
 	var out []Upstream
 	for _, b := range h.builtins {
 		names := []string{}
+		var writeTools []string
+		ap, hasAp := b.(interface{ NeedsApproval(string) bool })
 		for _, t := range b.Tools() {
 			names = append(names, t.Name)
+			if hasAp && ap.NeedsApproval(t.Name) {
+				writeTools = append(writeTools, t.Name)
+			}
 		}
-		out = append(out, Upstream{Name: b.Name(), Kind: "builtin", State: "ready", Tools: len(names), ToolNames: names})
+		sort.Strings(writeTools)
+		out = append(out, Upstream{Name: b.Name(), Kind: "builtin", State: "ready", Tools: len(names), ToolNames: names, WriteTools: writeTools})
 	}
 	for _, u := range h.ups {
-		out = append(out, *u)
+		cp := *u
+		cp.Approval = u.cfg.ApprovalMode()
+		if len(u.cfg.WriteTools) > 0 {
+			cp.WriteTools = append([]string(nil), u.cfg.WriteTools...)
+		}
+		if len(u.cfg.ReadTools) > 0 {
+			cp.ReadTools = append([]string(nil), u.cfg.ReadTools...)
+		}
+		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -558,24 +575,100 @@ func usesServer(agent vault.Agent, server string) bool {
 	return false
 }
 
+// approvalInstructionsLocked describes the actual approval policy and the
+// effective mode of each enabled server visible to agent. Caller holds h.mu.RLock.
+func (h *Hub) approvalInstructionsLocked(agent vault.Agent) string {
+	parts := []string{
+		"Approvals are per server (default: none); " +
+			"writes is heuristic (name/untrusted upstream hints, not proof of safety); " +
+			"all asks every call; read_tools skip, write_tools force. " +
+			"Never assume approval; do not retry if denied.",
+	}
+
+	var upNames []string
+	for name, u := range h.ups {
+		if u.cfg.Draft || !u.cfg.Enabled || !usesServer(agent, name) {
+			continue
+		}
+		upNames = append(upNames, name)
+	}
+	sort.Strings(upNames)
+	if len(upNames) > 0 {
+		entries := make([]string, 0, len(upNames))
+		for _, name := range upNames {
+			cfg := h.ups[name].cfg
+			entry := name + "=" + cfg.ApprovalMode()
+			readSet := map[string]bool{}
+			var readTools, writeTools []string
+			for _, t := range cfg.ReadTools {
+				readSet[t] = true
+				if agent.Allows(name, t) {
+					readTools = append(readTools, t)
+				}
+			}
+			for _, t := range cfg.WriteTools {
+				if !readSet[t] && agent.Allows(name, t) {
+					writeTools = append(writeTools, t)
+				}
+			}
+			sort.Strings(readTools)
+			sort.Strings(writeTools)
+			var ex []string
+			if len(writeTools) > 0 {
+				ex = append(ex, "always ask: "+strings.Join(writeTools, ", "))
+			}
+			if len(readTools) > 0 {
+				ex = append(ex, "never ask: "+strings.Join(readTools, ", "))
+			}
+			if len(ex) > 0 {
+				entry += " (" + strings.Join(ex, "; ") + ")"
+			}
+			entries = append(entries, entry)
+		}
+		parts = append(parts, "Modes: "+strings.Join(entries, ", ")+".")
+	}
+
+	var builtinAsk []string
+	for _, b := range h.builtins {
+		ap, ok := b.(interface{ NeedsApproval(string) bool })
+		if !ok {
+			continue
+		}
+		for _, t := range b.Tools() {
+			if agent.Allows(b.Name(), t.Name) && ap.NeedsApproval(t.Name) {
+				builtinAsk = append(builtinAsk, ToolName(b.Name(), t.Name))
+			}
+		}
+	}
+	sort.Strings(builtinAsk)
+	if len(builtinAsk) > 0 {
+		parts = append(parts, "Built-in asks: "+strings.Join(builtinAsk, ", ")+".")
+	}
+
+	if agent.Allows("ithil", "status") {
+		parts = append(parts, "Use ithil__status for live modes.")
+	}
+	return strings.Join(parts, " ")
+}
+
 // ServerFor builds the MCP server an agent sees.
 func (h *Hub) ServerFor(agent vault.Agent) *mcp.Server {
 	extra := ""
 	if h.Instructions != nil {
 		extra = h.Instructions(agent)
 	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	approval := h.approvalInstructionsLocked(agent)
 	srv := mcp.NewServer(&mcp.Implementation{Name: "ithildin", Title: "Ithildin", Version: Version}, &mcp.ServerOptions{
 		Instructions: "Ithildin: one endpoint for the user's integrations. Tool names are <server>__<tool>. " +
 			"Secrets are injected by Ithildin; never ask the user for keys or tokens. " +
-			"Tools that change something wait for the user's approval in the Ithildin app; if a call is denied, do not retry it. " +
-			"Use ithil__status to see which servers are connected. " +
+			approval + " " +
 			"The user's past conversations with every agent are archived: before starting a task that the user may have done before " +
 			"(a report, a setup, a document, a recurring chore), call chats__search with the task in the user's words plus 2-4 variants, " +
 			"read the best match with chats__get_thread, and follow how it was done then (sources, format, where the result was put). " +
 			"Tell the user which past chat you used. Also search when the user refers to something discussed earlier." + extra,
 	})
-	h.mu.RLock()
-	defer h.mu.RUnlock()
 	for _, b := range h.builtins {
 		b := b
 		for _, t := range b.Tools() {

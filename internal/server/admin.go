@@ -137,7 +137,7 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 		}
 		for _, u := range status {
 			if u.Kind == "builtin" {
-				out = append(out, serverView{Server: vault.Server{Name: u.Name, Kind: "builtin", Enabled: true}, State: u.State, Tools: u.Tools, ToolNames: u.ToolNames})
+				out = append(out, serverView{Server: vault.Server{Name: u.Name, Kind: "builtin", Enabled: true, WriteTools: u.WriteTools}, State: u.State, Tools: u.Tools, ToolNames: u.ToolNames})
 			}
 		}
 		writeJSON(w, 200, out)

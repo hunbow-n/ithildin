@@ -91,11 +91,24 @@ struct ServerInfo: Codable, Identifiable, Hashable {
     var enabled: Bool?
     var draft: Bool?
     var approval: String?
+    var writeTools: [String]?
+    var readTools: [String]?
     var note: String?
     var state: String?
     var error: String?
     var tools: Int?
     var toolNames: [String]?
+
+    var approvalSpec: ApprovalSpec {
+        ApprovalSpec(
+            kind: kind,
+            enabled: enabled ?? true,
+            draft: draft == true || state == "draft",
+            approval: approval,
+            writeTools: writeTools ?? [],
+            readTools: readTools ?? []
+        )
+    }
 }
 
 struct StatusResponse: Codable, Equatable {

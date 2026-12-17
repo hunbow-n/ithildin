@@ -29,7 +29,7 @@ MCP servers
   ithil server add-stdio NAME [--env K=ref:secret]... -- COMMAND [ARGS...]
   ithil server add-http NAME URL [--header K=ref:secret]...
   ithil server confirm|enable|disable|reconnect|rm NAME
-  ithil server approval NAME none|writes|all   when to ask (default none)
+  ithil server approval NAME none|writes|all   when to ask (default none; writes is heuristic: name and untrusted upstream hints)
   ithil import claude|opencode|dsh|antigravity [--apply]  move MCP servers and their keys from an agent
 
 Agents

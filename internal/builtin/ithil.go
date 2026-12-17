@@ -64,7 +64,7 @@ func (s *Ithil) NeedsApproval(tool string) bool { return tool == "remember" }
 
 func (s *Ithil) Tools() []*mcp.Tool {
 	return []*mcp.Tool{
-		{Name: "status", Description: "Ithildin state: connected MCP servers and their tools, Tunlock exit check, masking. Read-only.",
+		{Name: "status", Description: "Ithildin state: connected MCP servers, their tools, effective approval modes (none, writes, all) and explicit write_tools/read_tools overrides, Tunlock exit check, masking. Read-only.",
 			InputSchema: obj(nil), Annotations: readOnly()},
 		{Name: "integrations", Annotations: readOnly(),
 			Description: "Agent engines Ithildin knows (Claude Code, Codex, Qwen Code, OpenCode, …): name, title, installed, " +

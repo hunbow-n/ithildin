@@ -159,8 +159,12 @@ struct OverviewView: View {
                 Text(T("\(box?.maskEntries ?? 0) values replaced by placeholders so far", "Значений заменено метками: \(box?.maskEntries ?? 0)"))
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Label(T("Actions that change something wait for your approval", "Действия, которые что-то меняют, ждут вашего подтверждения"),
-                  systemImage: "hand.raised")
+            let ap = approvalOverviewSummary(store.servers.map(\.approvalSpec), ru: Lang.ru)
+            Label(ap.text, systemImage: ap.warns ? "hand.raised.slash" : "hand.raised")
+                .foregroundStyle(ap.warns ? Color.orange : Color.primary)
+            if let detail = ap.detail {
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
         }
         if !store.pending.isEmpty {
             Card(title: T("Waiting for you", "Ждут решения")) {
@@ -292,8 +296,7 @@ struct ApprovalsView: View {
             }
         }
         if store.pending.isEmpty {
-            EmptyHint(symbol: "hand.raised", text: T("Nothing is waiting. When an agent wants to send, create or delete something, it appears here.",
-                                                       "Ничего не ждёт. Когда агент захочет что-то отправить, создать или удалить, запрос появится здесь."))
+            EmptyHint(symbol: "hand.raised", text: approvalsEmptyHint(store.servers.map(\.approvalSpec), ru: Lang.ru))
         } else {
             ForEach(store.pending) { ApprovalRow(p: $0) }
         }
@@ -346,6 +349,10 @@ struct ServersView: View {
                         if let n = s.note, !n.isEmpty {
                             Text(n).font(.caption).foregroundStyle(.secondary)
                         }
+                        if s.kind != "builtin", s.draft != true {
+                            Text(approvalServerExplanation(s.approvalSpec, ru: Lang.ru))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         if expanded == s.name, let names = s.toolNames {
                             Text(names.joined(separator: ", ")).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                         }
@@ -393,7 +400,7 @@ struct ServersView: View {
                 }
                 .pickerStyle(.menu)
                 .fixedSize()
-                .help(T("When this server's tools wait for your approval", "Когда инструменты этого сервера ждут вашего подтверждения"))
+                .help(approvalPickerHelp(ru: Lang.ru))
             }
             if s.draft == true {
                 Button(T("Confirm", "Подтвердить")) { store.act { try await API.shared.send("POST", "/api/servers/\(API.segment(s.name))/confirm") } }
