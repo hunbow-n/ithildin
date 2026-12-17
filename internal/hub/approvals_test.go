@@ -106,9 +106,13 @@ func (approvalBuiltin) Call(context.Context, vault.Agent, string, json.RawMessag
 func TestApprovalKeepsToolUseID(t *testing.T) {
 	h := newTestHub(t)
 	h.AddBuiltin(approvalBuiltin{})
+	agent, _, err := h.Store.AddAgent("claude", []string{"*"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx := context.Background()
 	ct, st := mcp.NewInMemoryTransports()
-	ss, err := h.ServerFor(vault.Agent{Name: "claude", Scopes: []string{"*"}}).Connect(ctx, st, nil)
+	ss, err := h.ServerFor(agent).Connect(ctx, st, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
