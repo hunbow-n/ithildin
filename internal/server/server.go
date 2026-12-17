@@ -123,7 +123,8 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 	d.Hub.Redact = d.redactSecrets
 	d.Hub.Instructions = d.mcpInstructions
 	d.Hub.AddBuiltin(&builtin.Ithil{Hub: d.Hub, Status: func() any { return d.boxStatus() },
-		Instructions: d.instructionsForAgents, ProposeInstructions: d.proposeInstructions, AgentApprovals: d.agentApprovals})
+		Instructions: d.instructionsForAgents, ProposeInstructions: d.proposeInstructions, AgentApprovals: d.agentApprovals,
+		Integrations: func() any { return d.agentIntegrations() }})
 	d.Hub.AddBuiltin(&builtin.Telegram{Store: store})
 	if os.Getenv("ITHIL_CHATS") != "0" {
 		cs, err := chats.Open(filepath.Join(dir, "chats.ith"), store.DeriveKey("chats"))
