@@ -135,13 +135,8 @@ func runActiveClaude(c *client, name string, args []string, adopt bool) error {
 				return err
 			}
 			syncClaudeStatusLine(c, profile.Name)
-			home, _ := os.UserHomeDir()
-			from, err := bringClaudeSession(dir, resumeSessionID(args), claudeSessionSources(vault.ClaudeProfilesDir(vault.Dir()), home))
-			if err != nil {
+			if err := bringActiveClaudeSession(dir, args); err != nil {
 				return err
-			}
-			if from != "" {
-				fmt.Fprintf(os.Stderr, "Copied this chat from %s into the active account.\n", from)
 			}
 		}
 		return runUnderTunlock(effective, "/usr/bin/env", claudeEnvironment(dir, bin, args)...)

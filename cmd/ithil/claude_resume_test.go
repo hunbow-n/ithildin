@@ -71,4 +71,15 @@ func TestBringClaudeSession(t *testing.T) {
 	if from, err := bringClaudeSession(active, "missing", sources); err != nil || from != "" {
 		t.Fatalf("missing: from %q, err %v", from, err)
 	}
+
+	// Symlinked transcripts in a source account are ignored.
+	target := filepath.Join(root, "outside.jsonl")
+	write(target, "secret", 0)
+	link := filepath.Join(other, "projects", "-repo", "s2.jsonl")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if from, err := bringClaudeSession(active, "s2", sources); err != nil || from != "" {
+		t.Fatalf("symlink: from %q, err %v", from, err)
+	}
 }

@@ -293,6 +293,9 @@ func finishClaudeSwitch(c *client, lock *os.File, profile vault.ClaudeProfile, d
 	if err := shareClaudeProfileLock(lock, profile.Name); err != nil {
 		return err
 	}
+	if err := bringActiveClaudeSession(dir, args); err != nil {
+		return err
+	}
 	fmt.Fprintf(os.Stderr, "Claude profile %s (%s). Use /login if sign-in is required.\n", profile.Name, profile.Email)
 	if err := runUnderTunlock(selected, "/usr/bin/env", claudeEnvironment(dir, claude, args)...); err != nil {
 		return err

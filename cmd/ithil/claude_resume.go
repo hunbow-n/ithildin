@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/hunbow-n/ithildin/internal/vault"
 )
 
 // resumeSessionID returns the session id of `--resume ID`, `--resume=ID` or
@@ -54,7 +56,7 @@ func bringClaudeSession(dir, id string, sources []string) (string, error) {
 		}
 		found, _ := filepath.Glob(filepath.Join(src, "projects", "*", id+".jsonl"))
 		for _, path := range found {
-			info, err := os.Stat(path)
+			info, err := os.Lstat(path)
 			if err != nil || !info.Mode().IsRegular() {
 				continue
 			}
@@ -87,6 +89,9 @@ func bringClaudeSession(dir, id string, sources []string) (string, error) {
 	defer in.Close()
 	out, err := root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return "", nil
+		}
 		return "", err
 	}
 	_, copyErr := io.Copy(out, in)
@@ -104,4 +109,18 @@ func claudeSessionSources(profilesDir, home string) []string {
 		sources = append(sources, filepath.Join(home, ".claude"))
 	}
 	return sources
+}
+
+// bringActiveClaudeSession copies a resumed chat from another account into dir
+// when missing, and prints where it came from.
+func bringActiveClaudeSession(dir string, args []string) error {
+	home, _ := os.UserHomeDir()
+	from, err := bringClaudeSession(dir, resumeSessionID(args), claudeSessionSources(vault.ClaudeProfilesDir(vault.Dir()), home))
+	if err != nil {
+		return err
+	}
+	if from != "" {
+		fmt.Fprintf(os.Stderr, "Copied this chat from %s into the active account.\n", from)
+	}
+	return nil
 }
