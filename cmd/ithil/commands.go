@@ -16,6 +16,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/hunbow-n/ithildin/internal/vault"
 	"golang.org/x/term"
 )
 
@@ -451,18 +452,83 @@ func parseScopesTTL(args []string) ([]string, time.Duration, []string, error) {
 	return scopes, ttl, rest, nil
 }
 
+type agentItem struct {
+	ID, Name, Parent string
+	Scopes           []string
+	Created, Expires time.Time
+}
+
+func findAgent(c *client, nameOrID string) (agentItem, error) {
+	var list []agentItem
+	if err := c.do("GET", "/api/agents", nil, &list); err != nil {
+		return agentItem{}, err
+	}
+	for _, a := range list {
+		if a.ID == nameOrID || a.Name == nameOrID {
+			return a, nil
+		}
+	}
+	return agentItem{}, fmt.Errorf("no agent %q", nameOrID)
+}
+
+func splitScopeArgs(args []string) []string {
+	var out []string
+	for _, a := range args {
+		for _, s := range strings.Split(a, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func inheritedDenies(list []agentItem, a agentItem) []string {
+	if a.Parent == "" {
+		return nil
+	}
+	byID := make(map[string]agentItem, len(list))
+	for _, item := range list {
+		byID[item.ID] = item
+	}
+	visited := map[string]bool{a.ID: true}
+	var out []string
+	for pid := a.Parent; pid != "" && !visited[pid]; {
+		visited[pid] = true
+		p, ok := byID[pid]
+		if !ok {
+			break
+		}
+		for _, sc := range p.Scopes {
+			if strings.HasPrefix(sc, "-") && !slices.Contains(a.Scopes, sc) && !slices.Contains(out, sc) {
+				out = append(out, sc)
+			}
+		}
+		pid = p.Parent
+	}
+	return out
+}
+
+func setAgentScopes(c *client, nameOrID string, scopes []string) (agentItem, error) {
+	a, err := findAgent(c, nameOrID)
+	if err != nil {
+		return agentItem{}, err
+	}
+	var updated agentItem
+	if err := c.do("PUT", "/api/agents/"+url.PathEscape(a.ID)+"/scopes", map[string]any{"scopes": scopes}, &updated); err != nil {
+		return agentItem{}, err
+	}
+	return updated, nil
+}
+
 func cmdAgent(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: ithil agent ls|add|revoke")
+		return errors.New("usage: ithil agent ls|add|scopes|deny|allow|revoke")
 	}
 	c := mustClient()
 	switch args[0] {
 	case "ls":
-		var list []struct {
-			ID, Name         string
-			Scopes           []string
-			Created, Expires time.Time
-		}
+		var list []agentItem
 		if err := c.do("GET", "/api/agents", nil, &list); err != nil {
 			return err
 		}
@@ -476,7 +542,11 @@ func cmdAgent(args []string) error {
 					exp += " (expired)"
 				}
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", a.Name, a.ID, strings.Join(a.Scopes, ","), exp)
+			sc := strings.Join(a.Scopes, ",")
+			if inh := inheritedDenies(list, a); len(inh) > 0 {
+				sc += " (inherited: " + strings.Join(inh, ",") + ")"
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", a.Name, a.ID, sc, exp)
 		}
 		return w.Flush()
 	case "add":
@@ -501,6 +571,88 @@ func cmdAgent(args []string) error {
 		fmt.Fprintf(os.Stderr, "Agent %s created. The token is shown once:\n", r.Agent.Name)
 		fmt.Println(r.Token)
 		fmt.Fprintf(os.Stderr, "MCP endpoint: http://%s/mcp  (Authorization: Bearer <token>)\n", listenAddr())
+		return nil
+	case "scopes":
+		if len(args) < 3 {
+			return errors.New("usage: ithil agent scopes NAME|ID SCOPE...")
+		}
+		scopes := splitScopeArgs(args[2:])
+		if len(scopes) == 0 {
+			return errors.New("usage: ithil agent scopes NAME|ID SCOPE...")
+		}
+		updated, err := setAgentScopes(c, args[1], scopes)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s: %s\n", updated.Name, strings.Join(updated.Scopes, ","))
+		return nil
+	case "deny":
+		if len(args) != 3 {
+			return errors.New("usage: ithil agent deny NAME|ID server[:tool]")
+		}
+		target := strings.TrimSpace(args[2])
+		if strings.HasPrefix(target, "-") {
+			return fmt.Errorf("pass server[:tool] without leading '-': got %q", target)
+		}
+		denyScope, err := vault.ValidateScope("-" + target)
+		if err != nil {
+			return err
+		}
+		a, err := findAgent(c, args[1])
+		if err != nil {
+			return err
+		}
+		next := append([]string(nil), a.Scopes...)
+		if !slices.Contains(next, denyScope) {
+			next = append(next, denyScope)
+		}
+		var updated agentItem
+		if err := c.do("PUT", "/api/agents/"+url.PathEscape(a.ID)+"/scopes", map[string]any{"scopes": next}, &updated); err != nil {
+			return err
+		}
+		fmt.Printf("%s: %s\n", updated.Name, strings.Join(updated.Scopes, ","))
+		return nil
+	case "allow":
+		if len(args) != 3 {
+			return errors.New("usage: ithil agent allow NAME|ID server[:tool]")
+		}
+		target := strings.TrimSpace(args[2])
+		if strings.HasPrefix(target, "-") {
+			return fmt.Errorf("pass server[:tool] without leading '-': got %q", target)
+		}
+		denyScope, err := vault.ValidateScope("-" + target)
+		if err != nil {
+			return err
+		}
+		a, err := findAgent(c, args[1])
+		if err != nil {
+			return err
+		}
+		srv, _, hasTool := strings.Cut(target, ":")
+		next := make([]string, 0, len(a.Scopes))
+		removed := false
+		for _, sc := range a.Scopes {
+			if sc == denyScope || (!hasTool && sc == "-"+srv+":*") {
+				removed = true
+				continue
+			}
+			next = append(next, sc)
+		}
+		if !removed {
+			if hasTool && (slices.Contains(a.Scopes, "-"+srv) || slices.Contains(a.Scopes, "-"+srv+":*")) {
+				return fmt.Errorf("%s is denied at server level (-%s); run 'ithil agent allow %s %s' first", srv, srv, a.Name, srv)
+			}
+			fmt.Printf("%s: no deny for %s (%s)\n", a.Name, target, strings.Join(a.Scopes, ","))
+			return nil
+		}
+		if len(next) == 0 {
+			return fmt.Errorf("removing %s would leave %s with no scopes; use 'ithil agent scopes %s SCOPE...' instead", denyScope, a.Name, a.Name)
+		}
+		var updated agentItem
+		if err := c.do("PUT", "/api/agents/"+url.PathEscape(a.ID)+"/scopes", map[string]any{"scopes": next}, &updated); err != nil {
+			return err
+		}
+		fmt.Printf("%s: %s\n", updated.Name, strings.Join(updated.Scopes, ","))
 		return nil
 	case "revoke":
 		if len(args) != 2 {
@@ -544,6 +696,9 @@ func cmdActivity(args []string) error {
 		Ms                                        float64        `json:"ms"`
 		Masked                                    map[string]int `json:"masked"`
 		Model                                     string
+		Actor                                     string   `json:"actor"`
+		Before                                    []string `json:"before"`
+		After                                     []string `json:"after"`
 	}
 	if err := mustClient().do("GET", "/api/activity?n="+n, nil, &list); err != nil {
 		return err
@@ -563,6 +718,13 @@ func cmdActivity(args []string) error {
 		}
 		if e.Model != "" {
 			detail = e.Model + " " + detail
+		}
+		if len(e.Before) > 0 || len(e.After) > 0 {
+			chg := fmt.Sprintf("[%s] -> [%s]", strings.Join(e.Before, ","), strings.Join(e.After, ","))
+			if e.Actor != "" {
+				chg = "by " + e.Actor + ": " + chg
+			}
+			detail = strings.TrimSpace(chg + " " + detail)
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%.1f\t%s\n", e.Time.Local().Format("15:04:05"), e.Kind, e.Agent, target, e.Outcome, e.Ms, detail)
 	}

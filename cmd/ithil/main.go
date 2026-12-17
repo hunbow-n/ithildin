@@ -36,6 +36,8 @@ Agents
   ithil agent ls
   ithil agent add NAME [--scopes a,b] [--ttl 720h]   prints the token once
   ithil agent add NAME --save PATH [--force]   saves it to a 600 file instead
+  ithil agent scopes NAME|ID SCOPE...          replace token scopes (prefix '-' denies)
+  ithil agent deny|allow NAME|ID server[:tool] deny or un-deny a server or tool
   ithil agent revoke NAME|ID
   ithil agents                        which agents work through Ithildin
   ithil connect claude|codex|qwen|opencode|dsh|antigravity|cursor      MCP, masking and archive for that agent

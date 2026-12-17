@@ -61,11 +61,15 @@ type Agent struct {
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
 	TokenHash string    `json:"token_hash"`
-	Scopes    []string  `json:"scopes"`           // "*", "server", "server:tool"
+	Scopes    []string  `json:"scopes"`           // "*", "server", "server:tool", "-server", "-server:tool"
 	Parent    string    `json:"parent,omitempty"` // ID of the agent that issued this one
 	Created   time.Time `json:"created"`
 	Expires   time.Time `json:"expires,omitempty"`
 	LastUsed  time.Time `json:"last_used,omitempty"`
+
+	// ancestors holds the scopes of each ancestor (parent up to root),
+	// populated by Authenticate and ActiveAgent for effective-scope checks.
+	ancestors [][]string
 }
 
 // Settings are box-wide options.
@@ -82,6 +86,9 @@ type Settings struct {
 	// Integrations: agents the user turned on; each gets MCP, masking
 	// (where the agent allows it) and the chat archive.
 	Integrations map[string]bool `json:"integrations,omitempty"`
+	// IntegrationScopes remembers customised scopes for integration tokens
+	// so re-enabling an integration does not reset denies back to "*".
+	IntegrationScopes map[string][]string `json:"integration_scopes,omitempty"`
 	// Instructions: agents that get the shared instructions (claude means
 	// every Claude account).
 	Instructions map[string]bool `json:"instructions,omitempty"`

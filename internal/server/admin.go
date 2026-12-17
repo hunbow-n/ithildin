@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/hunbow-n/ithildin/internal/chats"
+	"github.com/hunbow-n/ithildin/internal/hub"
 	"github.com/hunbow-n/ithildin/internal/tunlock"
 	"github.com/hunbow-n/ithildin/internal/vault"
 )
@@ -296,11 +298,44 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 		a.TokenHash = ""
 		writeJSON(w, 200, map[string]any{"agent": a, "token": tok})
 	})
+	h("PUT /api/agents/{id}/scopes", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Scopes []string `json:"scopes"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		oldScopes, updated, err := d.Store.SetAgentScopes(r.PathValue("id"), in.Scopes)
+		if err != nil {
+			code := 400
+			if errors.Is(err, vault.ErrNoAgent) {
+				code = 404
+			}
+			fail(w, code, err)
+			return
+		}
+		d.syncIntegrationScopes(updated.Name, updated.Scopes)
+		d.Hub.EnforceScopes()
+		d.notifyScopesChanged()
+		d.Audit.Add(hub.Event{
+			Kind:    "system",
+			Agent:   updated.Name,
+			Tool:    "agent.scopes",
+			Outcome: "ok",
+			Actor:   "admin",
+			Before:  oldScopes,
+			After:   updated.Scopes,
+		})
+		updated.TokenHash = ""
+		writeJSON(w, 200, updated)
+	})
 	h("DELETE /api/agents/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if err := d.Hub.RevokeAgent(r.PathValue("id"), ""); err != nil {
 			fail(w, 404, err)
 			return
 		}
+		d.notifyScopesChanged()
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
 
@@ -371,6 +406,9 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			}
 			if s.Integrations == nil {
 				s.Integrations = st.Settings.Integrations
+			}
+			if s.IntegrationScopes == nil {
+				s.IntegrationScopes = st.Settings.IntegrationScopes
 			}
 			if s.Instructions == nil {
 				s.Instructions = st.Settings.Instructions

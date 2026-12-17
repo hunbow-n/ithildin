@@ -2,9 +2,11 @@ package vault
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -159,5 +161,188 @@ func TestUpdateRollsBackOnError(t *testing.T) {
 	})
 	if _, err := s.Resolve("ref:keep"); err != nil {
 		t.Fatal("failed update was not rolled back")
+	}
+}
+
+func TestDenyScopes(t *testing.T) {
+	a := Agent{Scopes: []string{"*", "-gitlab"}}
+	if a.Allows("gitlab", "get_issue") || a.Allows("gitlab", "create_issue") {
+		t.Error("[" + strings.Join(a.Scopes, ",") + "] allowed gitlab")
+	}
+	if !a.Allows("sentry", "search") || !a.Allows("newserver", "any_tool") {
+		t.Error("[" + strings.Join(a.Scopes, ",") + "] blocked other servers")
+	}
+	if a.Allows("ithil", "issue_agent") {
+		t.Error("explicit tool reachable via *")
+	}
+	if a.UsesServer("gitlab") || !a.UsesServer("sentry") {
+		t.Error("UsesServer did not respect -gitlab")
+	}
+
+	b := Agent{Scopes: []string{"*", "-gitlab:create_issue"}}
+	if b.Allows("gitlab", "create_issue") {
+		t.Error("-gitlab:create_issue did not deny tool")
+	}
+	if !b.Allows("gitlab", "get_issue") || !b.UsesServer("gitlab") {
+		t.Error("-gitlab:create_issue denied other gitlab tools")
+	}
+
+	// Deny overrides exact allow, including explicitTools.
+	c := Agent{Scopes: []string{"gitlab:create_issue", "-gitlab:create_issue"}}
+	if c.Allows("gitlab", "create_issue") || c.UsesServer("gitlab") {
+		t.Error("exact allow beat exact deny")
+	}
+	d := Agent{Scopes: []string{"gitlab:create_issue", "-gitlab"}}
+	if d.Allows("gitlab", "create_issue") || d.UsesServer("gitlab") {
+		t.Error("exact allow beat server deny")
+	}
+	e := Agent{Scopes: []string{"ithil:issue_agent", "-ithil"}}
+	if e.Allows("ithil", "issue_agent") {
+		t.Error("explicit tool beat server deny")
+	}
+}
+
+func TestValidateAndSetAgentScopes(t *testing.T) {
+	s, _ := open(t)
+	a, _, err := s.AddAgent("claude", []string{"*"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range [][]string{nil, {}, {"-*"}, {"-*:*"}, {"-"}, {""}, {"--gitlab"}, {"-gitlab:"}, {":tool"}, {"gitlab:"}, {"*:tool"}, {"-gitlab "}} {
+		if _, _, err := s.SetAgentScopes(a.ID, bad); err == nil {
+			t.Errorf("SetAgentScopes accepted invalid %q", bad)
+		}
+	}
+	if _, _, err := s.SetAgentScopes("missing", []string{"*"}); !errors.Is(err, ErrNoAgent) {
+		t.Errorf("missing agent err = %v, want ErrNoAgent", err)
+	}
+	old, updated, err := s.SetAgentScopes(a.Name, []string{"*", "-gitlab:*", "-gitlab"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(old, []string{"*"}) || !slices.Equal(updated.Scopes, []string{"*", "-gitlab"}) {
+		t.Fatalf("old=%v updated=%v", old, updated.Scopes)
+	}
+}
+
+func TestParentDenyAppliesToOldChildrenAndGrandchildren(t *testing.T) {
+	s, _ := open(t)
+	p, _, err := s.AddAgent("office", []string{"*", "ithil:issue_agent"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, ctok, err := s.AddChild(p.ID, "e1", []string{"*", "ithil:issue_agent"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, gtok, err := s.AddChild(c.ID, "g1", []string{"gitlab", "sentry"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Narrow parent after child and grandchild were already issued.
+	if _, _, err := s.SetAgentScopes(p.ID, []string{"*", "-gitlab", "ithil:issue_agent"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both Authenticate and ActiveAgent enforce parent deny on old descendants.
+	for name, tok := range map[string]string{"child": ctok, "grandchild": gtok} {
+		ag, err := s.Authenticate(tok)
+		if err != nil {
+			t.Fatalf("%s auth: %v", name, err)
+		}
+		if ag.Allows("gitlab", "get_issue") || ag.UsesServer("gitlab") {
+			t.Errorf("%s still allowed gitlab after parent deny", name)
+		}
+		if !ag.Allows("sentry", "search") {
+			t.Errorf("%s lost sentry after parent denied gitlab", name)
+		}
+	}
+	if activeG, ok := s.ActiveAgent(g.ID); !ok || activeG.Allows("gitlab", "get_issue") {
+		t.Error("ActiveAgent did not enforce ancestor deny")
+	}
+
+	// Old child cannot issue a grandchild wider than the narrowed parent.
+	for _, bad := range [][]string{{"*"}, {"gitlab"}, {"gitlab:get_issue"}} {
+		if _, _, err := s.AddChild(c.ID, "bad", bad, 0); err == nil {
+			t.Errorf("old child issued %q despite narrowed parent", bad)
+		}
+	}
+	if _, _, err := s.AddChild(c.ID, "ok1", []string{"*", "-gitlab", "-telegram"}, 0); err != nil {
+		t.Errorf("narrowed wildcard child rejected: %v", err)
+	}
+	if _, _, err := s.SetAgentScopes(c.ID, []string{"*"}); err == nil {
+		t.Error("SetAgentScopes allowed child wider than narrowed parent")
+	}
+	if _, _, err := s.SetAgentScopes(c.ID, []string{"*", "-gitlab", "-telegram"}); err != nil {
+		t.Errorf("SetAgentScopes rejected valid narrower child scopes: %v", err)
+	}
+}
+
+func TestParentPositiveNarrowingAndToolDenyCovers(t *testing.T) {
+	s, _ := open(t)
+	p, _, err := s.AddAgent("office", []string{"*"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, ctok, err := s.AddChild(p.ID, "e1", []string{"gitlab", "sentry"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Narrow parent with positive scopes only (no '-'): old child still loses gitlab.
+	if _, _, err := s.SetAgentScopes(p.ID, []string{"sentry"}); err != nil {
+		t.Fatal(err)
+	}
+	ag, err := s.Authenticate(ctok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ag.Allows("gitlab", "get_issue") || ag.UsesServer("gitlab") {
+		t.Error("old child kept gitlab after parent narrowed to positive [sentry]")
+	}
+	if !ag.Allows("sentry", "search") {
+		t.Error("old child lost sentry")
+	}
+
+	// Tool-level deny on parent: child cannot claim whole server without the tool deny.
+	if _, _, err := s.SetAgentScopes(p.ID, []string{"*", "-gitlab:create_issue"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range [][]string{{"*"}, {"gitlab"}, {"gitlab:*"}, {"gitlab:create_issue"}} {
+		if _, _, err := s.AddChild(p.ID, "bad", bad, 0); err == nil {
+			t.Errorf("AddChild accepted %q despite parent -gitlab:create_issue", bad)
+		}
+	}
+	if _, _, err := s.AddChild(p.ID, "ok-srv", []string{"gitlab", "-gitlab:create_issue"}, 0); err != nil {
+		t.Errorf("AddChild rejected [gitlab -gitlab:create_issue]: %v", err)
+	}
+	if _, _, err := s.AddChild(p.ID, "ok-tool", []string{"gitlab:get_issue"}, 0); err != nil {
+		t.Errorf("AddChild rejected [gitlab:get_issue]: %v", err)
+	}
+	if _, _, err := s.SetAgentScopes(c.ID, []string{"gitlab"}); err == nil {
+		t.Error("SetAgentScopes accepted [gitlab] despite parent -gitlab:create_issue")
+	}
+}
+
+func TestLegacyVaultWithoutDeniesLoadsCleanly(t *testing.T) {
+	s, dir := open(t)
+	_, tok, err := s.AddAgent("legacy", []string{"*", "ithil:issue_agent"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir, FileKey{Path: filepath.Join(dir, "key")})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	a, err := reopened.Authenticate(tok)
+	if err != nil {
+		t.Fatalf("auth after reopen: %v", err)
+	}
+	if !a.Allows("gitlab", "get_issue") || !a.Allows("ithil", "issue_agent") || a.Allows("ithil", "revoke_agent") {
+		t.Fatalf("unexpected scopes after reopen: %+v", a.Scopes)
+	}
+	if reopened.Snapshot().Settings.IntegrationScopes != nil {
+		t.Fatalf("expected nil IntegrationScopes, got %v", reopened.Snapshot().Settings.IntegrationScopes)
 	}
 }

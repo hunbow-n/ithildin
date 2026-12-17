@@ -203,9 +203,18 @@ func (d *Daemon) events(w http.ResponseWriter, r *http.Request) {
 	// An agent system also gets the calls of its own tokens that wait for
 	// approval, whenever the queue changes; they need not map to a session.
 	var queue <-chan struct{}
+	var stopApprovals func()
+	unsubscribeApprovals := func() {
+		if stopApprovals != nil {
+			stopApprovals()
+			stopApprovals = nil
+		}
+		queue = nil
+	}
+	defer unsubscribeApprovals()
 	last := ""
-	sendApprovals := func() error {
-		b, _ := json.Marshal(d.agentApprovals(a))
+	sendApprovals := func(cur vault.Agent) error {
+		b, _ := json.Marshal(d.agentApprovals(cur))
 		if string(b) == last {
 			return nil
 		}
@@ -215,23 +224,41 @@ func (d *Daemon) events(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.Allows("ithil", "agent_approvals") {
 		changed, stop := d.Hub.Approvals.Subscribe()
-		defer stop()
+		stopApprovals = stop
 		queue = changed
-		if sendApprovals() != nil {
+		if sendApprovals(a) != nil {
 			return
 		}
 		fl.Flush()
 	}
 	tok := bearer(r)
+	curAgent := func() (vault.Agent, bool) {
+		cur, err := d.Store.Authenticate(tok)
+		return cur, err == nil
+	}
 	check := time.NewTicker(eventStep)
 	defer check.Stop()
 	wrote := time.Now()
 	for {
+		scopesCh := d.scopesChangedCh()
 		select {
 		case <-r.Context().Done():
 			return
+		case <-scopesCh:
+			cur, ok := curAgent()
+			if !ok || !canWatchSessions(cur) {
+				return
+			}
+			if !cur.Allows("ithil", "agent_approvals") {
+				unsubscribeApprovals()
+			}
+			continue
 		case ev, ok := <-ch:
 			if !ok {
+				return
+			}
+			cur, ok := curAgent()
+			if !ok || !canWatchSessions(cur) {
 				return
 			}
 			b, _ := json.Marshal(ev)
@@ -239,12 +266,24 @@ func (d *Daemon) events(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-queue:
-			if sendApprovals() != nil {
+			cur, ok := curAgent()
+			if !ok || !canWatchSessions(cur) {
+				return
+			}
+			if !cur.Allows("ithil", "agent_approvals") {
+				unsubscribeApprovals()
+				continue
+			}
+			if sendApprovals(cur) != nil {
 				return
 			}
 		case <-check.C:
-			if a, err := d.Store.Authenticate(tok); err != nil || !canWatchSessions(a) {
+			cur, ok := curAgent()
+			if !ok || !canWatchSessions(cur) {
 				return
+			}
+			if !cur.Allows("ithil", "agent_approvals") {
+				unsubscribeApprovals()
 			}
 			if time.Since(wrote) < eventPing {
 				continue
