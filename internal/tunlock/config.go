@@ -63,6 +63,21 @@ func StageConfig(config string) (string, error) {
 
 type EffectiveConfig string
 
+// SameProfile ignores locally edited route exceptions, but still matches the
+// exit, firewall, AI ranges and DNS. The launch must pin the live config.
+func (cfg EffectiveConfig) SameProfile(other EffectiveConfig) bool {
+	withoutRoutes := func(config EffectiveConfig) string {
+		var kept []string
+		for _, line := range strings.Split(string(config), "\n") {
+			if !strings.HasPrefix(line, "BYPASS_NETS=") {
+				kept = append(kept, line)
+			}
+		}
+		return strings.Join(kept, "\n")
+	}
+	return withoutRoutes(cfg) == withoutRoutes(other)
+}
+
 // Command runs the Tunlock CLI against its installed configuration. A
 // TUNLOCK_CONF inherited from an earlier `tunlock run` names a snapshot that
 // is gone by now; with it every status and config call fails.

@@ -11,6 +11,7 @@ private struct ClaudeProfile: Codable, Identifiable {
     var tunlockConfig: String?
     var tunlockConfigText: String? = nil
     var useCurrent: Bool? = nil
+    var active: Bool? = nil
 }
 
 /// What one Claude config holds that a user may carry to another account.
@@ -211,10 +212,16 @@ private struct ClaudeAccountsSheet: View {
                                         Text(profile.email).font(.caption).foregroundStyle(.secondary)
                                     }
                                     Spacer(minLength: 0)
-                                    if network?.configuredProfiles.contains(profile.id) == true {
-                                        Text(network?.verdict == "protected"
-                                             ? T("Active connection", "Активное подключение")
-                                             : T("Configuration installed", "Конфиг установлен"))
+                                    if profile.active == true {
+                                        Label(T("Active", "Активен"), systemImage: "circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.green)
+                                    }
+                                    // The green dot already marks the live account; only
+                                    // flag a Tunlock config that is installed but not running.
+                                    if network?.configuredProfiles.contains(profile.id) == true,
+                                       network?.verdict != "protected" {
+                                        Text(T("Configuration installed", "Конфиг установлен"))
                                             .font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
@@ -448,7 +455,9 @@ private struct ClaudeAccountsSheet: View {
         do {
             profiles = try await API.shared.call("GET", "/api/claude-profiles")
             sortProfiles()
-            if !profiles.contains(where: { $0.id == selected }) { selected = profiles.first?.id ?? "" }
+            if !profiles.contains(where: { $0.id == selected }) {
+                selected = profiles.first(where: { $0.active == true })?.id ?? profiles.first?.id ?? ""
+            }
             error = nil
         } catch { self.error = error.localizedDescription }
         do {

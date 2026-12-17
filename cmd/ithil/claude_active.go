@@ -88,10 +88,10 @@ func activeTunlockFor(profile vault.ClaudeProfile) (*tunlock.EffectiveConfig, er
 	if err != nil {
 		return nil, err
 	}
-	if effective != current {
+	if !effective.SameProfile(current) {
 		return nil, errors.New("Tunlock does not match the selected Claude account; switch accounts in Ithildin")
 	}
-	return &effective, nil
+	return &current, nil
 }
 
 func runActiveClaude(c *client, name string, args []string, adopt bool) error {

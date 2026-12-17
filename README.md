@@ -90,6 +90,8 @@ See [docs/PLAN.md](docs/PLAN.md) for decisions and status, [docs/CHATS.md](docs/
 
 ### Claude Code profiles
 
+The green **Active** dot marks the account Ithildin saved at the last successful switch. The blue row selection shows which account the **Switch** button will use.
+
 In **Settings → Switch Claude account**, add a profile name and Claude sign-in email. Tunlock is optional: **No Tunlock** (preselected when Tunlock is not installed) runs Claude on the Mac's normal network, and `ithil claude add NAME EMAIL` without a config does the same from the terminal. Otherwise choose a Tunlock configuration file, save a copy of the current configuration, or enter your own. The manual editor can start from your current SSH cascade. Select it and click **Switch profile**. The same actions are available from the terminal:
 
 ```sh
