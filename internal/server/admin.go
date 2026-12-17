@@ -465,9 +465,9 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			if s.ClaudeStatusLine == nil {
 				s.ClaudeStatusLine = st.Settings.ClaudeStatusLine
 			}
-			if s.Telegram == nil { // set only through /api/telegram
-				s.Telegram = st.Settings.Telegram
-			}
+			// set only through /api/telegram, which checks it: a client
+			// sending back old settings must not restore a previous owner
+			s.Telegram = st.Settings.Telegram
 			st.Settings = s
 			return nil
 		})

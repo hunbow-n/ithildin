@@ -99,7 +99,8 @@ func (t *Telegram) call(ctx context.Context, method string, params url.Values, t
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/bot"+token+"/"+method, strings.NewReader(params.Encode()))
 	if err != nil {
-		return nil, err
+		// The URL holds the token: never return the raw error.
+		return nil, fmt.Errorf("telegram %s: cannot build the request; check the bot token in secret %q", method, name)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := c.Do(req)

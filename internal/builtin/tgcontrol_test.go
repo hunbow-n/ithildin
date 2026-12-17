@@ -95,7 +95,30 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
+// settingsBox lets a test change the settings while Control runs.
+type settingsBox struct {
+	mu sync.Mutex
+	s  vault.TelegramSettings
+}
+
+func (b *settingsBox) get() vault.TelegramSettings {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.s
+}
+
+func (b *settingsBox) set(s vault.TelegramSettings) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.s = s
+}
+
 func newControl(t *testing.T, approvals bool) (*Control, *Telegram, *fakeBot, *hub.Approvals) {
+	c, tg, bot, ap, _ := newControlBox(t, approvals)
+	return c, tg, bot, ap
+}
+
+func newControlBox(t *testing.T, approvals bool) (*Control, *Telegram, *fakeBot, *hub.Approvals, *settingsBox) {
 	bot := &fakeBot{}
 	srv := httptest.NewServer(bot.handler(t))
 	t.Cleanup(srv.Close)
@@ -107,15 +130,13 @@ func newControl(t *testing.T, approvals bool) (*Control, *Telegram, *fakeBot, *h
 	_ = store.SetSecret("telegram/bot", "123:abc", "")
 	tg := &Telegram{Store: store, BaseURL: srv.URL}
 	ap := hub.NewApprovals()
-	c := &Control{T: tg, Approvals: ap, PollWait: time.Second,
-		Settings: func() vault.TelegramSettings {
-			return vault.TelegramSettings{ChatID: testChat, OwnerID: testOwner, Approvals: approvals}
-		}}
+	box := &settingsBox{s: vault.TelegramSettings{ChatID: testChat, OwnerID: testOwner, Approvals: approvals}}
+	c := &Control{T: tg, Approvals: ap, PollWait: time.Second, Settings: box.get}
 	tg.Control = c
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go c.Run(ctx)
-	return c, tg, bot, ap
+	return c, tg, bot, ap, box
 }
 
 func callback(from int64, chat, msg int64, data string) string {
@@ -288,5 +309,100 @@ func TestControlQuestions(t *testing.T) {
 	s, _, _ = bot.snapshot()
 	if last := s[len(s)-1]; last["chat_id"] != fmt.Sprint(testChat) || last["text"] != "Тимлид: MR !42 в stage" {
 		t.Fatalf("notify %+v", last)
+	}
+}
+
+// Review of #185: a decision counts only under the settings in force when
+// the button is pressed, and state stays with the chat it was made in.
+func TestControlRechecksSettings(t *testing.T) {
+	_, tg, bot, ap, box := newControlBox(t, true)
+	go func() { _ = ap.Request(context.Background(), &hub.Pending{Agent: "a", Server: "s", Tool: "t"}) }()
+	waitFor(t, "card", func() bool { s, _, _ := bot.snapshot(); return len(s) == 1 })
+	id := ap.List()[0].ID
+
+	// approvals turned off: an old button decides nothing
+	box.set(vault.TelegramSettings{ChatID: testChat, OwnerID: testOwner, Approvals: false})
+	bot.push(callback(testOwner, testChat, 1, "a:"+id+":1"))
+	waitFor(t, "answer", func() bool { _, _, a := bot.snapshot(); return len(a) == 1 })
+	if len(ap.List()) != 1 {
+		t.Fatal("decided with approvals off")
+	}
+
+	// a new owner: the old one decides nothing
+	box.set(vault.TelegramSettings{ChatID: testChat, OwnerID: 88, Approvals: true})
+	bot.push(callback(testOwner, testChat, 1, "a:"+id+":1"))
+	waitFor(t, "answer", func() bool { _, _, a := bot.snapshot(); return len(a) == 2 })
+	if len(ap.List()) != 1 {
+		t.Fatal("the previous owner decided")
+	}
+	// turned off: the bot is not even polled, nobody decides
+	box.set(vault.TelegramSettings{})
+	time.Sleep(1500 * time.Millisecond) // the poll in flight ends
+	bot.push(callback(88, testChat, 1, "a:"+id+":1"))
+	time.Sleep(300 * time.Millisecond)
+	if len(ap.List()) != 1 {
+		t.Fatal("decided with the chat off")
+	}
+	ap.Decide(id, false)
+
+	// a question asked in one chat is not answered from another
+	box.set(vault.TelegramSettings{ChatID: testChat, OwnerID: testOwner, Approvals: true})
+	got := call(t, tg, "ask", map[string]any{"text": "Вопрос", "wait_seconds": 0})
+	box.set(vault.TelegramSettings{ChatID: -600, OwnerID: testOwner, Approvals: true})
+	bot.push(message(testOwner, -600, "ответ из другого чата", 0))
+	waitFor(t, "inbox", func() bool { return len(tg.Control.take(10, false)) == 1 })
+	if w := call(t, tg, "wait_answer", map[string]any{"question_id": got["question_id"], "wait_seconds": 0}); w["pending"] != true {
+		t.Fatalf("answered from another chat: %v", w)
+	}
+}
+
+func TestControlCardEditedInItsOwnChat(t *testing.T) {
+	_, _, bot, ap, box := newControlBox(t, true)
+	result := make(chan error, 1)
+	go func() {
+		result <- ap.Request(context.Background(), &hub.Pending{Agent: "a", Server: "s", Tool: "t", Args: "secret-ish"})
+	}()
+	waitFor(t, "card", func() bool { s, _, _ := bot.snapshot(); return len(s) == 1 })
+	box.set(vault.TelegramSettings{ChatID: -600, OwnerID: testOwner, Approvals: true})
+	ap.Decide(ap.List()[0].ID, false)
+	<-result
+	waitFor(t, "card closed", func() bool { _, e, _ := bot.snapshot(); return len(e) == 1 })
+	if _, e, _ := bot.snapshot(); e[0]["chat_id"] != fmt.Sprint(testChat) {
+		t.Fatalf("card edited in chat %s, want %d", e[0]["chat_id"], testChat)
+	}
+}
+
+func TestControlAnswerBeforeZeroWait(t *testing.T) {
+	c, _, _, _ := newControl(t, true)
+	id, err := c.Ask(context.Background(), "a", "q", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	q := c.questions[id]
+	c.mu.Unlock()
+	c.resolve(q, "да", "reply")
+	for i := 0; i < 50; i++ { // a ready answer always wins over a zero wait
+		c.mu.Lock()
+		c.questions[id] = q
+		c.mu.Unlock()
+		if a, _, done, _ := c.Await(context.Background(), id, 0); !done || a != "да" {
+			t.Fatalf("got pending with an answer in (try %d)", i)
+		}
+	}
+}
+
+func TestTelegramBadTokenNotLeaked(t *testing.T) {
+	dir := t.TempDir()
+	store, err := vault.Open(dir, vault.FileKey{Path: filepath.Join(dir, "key")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const token = "123:abc\nsecret%zz"
+	_ = store.SetSecret("telegram/bot", token, "")
+	tg := &Telegram{Store: store, BaseURL: "http://127.0.0.1:1"}
+	_, err = tg.Call(context.Background(), vault.Agent{}, "get_me", nil)
+	if err == nil || strings.Contains(err.Error(), "secret%zz") || strings.Contains(err.Error(), "123:abc") {
+		t.Fatalf("error %v", err)
 	}
 }

@@ -41,12 +41,14 @@ type Control struct {
 }
 
 type card struct {
+	chat  int64 // where the card was posted; it is edited there only
 	msgID int64
 	text  string
 }
 
 type question struct {
 	id      string
+	chat    int64 // only the owner in this chat answers it
 	msgID   int64
 	text    string
 	options []string
@@ -87,11 +89,11 @@ func (c *Control) Run(ctx context.Context) {
 	go c.watchApprovals(ctx)
 	for ctx.Err() == nil {
 		s := c.Settings()
-		if s.ChatID == 0 {
-			sleepCtx(ctx, 10*time.Second)
+		if s.ChatID == 0 { // off: only watch for it to be turned on
+			sleepCtx(ctx, 2*time.Second)
 			continue
 		}
-		if err := c.poll(ctx, s); err != nil && ctx.Err() == nil {
+		if err := c.poll(ctx); err != nil && ctx.Err() == nil {
 			slog.Warn("telegram control", "err", err)
 			sleepCtx(ctx, 5*time.Second)
 		}
@@ -143,7 +145,7 @@ type ctlUpdate struct {
 	} `json:"callback_query"`
 }
 
-func (c *Control) poll(ctx context.Context, s vault.TelegramSettings) error {
+func (c *Control) poll(ctx context.Context) error {
 	wait := c.PollWait
 	if wait <= 0 {
 		wait = 20 * time.Second
@@ -169,18 +171,20 @@ func (c *Control) poll(ctx context.Context, s vault.TelegramSettings) error {
 			c.offset = u.UpdateID + 1
 		}
 		c.mu.Unlock()
+		// settings are read again for each update: a long poll can outlive
+		// a change of owner or chat, and the old owner must not decide
 		switch {
 		case u.Callback != nil:
-			c.onCallback(ctx, s, u.Callback.ID, u.Callback.From.ID, u.Callback.Message, u.Callback.Data)
+			c.onCallback(ctx, c.Settings(), u.Callback.ID, u.Callback.From.ID, u.Callback.Message, u.Callback.Data)
 		case u.Message != nil:
-			c.onMessage(ctx, s, u.UpdateID, u.Message)
+			c.onMessage(ctx, c.Settings(), u.UpdateID, u.Message)
 		}
 	}
 	return nil
 }
 
 func (c *Control) onCallback(ctx context.Context, s vault.TelegramSettings, id string, from int64, m *ctlMessage, data string) {
-	if from != s.OwnerID || m == nil || m.Chat.ID != s.ChatID {
+	if s.ChatID == 0 || from != s.OwnerID || m == nil || m.Chat.ID != s.ChatID {
 		c.answerCallback(ctx, id, "Решает только владелец")
 		return
 	}
@@ -188,6 +192,10 @@ func (c *Control) onCallback(ctx context.Context, s vault.TelegramSettings, id s
 	ref, choice, _ := strings.Cut(rest, ":")
 	switch kind {
 	case "a":
+		if !s.Approvals { // turned off after the card was sent
+			c.answerCallback(ctx, id, "Одобрения из Telegram выключены")
+			return
+		}
 		allow := choice == "1"
 		// marked before Decide: the queue sync that Decide triggers leaves
 		// this card to us instead of closing it as "no longer waiting"
@@ -212,13 +220,13 @@ func (c *Control) onCallback(ctx context.Context, s vault.TelegramSettings, id s
 		c.mu.Lock()
 		q := c.questions[ref]
 		c.mu.Unlock()
-		if q == nil || err != nil || i < 0 || i >= len(q.options) {
+		if q == nil || err != nil || i < 0 || i >= len(q.options) || q.chat != s.ChatID || c.expired(q) {
 			c.answerCallback(ctx, id, "Вопрос уже закрыт")
 			return
 		}
 		if c.resolve(q, q.options[i], "button") {
 			c.answerCallback(ctx, id, "Ответ отправлен агенту")
-			c.edit(ctx, s.ChatID, q.msgID, q.text+"\n\n→ "+q.options[i])
+			c.edit(ctx, q.chat, q.msgID, q.text+"\n\n→ "+q.options[i])
 		} else {
 			c.answerCallback(ctx, id, "Вопрос уже закрыт")
 		}
@@ -232,9 +240,9 @@ func (c *Control) onMessage(ctx context.Context, s vault.TelegramSettings, updat
 	if body == "" {
 		body = m.Caption
 	}
-	if m.Chat.ID == s.ChatID && m.From != nil && m.From.ID == s.OwnerID && body != "" {
+	if s.ChatID != 0 && m.Chat.ID == s.ChatID && m.From != nil && m.From.ID == s.OwnerID && body != "" {
 		if q := c.questionFor(m); q != nil && c.resolve(q, body, "reply") {
-			c.edit(ctx, s.ChatID, q.msgID, q.text+"\n\n→ "+body)
+			c.edit(ctx, q.chat, q.msgID, q.text+"\n\n→ "+body)
 			return
 		}
 	}
@@ -262,7 +270,7 @@ func (c *Control) questionFor(m *ctlMessage) *question {
 	defer c.mu.Unlock()
 	var open []*question
 	for _, q := range c.questions {
-		if q.answer != "" {
+		if q.answer != "" || q.chat != m.Chat.ID || c.expired(q) {
 			continue
 		}
 		if m.ReplyTo != nil && q.msgID == m.ReplyTo.MessageID {
@@ -275,6 +283,9 @@ func (c *Control) questionFor(m *ctlMessage) *question {
 	}
 	return nil
 }
+
+// expired: an old question no longer takes answers.
+func (c *Control) expired(q *question) bool { return c.now().Sub(q.created) > questionTTL }
 
 func (c *Control) resolve(q *question, answer, by string) bool {
 	c.mu.Lock()
@@ -308,7 +319,7 @@ func (c *Control) Ask(ctx context.Context, from, body string, options []string) 
 	}
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
-	q := &question{id: hex.EncodeToString(b), created: c.now(), done: make(chan struct{})}
+	q := &question{id: hex.EncodeToString(b), chat: s.ChatID, created: c.now(), done: make(chan struct{})}
 	for _, o := range options {
 		if o = strings.TrimSpace(o); o != "" && len(q.options) < 8 {
 			q.options = append(q.options, truncRunes(o, 60))
@@ -323,16 +334,20 @@ func (c *Control) Ask(ctx context.Context, from, body string, options []string) 
 	for i, o := range q.options {
 		rows = append(rows, []map[string]string{{"text": o, "callback_data": "q:" + q.id + ":" + strconv.Itoa(i)}})
 	}
-	id, err := c.send(ctx, s.ChatID, q.text+hint, rows)
-	if err != nil {
-		return "", err
-	}
-	q.msgID = id
+	// registered before sending: a quick answer must find the question
 	c.mu.Lock()
 	c.init()
 	c.gc()
 	c.questions[q.id] = q
 	c.mu.Unlock()
+	id, err := c.send(ctx, s.ChatID, q.text+hint, rows)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil {
+		delete(c.questions, q.id)
+		return "", err
+	}
+	q.msgID = id
 	return q.id, nil
 }
 
@@ -344,14 +359,22 @@ func (c *Control) Await(ctx context.Context, id string, wait time.Duration) (ans
 	if q == nil {
 		return "", "", false, fmt.Errorf("no question %q: it expired or Ithildin restarted; ask again", id)
 	}
-	t := time.NewTimer(wait)
-	defer t.Stop()
-	select {
-	case <-q.done:
+	answered := func() (string, string, bool, error) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		delete(c.questions, id)
 		return q.answer, q.by, true, nil
+	}
+	select { // an answer already in wins over a zero wait
+	case <-q.done:
+		return answered()
+	default:
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-q.done:
+		return answered()
 	case <-t.C:
 		return "", "", false, nil
 	case <-ctx.Done():
@@ -426,7 +449,7 @@ func (c *Control) syncCards(ctx context.Context) {
 			delete(c.cards, p.ID)
 			slog.Warn("telegram control: approval card", "err", err)
 		} else {
-			c.cards[p.ID] = &card{msgID: id, text: body}
+			c.cards[p.ID] = &card{chat: s.ChatID, msgID: id, text: body}
 		}
 		c.mu.Unlock()
 	}
@@ -469,7 +492,7 @@ func (c *Control) closeCard(ctx context.Context, s vault.TelegramSettings, id, o
 	if cd == nil || cd.msgID == 0 {
 		return
 	}
-	c.edit(ctx, s.ChatID, cd.msgID, cd.text+"\n\n"+outcome)
+	c.edit(ctx, cd.chat, cd.msgID, cd.text+"\n\n"+outcome)
 }
 
 func (c *Control) send(ctx context.Context, chat int64, body string, rows [][]map[string]string) (int64, error) {

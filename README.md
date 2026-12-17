@@ -60,7 +60,7 @@ Then:
 - `telegram__ask` asks you a question with optional answer buttons; you press one or reply with any text, and the agent gets the answer. A plain message answers the only open question. `ask` waits up to `wait_seconds` (default 50), then returns `pending` with a `question_id` for `telegram__wait_answer`, so clients with short tool timeouts keep waiting;
 - `telegram__notify` sends a report to the chat; other messages you send to the bot wait for `telegram__get_updates`.
 
-Only your user ID in that chat can decide or answer; other people's buttons are ignored and their messages are data for `get_updates`. While the chat is on, Ithildin reads the bot's updates itself, so do not run another program that calls `getUpdates` with the same bot. Calls still expire after 5 minutes without a decision.
+Only your user ID in that chat can decide or answer; other people's buttons are ignored and their messages are data for `get_updates`. While the chat is on, Ithildin reads the bot's updates itself, so do not run another program that calls `getUpdates` with the same bot. Calls still expire after 5 minutes without a decision. Unanswered questions and unread messages live in memory and are lost when Ithildin restarts; a question lives 24 hours.
 
 ## Connect your own client
 
