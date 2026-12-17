@@ -305,6 +305,8 @@ struct ApprovalsView: View {
         case "ok": return T("Allowed at \(at).", "Разрешён в \(at).")
         case "denied": return T("Denied at \(at).", "Отклонён в \(at).")
         case "timeout": return T("Expired at \(at) without a decision: denied as a timeout.", "Истёк в \(at) без решения: отклонён по таймауту.")
+        case "interrupted": return T("Interrupted at \(at): the connection closed or the daemon restarted. This request can no longer be allowed.",
+                                     "Прерван в \(at): соединение разорвалось или демон перезапустился. Этот запрос больше нельзя разрешить.")
         default: return T("Cancelled at \(at): the agent stopped waiting.", "Отменён в \(at): агент перестал ждать.")
         }
     }
@@ -685,11 +687,18 @@ struct ActivityView: View {
         .pickerStyle(.segmented)
         Text(T("Only names, sizes and counts are logged, never values.", "В журнал пишутся только имена, размеры и счётчики, без значений."))
             .font(.caption).foregroundStyle(.secondary)
+        if let err = store.status?.box.audit?.lastError, !err.isEmpty {
+            Card {
+                Label(T("Activity log write error", "Ошибка записи журнала активности"), systemImage: "exclamationmark.triangle")
+                    .font(.callout.weight(.semibold)).foregroundStyle(.orange)
+                Text(err).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+        }
         Card {
             let list = store.activity.filter { e in
                 switch filter {
                 case "all": return true
-                case "problems": return e.outcome != "ok"
+                case "problems": return e.outcome != "ok" && e.outcome != "pending"
                 default: return e.kind == filter
                 }
             }

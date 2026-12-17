@@ -140,6 +140,7 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 	d.rebuildMasker()
 	d.Hub = hub.New(store, audit, d.Tunlock, logDir)
 	d.Hub.Redact = d.redactSecrets
+	d.Audit.SetRedact(d.redactSecrets)
 	d.Hub.Instructions = d.mcpInstructions
 	d.Hub.AddBuiltin(&builtin.Ithil{Hub: d.Hub, Status: func() any { return d.boxStatus() },
 		Instructions: d.instructionsForAgents, ProposeInstructions: d.proposeInstructions, Remember: d.remember,
@@ -315,6 +316,7 @@ func (d *Daemon) boxStatus() map[string]any {
 		"pending":      len(pending),
 		"vault":        d.Store.Path(),
 		"chats":        d.chatStatus(),
+		"audit":        d.Audit.Status(),
 	}
 }
 
@@ -341,7 +343,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	go d.keepIntegrations(ctx)
 	srv := &http.Server{Handler: d.Handler(), ReadHeaderTimeout: 10 * time.Second}
-	srv.RegisterOnShutdown(d.stopEvents) // Shutdown waits for open streams otherwise
+	srv.RegisterOnShutdown(func() {
+		d.Hub.Approvals.InterruptAll()
+		d.stopEvents() // Shutdown waits for open streams otherwise
+	})
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

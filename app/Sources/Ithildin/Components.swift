@@ -19,6 +19,8 @@ func eventDot(_ outcome: String) -> StatusDot {
     case "blocked": return StatusDot(color: .orange, label: T("Blocked", "Заблокировано"))
     case "timeout": return StatusDot(color: .orange, label: T("Timed out", "Время вышло"))
     case "unknown": return StatusDot(color: .orange, label: T("Unknown outcome", "Неизвестный исход"))
+    case "pending": return StatusDot(color: .orange, label: T("Waiting", "Ожидает"))
+    case "interrupted": return StatusDot(color: .secondary, label: T("Interrupted", "Прервано"))
     default: return StatusDot(color: .red, label: T("Error", "Ошибка"))
     }
 }

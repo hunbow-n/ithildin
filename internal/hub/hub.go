@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -297,8 +296,11 @@ func (h *Hub) requeueIf(name string, want *Upstream) *Upstream {
 	return u
 }
 
-// Close ends all sessions.
+// Close ends all sessions and interrupts pending approvals.
 func (h *Hub) Close() {
+	if h.Approvals != nil {
+		h.Approvals.InterruptAll()
+	}
 	h.mu.Lock()
 	list := make([]*Upstream, 0, len(h.ups))
 	for _, u := range h.ups {
@@ -655,32 +657,10 @@ var (
 	ErrPolicyChanged = errors.New("server approval policy changed; call requires approval and was not sent")
 )
 
-var urlPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
-
 // sanitizeDiag strips URL credentials/query parameters, masks secrets, and
 // caps length so diagnostic errors never leak keys or arguments.
 func (h *Hub) sanitizeDiag(s string) string {
-	s = urlPattern.ReplaceAllStringFunc(s, func(raw string) string {
-		u, err := url.Parse(raw)
-		if err != nil {
-			return raw
-		}
-		u.User = nil
-		u.RawQuery = ""
-		u.Fragment = ""
-		return u.String()
-	})
-	if h.Redact != nil {
-		s = h.Redact(s)
-	}
-	if len(s) > 512 {
-		cut := 512
-		for cut > 0 && !utf8.RuneStart(s[cut]) {
-			cut--
-		}
-		s = s[:cut] + "…"
-	}
-	return s
+	return SanitizeError(s, h.Redact)
 }
 
 func requestCancelled(ctx context.Context) error {
@@ -755,7 +735,17 @@ func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool strin
 	start := time.Now()
 	ctx, cancel := bindRequestDone(ctx)
 	defer cancel()
-	p := Pending{Agent: agent.Name, Server: server, Tool: tool, Args: h.preview(args), ToolUse: toolUse, agentID: agent.ID}
+	p := Pending{
+		ID:      newApprovalID(),
+		Created: time.Now().UTC(),
+		Agent:   agent.Name,
+		Server:  server,
+		Tool:    tool,
+		Args:    h.preview(args),
+		ToolUse: toolUse,
+		agentID: agent.ID,
+	}
+	h.Audit.Add(Event{Kind: "approval", Agent: agent.Name, Server: server, Tool: tool, Outcome: "pending", Approval: p.ID})
 	err := h.Approvals.Request(ctx, &p)
 	// The token may be revoked or narrowed after its call was authenticated
 	// but before it was queued, where RevokeAgent's denial does not reach it.
@@ -765,15 +755,23 @@ func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool strin
 		}
 	}
 	outcome := "ok"
+	errDetail := ""
 	switch {
 	case errors.Is(err, ErrDenied), errors.Is(err, ErrRevoked), errors.Is(err, ErrUnauthorized):
 		outcome = "denied"
 	case errors.Is(err, ErrTimeout):
 		outcome = "timeout"
+	case errors.Is(err, ErrInterrupted):
+		outcome = "interrupted"
+		errDetail = "daemon stopped"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		outcome = "interrupted"
+		errDetail = "agent disconnected"
 	case err != nil:
 		outcome = "error"
+		errDetail = err.Error()
 	}
-	h.Audit.Add(Event{Kind: "approval", Agent: agent.Name, Server: server, Tool: tool, Outcome: outcome, Millis: ms(start), Approval: p.ID})
+	h.Audit.Add(Event{Kind: "approval", Agent: agent.Name, Server: server, Tool: tool, Outcome: outcome, Error: errDetail, Millis: ms(start), Approval: p.ID})
 	return err
 }
 

@@ -37,24 +37,33 @@ type Approvals struct {
 
 type waiter struct {
 	p  Pending
-	ch chan bool
+	ch chan error
 }
 
 var ErrDenied = errors.New("denied by the user in Ithildin")
 var ErrTimeout = errors.New("no decision in Ithildin before the timeout")
 var ErrRevoked = errors.New("the agent's Ithildin token was revoked or has expired")
+var ErrInterrupted = errors.New("interrupted by Ithildin restart")
+
+func newApprovalID() string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
 
 func NewApprovals() *Approvals {
 	return &Approvals{pending: map[string]*waiter{}, subs: map[chan struct{}]bool{}, Timeout: 5 * time.Minute}
 }
 
-// Request blocks until the user allows or denies the call. It fills p.ID and p.Created.
+// Request blocks until the user allows or denies the call. It fills p.ID and p.Created if empty.
 func (a *Approvals) Request(ctx context.Context, p *Pending) error {
-	b := make([]byte, 6)
-	_, _ = rand.Read(b)
-	p.ID = hex.EncodeToString(b)
-	p.Created = time.Now().UTC()
-	w := &waiter{p: *p, ch: make(chan bool, 1)}
+	if p.ID == "" {
+		p.ID = newApprovalID()
+	}
+	if p.Created.IsZero() {
+		p.Created = time.Now().UTC()
+	}
+	w := &waiter{p: *p, ch: make(chan error, 1)}
 	a.mu.Lock()
 	a.pending[p.ID] = w
 	a.mu.Unlock()
@@ -68,8 +77,8 @@ func (a *Approvals) Request(ctx context.Context, p *Pending) error {
 	t := time.NewTimer(a.Timeout)
 	defer t.Stop()
 	select {
-	case ok := <-w.ch:
-		return verdict(ok)
+	case err := <-w.ch:
+		return err
 	case <-t.C:
 		return a.withdraw(p.ID, w, ErrTimeout)
 	case <-ctx.Done():
@@ -94,7 +103,7 @@ func (a *Approvals) withdraw(id string, w *waiter, err error) error {
 	if queued {
 		return err
 	}
-	return verdict(<-w.ch)
+	return <-w.ch
 }
 
 // Decide resolves a pending call. The first decision wins: the call leaves
@@ -107,7 +116,7 @@ func (a *Approvals) Decide(id string, allow bool) bool {
 	if !ok {
 		return false
 	}
-	w.ch <- allow // buffered, and only the one Decide that removed the call sends
+	w.ch <- verdict(allow) // buffered, and only the one Decide that removed the call sends
 	return true
 }
 
@@ -123,7 +132,24 @@ func (a *Approvals) DenyAgents(ids []string) {
 	}
 	a.mu.Unlock()
 	for _, w := range ws {
-		w.ch <- false
+		w.ch <- ErrDenied
+	}
+}
+
+// InterruptAll cancels every pending call when the daemon is shutting down.
+func (a *Approvals) InterruptAll() {
+	a.mu.Lock()
+	ws := make([]*waiter, 0, len(a.pending))
+	for id, w := range a.pending {
+		delete(a.pending, id)
+		ws = append(ws, w)
+	}
+	a.mu.Unlock()
+	for _, w := range ws {
+		w.ch <- ErrInterrupted
+	}
+	if len(ws) > 0 {
+		a.notify()
 	}
 }
 
