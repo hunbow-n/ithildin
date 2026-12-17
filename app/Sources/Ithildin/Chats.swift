@@ -69,7 +69,7 @@ struct ChatImportButton: View {
                     systemImage: "square.and.arrow.down")
             }
             .disabled(importing)
-            Text("Claude Code · Codex · Qwen Code · OpenCode · DeepSeek Harness").font(.caption).foregroundStyle(.secondary)
+            Text("Claude Code · Codex · Qwen Code · OpenCode · DeepSeek Harness · Antigravity").font(.caption).foregroundStyle(.secondary)
             if let result {
                 Text(result).font(.caption).foregroundStyle(warning ? Color.orange : Color.secondary)
                     .textSelection(.enabled)
@@ -113,12 +113,13 @@ func agentLabel(_ s: String) -> String {
     case "qwen": return "Qwen"
     case "opencode": return "OpenCode"
     case "dsh": return "DeepSeek Harness"
+    case "antigravity": return "Antigravity"
     default: return s
     }
 }
 
 /// The agents the archive knows, in the order the filter shows them.
-let chatAgents = ["claude", "codex", "qwen", "opencode", "dsh"]
+let chatAgents = ["claude", "codex", "qwen", "opencode", "dsh", "antigravity"]
 
 func agentShortLabel(_ s: String) -> String {
     switch s {
@@ -127,6 +128,7 @@ func agentShortLabel(_ s: String) -> String {
     case "qwen": return "Qwen"
     case "opencode": return "OpenCode"
     case "dsh": return "DeepSeek"
+    case "antigravity": return "Antigravity"
     default: return s
     }
 }
@@ -138,6 +140,7 @@ func agentColor(_ s: String) -> Color {
     case "qwen": return .purple
     case "opencode": return .indigo
     case "dsh": return .blue
+    case "antigravity": return .cyan
     default: return .gray
     }
 }

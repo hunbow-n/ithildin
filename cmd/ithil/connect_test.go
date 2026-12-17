@@ -55,3 +55,39 @@ func TestOpenCodeServersReadBothFilesAndSchemas(t *testing.T) {
 		t.Fatalf("servers: %+v", got)
 	}
 }
+
+func TestAntigravityServersReadBothFilesAndSchemas(t *testing.T) {
+	home := t.TempDir()
+	legacy := filepath.Join(home, ".gemini", "antigravity", "mcp_config.json")
+	current := filepath.Join(home, ".gemini", "config", "mcp_config.json")
+	for p, body := range map[string]string{
+		legacy: `{"mcpServers":{
+			"docs":{"url":"https://old.example/mcp"},
+			"notes":{"command":"npx","args":["-y","notes-mcp"],"env":{"TOKEN":"t"},"disabled":true}
+		}}`,
+		current: `{"mcpServers":{
+			"docs":{"serverUrl":"https://new.example/mcp","headers":{"X-Key":"k"}},
+			"ithildin":{"serverUrl":"http://127.0.0.1:1/mcp"}
+		}}`,
+	} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := antigravityServers(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := got["docs"]; d.URL != "https://new.example/mcp" || d.Headers["X-Key"] != "k" || d.Disabled {
+		t.Fatalf("docs: %+v", d)
+	}
+	if n := got["notes"]; n.Command != "npx" || !slices.Equal(n.Args, []string{"-y", "notes-mcp"}) || n.Env["TOKEN"] != "t" || !n.Disabled {
+		t.Fatalf("notes: %+v", n)
+	}
+	if len(got) != 3 { // ithildin is listed here and skipped by cmdImport
+		t.Fatalf("servers: %+v", got)
+	}
+}

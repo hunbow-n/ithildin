@@ -70,7 +70,7 @@ func mark(b bool) string {
 // cmdConnect turns an agent on: MCP, masking where possible, archive.
 func cmdConnect(args []string) error {
 	if len(args) != 1 {
-		return errors.New("usage: ithil connect claude|codex|qwen|opencode|dsh|cursor   (ithil agents to see all)")
+		return errors.New("usage: ithil connect claude|codex|qwen|opencode|dsh|antigravity|cursor   (ithil agents to see all)")
 	}
 	var it integration
 	err := mustClient().do("POST", "/api/integrations/"+args[0], map[string]bool{"enabled": true}, &it)
@@ -87,7 +87,7 @@ func cmdConnect(args []string) error {
 
 func cmdDisconnect(args []string) error {
 	if len(args) != 1 {
-		return errors.New("usage: ithil disconnect claude|codex|qwen|opencode|dsh|cursor")
+		return errors.New("usage: ithil disconnect claude|codex|qwen|opencode|dsh|antigravity|cursor")
 	}
 	var it integration
 	if err := mustClient().do("POST", "/api/integrations/"+args[0], map[string]bool{"enabled": false}, &it); err != nil {
@@ -185,8 +185,11 @@ func cmdImport(args []string) error {
 	case len(args) > 0 && args[0] == "dsh":
 		from = "DeepSeek Harness"
 		servers, err = dshServers(home)
+	case len(args) > 0 && args[0] == "antigravity":
+		from = "Antigravity"
+		servers, err = antigravityServers(home)
 	default:
-		return errors.New("usage: ithil import claude|opencode|dsh [--apply]")
+		return errors.New("usage: ithil import claude|opencode|dsh|antigravity [--apply]")
 	}
 	if err != nil {
 		return err
@@ -386,6 +389,61 @@ func opencodeServers(home string) (map[string]importServer, error) {
 	}
 	if !found {
 		return nil, errors.New("no OpenCode config in ~/.config/opencode")
+	}
+	return out, nil
+}
+
+// antigravityServers reads Antigravity's global MCP config
+// (~/.gemini/config/mcp_config.json) and the legacy path
+// (~/.gemini/antigravity/mcp_config.json), with the newer path winning.
+func antigravityServers(home string) (map[string]importServer, error) {
+	type agyServer struct {
+		Command   string            `json:"command"`
+		Args      []string          `json:"args"`
+		Env       map[string]string `json:"env"`
+		ServerURL string            `json:"serverUrl"`
+		URL       string            `json:"url"`
+		Headers   map[string]string `json:"headers"`
+		Disabled  bool              `json:"disabled"`
+	}
+	out := map[string]importServer{}
+	found := false
+	paths := []string{
+		filepath.Join(home, ".gemini", "antigravity", "mcp_config.json"),
+		filepath.Join(home, ".gemini", "config", "mcp_config.json"),
+	}
+	for _, p := range paths {
+		raw, err := os.ReadFile(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		found = true
+		var cfg struct {
+			MCPServers map[string]agyServer `json:"mcpServers"`
+		}
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return nil, fmt.Errorf("%s: %v", p, err)
+		}
+		for n, s := range cfg.MCPServers {
+			u := s.ServerURL
+			if u == "" {
+				u = s.URL
+			}
+			out[n] = importServer{
+				Command:  s.Command,
+				Args:     s.Args,
+				Env:      s.Env,
+				URL:      u,
+				Headers:  s.Headers,
+				Disabled: s.Disabled,
+			}
+		}
+	}
+	if !found {
+		return nil, errors.New("no Antigravity config in ~/.gemini/config/mcp_config.json or ~/.gemini/antigravity/mcp_config.json")
 	}
 	return out, nil
 }

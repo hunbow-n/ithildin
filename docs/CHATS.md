@@ -12,6 +12,7 @@ anywhere (app, CLI, MCP), and resumable in its own agent.
 | Qwen Code | `~/.qwen/projects/<dir>/chats/*.jsonl` | Gemini-style parts |
 | OpenCode | `~/.local/share/opencode/opencode.db`: `session_v2`, `session_message`, `session_part` | 2.x tables, which also hold migrated 1.x sessions; since 2.4 assistant content lives in `session_part` |
 | DeepSeek Harness | `~/.dsh/sessions/<project>/<session>/session.v4.jsonl.zstd` | Event log in concatenated zstd frames, header line first; a torn last frame of a live session is skipped. Only the v4 format is read. Running: a process holds `session.lock` open (`lsof`); the last frames give the state. Resume opens the app: `dsh://` cannot open one session yet, and headless continues a session only one message at a time |
+| Antigravity | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl` (fallback `transcript.jsonl`), `conversation_summaries.db` | Prefers untruncated `transcript_full.jsonl`; reads `Cwd`, `Title` and `Parent` from `conversation_summaries.db` when present. Resumed with `agy --resume <id>` |
 
 Projects: the Codex project whose root contains the folder, else the git
 repository, else the folder.
