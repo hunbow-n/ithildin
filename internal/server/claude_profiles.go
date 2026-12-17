@@ -30,12 +30,14 @@ func (d *Daemon) registerClaudeProfiles(handle func(string, func(http.ResponseWr
 		type listed struct {
 			vault.ClaudeProfile
 			Direct bool `json:"direct"`
+			Active bool `json:"active"`
 		}
+		active, hasActive := d.activeClaudeProfile()
 		profiles := []listed{}
 		for _, p := range d.Store.Snapshot().ClaudeProfiles {
 			direct := p.Direct()
 			p.TunlockConfigText = ""
-			profiles = append(profiles, listed{p, direct})
+			profiles = append(profiles, listed{ClaudeProfile: p, Direct: direct, Active: hasActive && p.Name == active})
 		}
 		sort.Slice(profiles, func(i, j int) bool { return profiles[i].Name < profiles[j].Name })
 		writeJSON(w, http.StatusOK, profiles)
@@ -58,7 +60,7 @@ func (d *Daemon) registerClaudeProfiles(handle func(string, func(http.ResponseWr
 				if p.Direct() {
 					continue
 				}
-				if cfg, err := configuredTunlock(r.Context(), p); err == nil && cfg == current {
+				if cfg, err := configuredTunlock(r.Context(), p); err == nil && cfg.SameProfile(current) {
 					active = append(active, name)
 				}
 			}

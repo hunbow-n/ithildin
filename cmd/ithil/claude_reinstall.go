@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +14,6 @@ import (
 	"syscall"
 
 	"github.com/hunbow-n/ithildin/internal/agents"
-	"github.com/hunbow-n/ithildin/internal/chats"
 	"github.com/hunbow-n/ithildin/internal/tunlock"
 	"github.com/hunbow-n/ithildin/internal/vault"
 )
@@ -102,12 +100,8 @@ func reinstallClaudeUnderTunlock(c *client, effective *tunlock.EffectiveConfig) 
 	if err != nil {
 		return err
 	}
-	var report chats.Report
-	if err := c.do(http.MethodPost, "/api/chats/sync", nil, &report); err != nil {
-		return fmt.Errorf("sync chat archive: %w", err)
-	}
-	if len(report.Errors) != 0 {
-		return fmt.Errorf("chat import reported errors; first error: %s", report.Errors[0])
+	if err := syncClaudeArchive(c); err != nil {
+		return err
 	}
 
 	recoveryRoot := filepath.Join(vault.Dir(), "claude-recovery")
