@@ -60,7 +60,7 @@ func (d *Daemon) registerClaudeProfiles(handle func(string, func(http.ResponseWr
 				if p.Direct() {
 					continue
 				}
-				if cfg, err := configuredTunlock(r.Context(), p); err == nil && cfg == current {
+				if cfg, err := configuredTunlock(r.Context(), p); err == nil && cfg.SameProfile(current) {
 					active = append(active, name)
 				}
 			}
