@@ -55,6 +55,7 @@ type Daemon struct {
 
 	claudeIntegrationMu sync.Mutex
 	instructionsMu      sync.Mutex
+	rememberMu          sync.Mutex // one ithil__remember edits the set at a time
 	saveMu              sync.Mutex
 	saveTimer           *time.Timer
 	watch               sessionWatch
@@ -108,6 +109,24 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 			return nil
 		})
 	}
+	if !store.Snapshot().Settings.InstructionsDefaulted {
+		// Shared rules are on for every agent by default. Nothing is written
+		// while the set is empty; the first rule comes from the user.
+		// A set the user already keeps stays with the switches they chose.
+		set, _ := os.ReadFile(filepath.Join(dir, "instructions.md"))
+		_ = store.Update(func(st *vault.State) error {
+			if st.Settings.Instructions == nil {
+				st.Settings.Instructions = map[string]bool{}
+			}
+			for _, name := range instructionAgents {
+				if len(bytes.TrimSpace(set)) == 0 {
+					st.Settings.Instructions[name] = true
+				}
+			}
+			st.Settings.InstructionsDefaulted = true
+			return nil
+		})
+	}
 	st := store.Snapshot()
 	d := &Daemon{Dir: dir, Store: store, Audit: audit, admin: admin, start: time.Now(),
 		Tunlock: tunlock.NewReader(st.Settings.TunlockGate)}
@@ -123,8 +142,8 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 	d.Hub.Redact = d.redactSecrets
 	d.Hub.Instructions = d.mcpInstructions
 	d.Hub.AddBuiltin(&builtin.Ithil{Hub: d.Hub, Status: func() any { return d.boxStatus() },
-		Instructions: d.instructionsForAgents, ProposeInstructions: d.proposeInstructions, AgentApprovals: d.agentApprovals,
-		Integrations: func() any { return d.agentIntegrations() }})
+		Instructions: d.instructionsForAgents, ProposeInstructions: d.proposeInstructions, Remember: d.remember,
+		AgentApprovals: d.agentApprovals, Integrations: func() any { return d.agentIntegrations() }})
 	d.Hub.AddBuiltin(&builtin.Telegram{Store: store})
 	if os.Getenv("ITHIL_CHATS") != "0" {
 		cs, err := chats.Open(filepath.Join(dir, "chats.ith"), store.DeriveKey("chats"))

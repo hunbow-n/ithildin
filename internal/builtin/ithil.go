@@ -47,6 +47,9 @@ type Ithil struct {
 	// instructions; ProposeInstructions saves a draft of new shared rules.
 	Instructions        func(sections []string) any
 	ProposeInstructions func(agent, text, note string) error
+	// Remember adds one rule to the shared rules and hands them to the
+	// agents; the user approves each call.
+	Remember func(rule string) (added bool, err error)
 	// AgentApprovals lists the calls of the agent and its descendants that
 	// wait for approval, masked.
 	AgentApprovals func(agent vault.Agent) any
@@ -55,6 +58,9 @@ type Ithil struct {
 }
 
 func (s *Ithil) Name() string { return "ithil" }
+
+// NeedsApproval: remember changes every agent's instructions at once.
+func (s *Ithil) NeedsApproval(tool string) bool { return tool == "remember" }
 
 func (s *Ithil) Tools() []*mcp.Tool {
 	return []*mcp.Tool{
@@ -87,6 +93,15 @@ func (s *Ithil) Tools() []*mcp.Tool {
 			InputSchema: obj(map[string]*jsonschema.Schema{
 				"sections": {Type: "array", Items: &jsonschema.Schema{Type: "string"}, Description: "Section ids from the outline; omit for the outline"},
 			})},
+		{Name: "remember",
+			Description: "Save one rule to the user's shared rules (global memory). Ithildin writes them into the global instructions " +
+				"of every agent the user turned on: each Claude account, Codex, Qwen Code; so the rule holds after switching accounts or agents. " +
+				"Use it when the user asks to remember a preference or rule for future work (how to commit, code style, how to answer), " +
+				"in any wording: \"remember\", \"запомни\", \"always\", \"never\". Pass one short self-contained rule in the user's language. " +
+				"The user approves the call in the Ithildin app; agents get the rule in new sessions, so also follow it yourself now.",
+			InputSchema: obj(map[string]*jsonschema.Schema{
+				"rule": str("One self-contained rule, e.g. \"Do not add AI co-author lines to commits or pull requests.\""),
+			}, "rule")},
 		{Name: "issue_agent",
 			Description: "Issue an Ithildin token for an agent you run, named <your name>/<name>, with scopes no wider than yours " +
 				"and an expiry no later than yours. The result holds the token: pass it to the agent's process environment, " +
@@ -154,6 +169,22 @@ func (s *Ithil) Call(ctx context.Context, agent vault.Agent, tool string, args j
 			}
 		}
 		return text(s.Instructions(in.Sections)), nil
+	case "remember":
+		var in struct{ Rule string }
+		if err := json.Unmarshal(args, &in); err != nil {
+			return nil, err
+		}
+		if s.Remember == nil {
+			return nil, fmt.Errorf("shared instructions are not available")
+		}
+		added, err := s.Remember(in.Rule)
+		if err != nil {
+			return nil, err
+		}
+		if !added {
+			return text("This rule is already in the shared rules."), nil
+		}
+		return text("Saved to the shared rules. Every agent turned on in Ithildin (Agents, Shared instructions) gets it in new sessions."), nil
 	case "agent_approvals":
 		if s.AgentApprovals == nil {
 			return nil, fmt.Errorf("approvals are not available")
