@@ -153,13 +153,22 @@ func (s *Store) Descends(id, ancestor string) bool {
 	return ok
 }
 
-// Active reports whether the agent with this ID exists and has not expired.
-func (s *Store) Active(id string) bool {
+// ActiveAgent returns the agent with this ID if it still exists and has not expired.
+func (s *Store) ActiveAgent(id string) (Agent, bool) {
+	var out Agent
 	ok := false
 	s.View(func(st *State) {
 		i := slices.IndexFunc(st.Agents, func(a Agent) bool { return a.ID == id })
-		ok = i >= 0 && !st.Agents[i].expired(time.Now())
+		if i >= 0 && !st.Agents[i].expired(time.Now()) {
+			out, ok = st.Agents[i], true
+		}
 	})
+	return out, ok
+}
+
+// Active reports whether the agent with this ID exists and has not expired.
+func (s *Store) Active(id string) bool {
+	_, ok := s.ActiveAgent(id)
 	return ok
 }
 

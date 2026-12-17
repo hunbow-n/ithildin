@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/hunbow-n/ithildin/internal/vault"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -57,10 +60,23 @@ type Upstream struct {
 
 	cfg     vault.Server
 	session *mcp.ClientSession
-	stop    func() // kills a stdio server's whole process group
+	dead    chan struct{} // closed when session.Wait() returns
+	stop    func()        // kills a stdio server's whole process group
 	tools   []*mcp.Tool
 	pending bool // queued by Reconnect, not yet picked up by Sync
 	retry   bool // a reconnect, not the first attempt: agents do not wait for it
+}
+
+func (u *Upstream) isDead() bool {
+	if u == nil || u.dead == nil {
+		return false
+	}
+	select {
+	case <-u.dead:
+		return true
+	default:
+		return false
+	}
 }
 
 // close ends the session and kills any processes the server left behind
@@ -194,7 +210,12 @@ func (h *Hub) Sync(ctx context.Context) {
 				h.Audit.Add(Event{Kind: "system", Server: u.Name, Outcome: "error", Error: err.Error()})
 				return
 			}
-			u.session, u.stop, u.tools, u.State, u.Error = sess, stop, tools, "ready", ""
+			dead := make(chan struct{})
+			go func(s *mcp.ClientSession) {
+				_ = s.Wait()
+				close(dead)
+			}(sess)
+			u.session, u.dead, u.stop, u.tools, u.State, u.Error = sess, dead, stop, tools, "ready", ""
 			u.Tools = len(tools)
 			u.ToolNames = nil
 			for _, t := range tools {
@@ -225,12 +246,22 @@ func (h *Hub) Reconnect(name string) {
 	go h.Sync(context.Background())
 }
 
-// reconnectNow is Reconnect that waits for the new session.
-func (h *Hub) reconnectNow(ctx context.Context, name string) {
-	if old := h.requeue(name); old != nil {
+// reconnectUpstream drops want (if it is still the active entry for name) and
+// waits for the replacement connection, honouring ctx.
+func (h *Hub) reconnectUpstream(ctx context.Context, name string, want *Upstream) {
+	if old := h.requeueIf(name, want); old != nil {
 		old.close()
 	}
-	h.Sync(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.Sync(context.Background())
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return
+	}
 	// A concurrent Sync may have taken the queued entry; wait for its connect.
 	waitWhile(ctx, time.Now().Add(connectTimeout), func() bool {
 		h.mu.RLock()
@@ -240,13 +271,23 @@ func (h *Hub) reconnectNow(ctx context.Context, name string) {
 	})
 }
 
+// reconnectAsync drops want in the background so later calls can recover.
+func (h *Hub) reconnectAsync(name string, want *Upstream) {
+	if old := h.requeueIf(name, want); old != nil {
+		go old.close()
+		go h.Sync(context.Background())
+	}
+}
+
 // requeue swaps a server for a fresh entry that the next Sync connects,
 // and returns the old entry for the caller to close.
-func (h *Hub) requeue(name string) *Upstream {
+func (h *Hub) requeue(name string) *Upstream { return h.requeueIf(name, nil) }
+
+func (h *Hub) requeueIf(name string, want *Upstream) *Upstream {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	u, ok := h.ups[name]
-	if !ok {
+	if !ok || (want != nil && u != want) {
 		return nil
 	}
 	delete(h.ups, name)
@@ -608,30 +649,124 @@ func WithRequestDone(ctx context.Context, done <-chan struct{}) context.Context 
 	return context.WithValue(ctx, requestDoneKey{}, done)
 }
 
+var (
+	ErrUnauthorized  = errors.New("the agent is no longer authorised for this tool")
+	ErrTargetChanged = errors.New("target server configuration changed; call was not sent")
+	ErrPolicyChanged = errors.New("server approval policy changed; call requires approval and was not sent")
+)
+
+var urlPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
+
+// sanitizeDiag strips URL credentials/query parameters, masks secrets, and
+// caps length so diagnostic errors never leak keys or arguments.
+func (h *Hub) sanitizeDiag(s string) string {
+	s = urlPattern.ReplaceAllStringFunc(s, func(raw string) string {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return raw
+		}
+		u.User = nil
+		u.RawQuery = ""
+		u.Fragment = ""
+		return u.String()
+	})
+	if h.Redact != nil {
+		s = h.Redact(s)
+	}
+	if len(s) > 512 {
+		cut := 512
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut] + "…"
+	}
+	return s
+}
+
+func requestCancelled(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if done, _ := ctx.Value(requestDoneKey{}).(<-chan struct{}); done != nil {
+		select {
+		case <-done:
+			return context.Canceled
+		default:
+		}
+	}
+	return nil
+}
+
+func bindRequestDone(ctx context.Context) (context.Context, context.CancelFunc) {
+	done, _ := ctx.Value(requestDoneKey{}).(<-chan struct{})
+	if done == nil {
+		return ctx, func() {}
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	select {
+	case <-done:
+		cancel()
+		return cctx, cancel
+	default:
+	}
+	go func() {
+		select {
+		case <-done:
+			cancel()
+		case <-cctx.Done():
+		}
+	}()
+	return cctx, cancel
+}
+
+func (h *Hub) checkAuth(agent vault.Agent, server, tool string) error {
+	if h.Store == nil {
+		if !agent.Allows(server, tool) {
+			return ErrUnauthorized
+		}
+		return nil
+	}
+	cur, ok := h.Store.ActiveAgent(agent.ID)
+	if !ok {
+		return ErrRevoked
+	}
+	if !cur.Allows(server, tool) {
+		return ErrUnauthorized
+	}
+	return nil
+}
+
+// canRetryAfterSend reports whether an in-flight call may be retried after a
+// connection drop. Only tools explicitly marked read-only by the user qualify;
+// mutating and unclassified tools (including untrusted upstream hints) are
+// never retried automatically.
+func canRetryAfterSend(cfg vault.Server, t *mcp.Tool) bool {
+	if slices.Contains(cfg.WriteTools, t.Name) {
+		return false
+	}
+	return slices.Contains(cfg.ReadTools, t.Name)
+}
+
+func (h *Hub) needsGate(cfg vault.Server) bool {
+	return h.Gate != nil && !(cfg.Kind == "http" && localURL(cfg.URL))
+}
+
 func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool string, args json.RawMessage, toolUse string) error {
 	start := time.Now()
-	if done, _ := ctx.Value(requestDoneKey{}).(<-chan struct{}); done != nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithCancel(ctx)
-		defer cancel()
-		go func() {
-			select {
-			case <-done:
-				cancel()
-			case <-ctx.Done():
-			}
-		}()
-	}
+	ctx, cancel := bindRequestDone(ctx)
+	defer cancel()
 	p := Pending{Agent: agent.Name, Server: server, Tool: tool, Args: h.preview(args), ToolUse: toolUse, agentID: agent.ID}
 	err := h.Approvals.Request(ctx, &p)
-	// The token may be revoked after its call was authenticated but before it
-	// was queued, where RevokeAgent's denial does not reach it.
-	if h.Store != nil && !h.Store.Active(agent.ID) {
-		err = ErrRevoked
+	// The token may be revoked or narrowed after its call was authenticated
+	// but before it was queued, where RevokeAgent's denial does not reach it.
+	if h.Store != nil {
+		if aerr := h.checkAuth(agent, server, tool); aerr != nil {
+			err = aerr
+		}
 	}
 	outcome := "ok"
 	switch {
-	case errors.Is(err, ErrDenied), errors.Is(err, ErrRevoked):
+	case errors.Is(err, ErrDenied), errors.Is(err, ErrRevoked), errors.Is(err, ErrUnauthorized):
 		outcome = "denied"
 	case errors.Is(err, ErrTimeout):
 		outcome = "timeout"
@@ -665,6 +800,18 @@ func ms(t time.Time) float64 { return float64(time.Since(t).Microseconds()) / 10
 
 func (h *Hub) callBuiltin(ctx context.Context, agent vault.Agent, b Builtin, tool string, args json.RawMessage, toolUse string) (*mcp.CallToolResult, error) {
 	start := time.Now()
+	ctx, cancel := bindRequestDone(ctx)
+	defer cancel()
+	if err := requestCancelled(ctx); err != nil {
+		msg := h.sanitizeDiag(err.Error())
+		h.Audit.Add(Event{Kind: "tool", Agent: agent.Name, Server: b.Name(), Tool: tool, Outcome: "error", Error: msg, Millis: ms(start), ArgBytes: len(args)})
+		return errResult(msg), nil
+	}
+	if err := h.checkAuth(agent, b.Name(), tool); err != nil {
+		msg := h.sanitizeDiag(err.Error())
+		h.Audit.Add(Event{Kind: "tool", Agent: agent.Name, Server: b.Name(), Tool: tool, Outcome: "denied", Error: msg, Millis: ms(start), ArgBytes: len(args)})
+		return errResult(msg), nil
+	}
 	if ap, ok := b.(interface{ NeedsApproval(string) bool }); ok && ap.NeedsApproval(tool) {
 		if err := h.approve(ctx, agent, b.Name(), tool, args, toolUse); err != nil {
 			return errResult(err.Error()), nil
@@ -672,16 +819,26 @@ func (h *Hub) callBuiltin(ctx context.Context, agent vault.Agent, b Builtin, too
 	}
 	if g, ok := b.(interface{ Outbound() bool }); ok && g.Outbound() && h.Gate != nil {
 		if err := h.Gate.Wait(ctx); err != nil {
-			h.Audit.Add(Event{Kind: "tool", Agent: agent.Name, Server: b.Name(), Tool: tool, Outcome: "blocked", Error: err.Error()})
-			return errResult(err.Error()), nil
+			h.Audit.Add(Event{Kind: "tool", Agent: agent.Name, Server: b.Name(), Tool: tool, Outcome: "blocked", Error: h.sanitizeDiag(err.Error()), Millis: ms(start), ArgBytes: len(args)})
+			return errResult(h.sanitizeDiag(err.Error())), nil
 		}
+	}
+	if err := requestCancelled(ctx); err != nil {
+		msg := h.sanitizeDiag(ctx.Err().Error())
+		h.Audit.Add(Event{Kind: "tool", Agent: agent.Name, Server: b.Name(), Tool: tool, Outcome: "error", Error: msg, Millis: ms(start), ArgBytes: len(args)})
+		return errResult(msg), nil
+	}
+	if err := h.checkAuth(agent, b.Name(), tool); err != nil {
+		msg := h.sanitizeDiag(err.Error())
+		h.Audit.Add(Event{Kind: "tool", Agent: agent.Name, Server: b.Name(), Tool: tool, Outcome: "denied", Error: msg, Millis: ms(start), ArgBytes: len(args)})
+		return errResult(msg), nil
 	}
 	res, err := b.Call(ctx, agent, tool, args)
 	ev := Event{Kind: "tool", Agent: agent.Name, Server: b.Name(), Tool: tool, Outcome: "ok", Millis: ms(start), ArgBytes: len(args)}
 	if err != nil {
-		ev.Outcome, ev.Error = "error", err.Error()
+		ev.Outcome, ev.Error = "error", h.sanitizeDiag(err.Error())
 		h.Audit.Add(ev)
-		return errResult(err.Error()), nil
+		return errResult(ev.Error), nil
 	}
 	if res != nil && res.IsError {
 		ev.Outcome = "error"
@@ -695,52 +852,164 @@ func localURL(u string) bool {
 	return strings.HasPrefix(u, "http://127.0.0.1") || strings.HasPrefix(u, "http://localhost") || strings.HasPrefix(u, "http://[::1]")
 }
 
-func (h *Hub) callUpstream(ctx context.Context, agent vault.Agent, cfg vault.Server, t *mcp.Tool, args json.RawMessage, toolUse string) (*mcp.CallToolResult, error) {
-	start := time.Now()
-	if h.Gate != nil && !(cfg.Kind == "http" && localURL(cfg.URL)) {
-		if err := h.Gate.Wait(ctx); err != nil {
-			h.Audit.Add(Event{Kind: "tool", Agent: agent.Name, Server: cfg.Name, Tool: t.Name, Outcome: "blocked", Error: err.Error()})
-			return errResult(err.Error()), nil
-		}
+// prepareUpstreamSend checks cancellation, live permissions, target config,
+// approval policy, gate, and session readiness right before sending a call.
+func (h *Hub) prepareUpstreamSend(ctx context.Context, agent vault.Agent, baseline vault.Server, t *mcp.Tool, approved bool, excludeSess *mcp.ClientSession) (*Upstream, *mcp.ClientSession, string, error) {
+	if err := requestCancelled(ctx); err != nil {
+		return nil, nil, "error", err
 	}
-	if NeedsApproval(h.liveConfig(cfg), t) {
-		if err := h.approve(ctx, agent, cfg.Name, t.Name, args, toolUse); err != nil {
-			return errResult(err.Error()), nil
-		}
+	if err := h.checkAuth(agent, baseline.Name, t.Name); err != nil {
+		return nil, nil, "denied", err
 	}
 	h.mu.RLock()
-	u := h.ups[cfg.Name]
-	var sess *mcp.ClientSession
+	u := h.ups[baseline.Name]
+	var (
+		state string
+		uCfg  vault.Server
+		sess  *mcp.ClientSession
+	)
 	if u != nil {
-		sess = u.session
+		state, uCfg, sess = u.State, u.cfg, u.session
 	}
 	h.mu.RUnlock()
-	if sess == nil {
-		return errResult("server " + cfg.Name + " is not connected"), nil
+	if u == nil {
+		return nil, nil, "error", fmt.Errorf("server %s is not connected; call was not sent", baseline.Name)
 	}
+	if state == "disabled" || state == "draft" || !uCfg.Enabled || uCfg.Draft {
+		return nil, nil, "denied", fmt.Errorf("server %s is disabled; call was not sent", baseline.Name)
+	}
+	if !sameConfig(baseline, uCfg) {
+		return nil, nil, "denied", ErrTargetChanged
+	}
+	if !approved && NeedsApproval(uCfg, t) {
+		return nil, nil, "denied", ErrPolicyChanged
+	}
+	if h.needsGate(uCfg) {
+		if err := h.Gate.Check(); err != nil {
+			return nil, nil, "blocked", err
+		}
+	}
+	if state != "ready" || sess == nil || sess == excludeSess {
+		return nil, nil, "error", fmt.Errorf("server %s is not connected; call was not sent", baseline.Name)
+	}
+	return u, sess, "", nil
+}
+
+func (h *Hub) callUpstream(ctx context.Context, agent vault.Agent, cfg vault.Server, t *mcp.Tool, args json.RawMessage, toolUse string) (*mcp.CallToolResult, error) {
+	start := time.Now()
+	ctx, cancel := bindRequestDone(ctx)
+	defer cancel()
+
+	logTool := func(outcome, detail string) {
+		h.Audit.Add(Event{
+			Kind:     "tool",
+			Agent:    agent.Name,
+			Server:   cfg.Name,
+			Tool:     t.Name,
+			Outcome:  outcome,
+			Error:    h.sanitizeDiag(detail),
+			Millis:   ms(start),
+			ArgBytes: len(args),
+		})
+	}
+	reject := func(outcome string, err error) (*mcp.CallToolResult, error) {
+		msg := h.sanitizeDiag(err.Error())
+		logTool(outcome, msg)
+		return errResult(msg), nil
+	}
+
+	if err := requestCancelled(ctx); err != nil {
+		return reject("error", err)
+	}
+	if err := h.checkAuth(agent, cfg.Name, t.Name); err != nil {
+		return reject("denied", err)
+	}
+
+	baseline := h.liveConfig(cfg)
+	if h.needsGate(baseline) {
+		if err := h.Gate.Wait(ctx); err != nil {
+			return reject("blocked", err)
+		}
+	}
+
+	cur := h.liveConfig(cfg)
+	if !sameConfig(baseline, cur) {
+		return reject("denied", ErrTargetChanged)
+	}
+
+	approved := false
+	if NeedsApproval(cur, t) {
+		if err := h.approve(ctx, agent, cfg.Name, t.Name, args, toolUse); err != nil {
+			outcome := "denied"
+			switch {
+			case errors.Is(err, ErrTimeout):
+				outcome = "timeout"
+			case !errors.Is(err, ErrDenied) && !errors.Is(err, ErrRevoked) && !errors.Is(err, ErrUnauthorized):
+				outcome = "error"
+			}
+			return reject(outcome, err)
+		}
+		approved = true
+	}
+
+	// If the idle session already died before dispatch, reconnect once first:
+	// this is confirmed non-delivery, not a retry of a sent call.
+	h.mu.RLock()
+	preU := h.ups[cfg.Name]
+	preDead := preU != nil && preU.State == "ready" && preU.isDead() && sameConfig(baseline, preU.cfg)
+	h.mu.RUnlock()
+	if preDead {
+		h.reconnectUpstream(ctx, cfg.Name, preU)
+	}
+
+	u, sess, outcome, err := h.prepareUpstreamSend(ctx, agent, baseline, t, approved, nil)
+	if err != nil {
+		return reject(outcome, err)
+	}
+
 	params := &mcp.CallToolParams{Name: t.Name}
 	if len(args) > 0 {
 		params.Arguments = args
 	}
 	res, err := sess.CallTool(ctx, params)
 	if err != nil && errors.Is(err, mcp.ErrConnectionClosed) {
-		h.reconnectNow(context.WithoutCancel(ctx), cfg.Name)
 		h.mu.RLock()
-		if u := h.ups[cfg.Name]; u != nil && u.session != nil {
-			sess = u.session
-		}
+		liveU := h.ups[cfg.Name]
+		retryAllowed := liveU != nil && sameConfig(baseline, liveU.cfg) && canRetryAfterSend(liveU.cfg, t)
 		h.mu.RUnlock()
-		res, err = sess.CallTool(ctx, params)
+		if retryAllowed && ctx.Err() == nil {
+			h.reconnectUpstream(ctx, cfg.Name, u)
+			u2, sess2, out2, err2 := h.prepareUpstreamSend(ctx, agent, baseline, t, approved, sess)
+			if err2 != nil {
+				if out2 == "denied" || out2 == "blocked" {
+					return reject(out2, err2)
+				}
+				msg := fmt.Sprintf("outcome unknown: %s__%s lost connection and could not reconnect (%s)", cfg.Name, t.Name, h.sanitizeDiag(err2.Error()))
+				logTool("unknown", msg)
+				return errResult(msg), nil
+			}
+			if !canRetryAfterSend(u2.cfg, t) {
+				return reject("denied", ErrPolicyChanged)
+			}
+			res, err = sess2.CallTool(ctx, params)
+		} else {
+			h.reconnectAsync(cfg.Name, u)
+		}
 	}
-	ev := Event{Kind: "tool", Agent: agent.Name, Server: cfg.Name, Tool: t.Name, Outcome: "ok", Millis: ms(start), ArgBytes: len(args)}
+
 	if err != nil {
-		ev.Outcome, ev.Error = "error", err.Error()
-		h.Audit.Add(ev)
-		return errResult(err.Error()), nil
+		var rpcErr *jsonrpc.Error
+		if errors.As(err, &rpcErr) {
+			return reject("error", err)
+		}
+		msg := fmt.Sprintf("outcome unknown: %s__%s failed after dispatch (%s); the action may have been executed, do not retry without checking state", cfg.Name, t.Name, h.sanitizeDiag(err.Error()))
+		logTool("unknown", msg)
+		return errResult(msg), nil
 	}
 	if res.IsError {
-		ev.Outcome = "error"
+		logTool("error", "")
+		return res, nil
 	}
-	h.Audit.Add(ev)
+	logTool("ok", "")
 	return res, nil
 }

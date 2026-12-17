@@ -15,7 +15,7 @@ type Event struct {
 	Agent    string         `json:"agent,omitempty"`
 	Server   string         `json:"server,omitempty"`
 	Tool     string         `json:"tool,omitempty"`
-	Outcome  string         `json:"outcome"` // ok | error | denied | blocked | timeout
+	Outcome  string         `json:"outcome"` // ok | error | denied | blocked | timeout | unknown
 	Error    string         `json:"error,omitempty"`
 	Millis   float64        `json:"ms"`
 	ArgBytes int            `json:"arg_bytes,omitempty"`

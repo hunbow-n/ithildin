@@ -11,21 +11,69 @@ import (
 	"time"
 
 	"github.com/hunbow-n/ithildin/internal/vault"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+func appendEffect(path, line string) {
+	if path == "" {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(line + "\n")
+	_ = f.Close()
+}
+
 // With ITHIL_TEST_STDIO_SERVER set, the test binary is a stdio MCP server
-// with one "echo" tool.
+// used by hub tests without making real external calls.
 func TestMain(m *testing.M) {
-	if os.Getenv("ITHIL_TEST_STDIO_SERVER") == "" {
+	mode := os.Getenv("ITHIL_TEST_STDIO_SERVER")
+	if mode == "" {
 		os.Exit(m.Run())
 	}
-	srv := mcp.NewServer(&mcp.Implementation{Name: "echo", Version: "1"}, nil)
-	mcp.AddTool(srv, &mcp.Tool{Name: "echo"}, func(_ context.Context, _ *mcp.CallToolRequest, in struct {
-		Text string `json:"text"`
-	}) (*mcp.CallToolResult, any, error) {
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: in.Text}}}, nil, nil
-	})
+	effectFile := os.Getenv("ITHIL_TEST_EFFECT_FILE")
+	srv := mcp.NewServer(&mcp.Implementation{Name: "test-stdio", Version: "1"}, nil)
+	switch mode {
+	case "1":
+		mcp.AddTool(srv, &mcp.Tool{Name: "echo"}, func(_ context.Context, _ *mcp.CallToolRequest, in struct {
+			Text string `json:"text"`
+		}) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: in.Text}}}, nil, nil
+		})
+	case "safety":
+		type arg struct {
+			Payload string `json:"payload,omitempty"`
+		}
+		mcp.AddTool(srv, &mcp.Tool{Name: "create_item"}, func(_ context.Context, _ *mcp.CallToolRequest, in arg) (*mcp.CallToolResult, any, error) {
+			appendEffect(effectFile, "create_item")
+			if os.Getenv("ITHIL_TEST_DROP") == "1" {
+				os.Exit(1)
+			}
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "created"}}}, nil, nil
+		})
+		mcp.AddTool(srv, &mcp.Tool{Name: "mystery_op", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(_ context.Context, _ *mcp.CallToolRequest, in arg) (*mcp.CallToolResult, any, error) {
+			appendEffect(effectFile, "mystery_op")
+			if os.Getenv("ITHIL_TEST_DROP") == "1" {
+				os.Exit(1)
+			}
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}}, nil, nil
+		})
+		mcp.AddTool(srv, &mcp.Tool{Name: "list_items"}, func(_ context.Context, _ *mcp.CallToolRequest, in arg) (*mcp.CallToolResult, any, error) {
+			b, _ := os.ReadFile(effectFile)
+			appendEffect(effectFile, "list_items")
+			if os.Getenv("ITHIL_TEST_DROP_ONCE") == "1" && len(b) == 0 {
+				os.Exit(1)
+			}
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "items-ok"}}}, nil, nil
+		})
+		mcp.AddTool(srv, &mcp.Tool{Name: "rpc_fail"}, func(_ context.Context, _ *mcp.CallToolRequest, in arg) (*mcp.CallToolResult, any, error) {
+			appendEffect(effectFile, "rpc_fail")
+			return nil, nil, &jsonrpc.Error{Code: -32602, Message: "invalid params at https://example.test/v1?api_key=TOPSECRET"}
+		})
+	}
 	if err := srv.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
 		os.Exit(1)
 	}
