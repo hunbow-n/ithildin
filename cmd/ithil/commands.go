@@ -111,6 +111,11 @@ func cmdStatus() error {
 	}
 	m, _ := b["mask"].(map[string]any)
 	fmt.Printf("Masking   enabled=%v  known values=%v  demask secrets=%v\n", m["enabled"], b["mask_entries"], m["demask_secrets"])
+	if au, ok := b["audit"].(map[string]any); ok {
+		if aerr, _ := au["last_error"].(string); aerr != "" {
+			fmt.Printf("Audit     ERROR: %s\n", aerr)
+		}
+	}
 	fmt.Printf("Vault     %v secrets, %v agents, %v pending approvals\n\n", b["secrets"], b["agents"], b["pending"])
 	w := table()
 	fmt.Fprintln(w, "SERVER\tKIND\tSTATE\tTOOLS\tNOTE")

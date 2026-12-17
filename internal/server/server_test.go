@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hunbow-n/ithildin/internal/hub"
 	"github.com/hunbow-n/ithildin/internal/vault"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -605,5 +606,119 @@ func TestAgentSystemSeesItsAgentsApprovals(t *testing.T) {
 	}
 	for _, p := range pending {
 		e.api(t, "POST", "/api/approvals/"+p.ID, map[string]bool{"allow": false}, nil)
+	}
+}
+
+func TestActivityRestoresAfterDaemonRestart(t *testing.T) {
+	e := setup(t)
+	dir := e.d.Dir
+	e.d.Audit.Add(hub.Event{Kind: "tool", Agent: "claude", Server: "fake", Tool: "first", Outcome: "ok"})
+	e.d.Audit.Add(hub.Event{Kind: "tool", Agent: "claude", Server: "fake", Tool: "second", Outcome: "ok"})
+	if err := e.d.Audit.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	d2, err := New(dir, vault.FileKey{Path: filepath.Join(dir, "key")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		d2.Hub.Close()
+		_ = d2.Audit.Close()
+	})
+	d2.Tunlock.Policy = "off"
+	srv2 := httptest.NewServer(d2.Handler())
+	t.Cleanup(srv2.Close)
+	e2 := &env{d: d2, srv: srv2, admin: d2.admin}
+
+	var events []struct{ Kind, Tool, Outcome string }
+	if code := e2.api(t, "GET", "/api/activity?n=10", nil, &events); code != 200 {
+		t.Fatalf("GET /api/activity: %d", code)
+	}
+	if len(events) < 2 || events[0].Tool != "second" || events[1].Tool != "first" {
+		t.Fatalf("restored activity = %+v, want [second, first] newest first", events)
+	}
+}
+
+func TestPendingApprovalInterruptedAcrossRestartCannotReplay(t *testing.T) {
+	e := setup(t)
+	dir := e.d.Dir
+	if code := e.api(t, "POST", "/api/servers/fake/approval", map[string]string{"mode": "writes"}, nil); code != 200 {
+		t.Fatalf("set writes: %d", code)
+	}
+	var created struct {
+		Token string `json:"token"`
+	}
+	e.api(t, "POST", "/api/agents", map[string]any{"name": "claude"}, &created)
+	s := e.client(t, created.Token)
+
+	done := make(chan *mcp.CallToolResult, 1)
+	go func() {
+		r, _ := s.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "fake__send_message",
+			Arguments: map[string]any{"q": "do-not-replay"},
+		})
+		done <- r
+	}()
+
+	var pending []struct{ ID, Tool string }
+	for deadline := time.Now().Add(5 * time.Second); len(pending) == 0 && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		e.api(t, "GET", "/api/approvals", nil, &pending)
+	}
+	if len(pending) != 1 || pending[0].Tool != "send_message" {
+		t.Fatalf("pending = %+v", pending)
+	}
+	approvalID := pending[0].ID
+
+	// Simulate daemon shutdown/restart while the approval is waiting.
+	e.d.Hub.Approvals.InterruptAll()
+	r := <-done
+	if r == nil || !r.IsError {
+		t.Fatalf("interrupted call must return error, got %+v", r)
+	}
+	if err := e.d.Audit.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a fresh daemon instance on the same directory.
+	d2, err := New(dir, vault.FileKey{Path: filepath.Join(dir, "key")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		d2.Hub.Close()
+		_ = d2.Audit.Close()
+	})
+	d2.Tunlock.Policy = "off"
+	srv2 := httptest.NewServer(d2.Handler())
+	t.Cleanup(srv2.Close)
+	e2 := &env{d: d2, srv: srv2, admin: d2.admin}
+
+	var afterPending []struct{ ID string }
+	if code := e2.api(t, "GET", "/api/approvals", nil, &afterPending); code != 200 || len(afterPending) != 0 {
+		t.Fatalf("after restart pending = (%d) %+v, want empty", code, afterPending)
+	}
+	if code := e2.api(t, "POST", "/api/approvals/"+approvalID, map[string]bool{"allow": true}, nil); code != 404 {
+		t.Fatalf("POST old approval after restart = %d, want 404", code)
+	}
+
+	var events []struct{ Kind, Outcome, Error, Approval string }
+	if code := e2.api(t, "GET", "/api/activity?n=20", nil, &events); code != 200 {
+		t.Fatalf("GET /api/activity: %d", code)
+	}
+	found := false
+	for _, ev := range events {
+		if ev.Kind == "approval" && ev.Approval == approvalID {
+			if ev.Outcome != "interrupted" || ev.Error == "" {
+				t.Fatalf("restored approval event = %+v, want interrupted with error detail", ev)
+			}
+			found = true
+		}
+		if ev.Kind == "tool" && ev.Outcome == "ok" {
+			t.Fatalf("old approval replayed tool execution: %+v", events)
+		}
+	}
+	if !found {
+		t.Fatalf("interrupted approval %s not found in activity: %+v", approvalID, events)
 	}
 }

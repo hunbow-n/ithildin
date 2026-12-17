@@ -63,6 +63,13 @@ struct Box: Codable, Equatable {
     var pending: Int
     var vault: String
     var chats: ChatStatus?
+    var audit: AuditStatus?
+}
+
+struct AuditStatus: Codable, Equatable {
+    var lastError: String?
+    var writeErrors: Int?
+    var rotateErrors: Int?
 }
 
 struct ChatStatus: Codable, Equatable {
