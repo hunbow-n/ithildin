@@ -299,8 +299,155 @@ func TestIntegrationReenablePreservesDenies(t *testing.T) {
 	if code := e.api(t, "POST", "/api/integrations/codex", map[string]bool{"enabled": false}, nil); code != 200 {
 		t.Fatalf("disable codex = %d", code)
 	}
+	// PUT /api/settings with omitted integration_scopes must not wipe saved denies.
+	if code := e.api(t, "PUT", "/api/settings", map[string]any{"tunlock_gate": "off"}, nil); code != 200 {
+		t.Fatalf("PUT settings = %d", code)
+	}
 	if code := e.api(t, "POST", "/api/integrations/codex", map[string]bool{"enabled": true}, nil); code != 200 {
 		t.Fatalf("enable codex again = %d", code)
 	}
-	checkScopes("after disable+enable")
+	checkScopes("after disable+settings+enable")
+}
+
+func TestOldChildAlreadyAdvertisedMetadataBlockedAfterParentDeny(t *testing.T) {
+	e := setup(t)
+	parent, _, err := e.d.Store.AddAgent("office", []string{"*"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, childTok, err := e.d.Store.AddChild(parent.ID, "worker", []string{"fake"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Child lists tools BEFORE parent deny (advertised metadata).
+	c := e.client(t, childTok)
+	listBefore, err := c.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundBefore := false
+	for _, tl := range listBefore.Tools {
+		if tl.Name == "fake__search" {
+			foundBefore = true
+		}
+	}
+	if !foundBefore {
+		t.Fatal("fake__search missing before parent deny")
+	}
+
+	// Parent denies fake.
+	if code := e.api(t, "PUT", "/api/agents/"+parent.ID+"/scopes", map[string]any{"scopes": []string{"*", "-fake"}}, nil); code != 200 {
+		t.Fatalf("parent deny = %d", code)
+	}
+
+	// Calling the already-advertised tool on the same client must fail.
+	if res, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: "fake__search", Arguments: map[string]any{"q": "hi"}}); err == nil && !res.IsError {
+		t.Fatalf("old child called already-advertised denied tool: %+v", res)
+	}
+
+	// tools/list also drops it.
+	listAfter, err := c.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tl := range listAfter.Tools {
+		if strings.HasPrefix(tl.Name, "fake__") {
+			t.Fatalf("old child still sees %s after parent deny", tl.Name)
+		}
+	}
+}
+
+func TestEventsStreamChildRevokedByParentPolicyChange(t *testing.T) {
+	t.Setenv("ITHIL_CHATS_HOME", t.TempDir())
+	oldStep := eventStep
+	eventStep = 30 * time.Millisecond
+	t.Cleanup(func() { eventStep = oldStep })
+
+	e := setup(t)
+	if code := e.api(t, "POST", "/api/servers/fake/approval", map[string]string{"mode": "writes"}, nil); code != 200 {
+		t.Fatalf("set writes: %d", code)
+	}
+	parent, _, err := e.d.Store.AddAgent("root", []string{"chats", "fake", "ithil:agent_approvals"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, childTok, err := e.d.Store.AddChild(parent.ID, "mid", []string{"chats:active", "fake", "ithil:agent_approvals"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, grandTok, err := e.d.Store.AddChild(child.ID, "leaf", []string{"fake"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req, _ := http.NewRequest("GET", e.srv.URL+"/events", nil)
+	req.Header.Set("Authorization", "Bearer "+childTok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+
+	approvalsCh := make(chan string, 8)
+	closedCh := make(chan struct{})
+	go func() {
+		defer close(closedCh)
+		sc := bufio.NewScanner(resp.Body)
+		kind := ""
+		for sc.Scan() {
+			line := sc.Text()
+			if v, ok := strings.CutPrefix(line, "event: "); ok {
+				kind = v
+			} else if v, ok := strings.CutPrefix(line, "data: "); ok && kind == "approvals" {
+				approvalsCh <- v
+			}
+		}
+	}()
+
+	select {
+	case v := <-approvalsCh:
+		if v != "[]" {
+			t.Fatalf("initial approvals = %s", v)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing initial approvals event")
+	}
+
+	// Parent revokes ithil:agent_approvals while keeping chats.
+	if code := e.api(t, "PUT", "/api/agents/"+parent.ID+"/scopes", map[string]any{"scopes": []string{"chats", "fake", "-ithil:agent_approvals"}}, nil); code != 200 {
+		t.Fatalf("parent revoke approvals = %d", code)
+	}
+
+	go func() {
+		_, _ = e.client(t, grandTok).CallTool(context.Background(), &mcp.CallToolParams{Name: "fake__send_message", Arguments: map[string]any{"q": "hi"}})
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(e.d.Hub.Approvals.List()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("grandchild call did not queue")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	select {
+	case v := <-approvalsCh:
+		t.Fatalf("child SSE received approvals after parent revoked ithil:agent_approvals: %s", v)
+	case <-closedCh:
+		t.Fatal("child SSE closed while chats:active still allowed")
+	case <-time.After(150 * time.Millisecond):
+	}
+	for _, p := range e.d.Hub.Approvals.List() {
+		e.d.Hub.Approvals.Decide(p.ID, false)
+	}
+
+	// Parent revokes chats -> child SSE must close promptly.
+	if code := e.api(t, "PUT", "/api/agents/"+parent.ID+"/scopes", map[string]any{"scopes": []string{"fake", "-chats"}}, nil); code != 200 {
+		t.Fatalf("parent revoke chats = %d", code)
+	}
+	select {
+	case <-closedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("child SSE did not close after parent denied chats")
+	}
 }

@@ -121,6 +121,19 @@ func TestAgentScopesDenyAllowAndLs(t *testing.T) {
 				}
 			}
 			http.NotFound(w, r)
+		case r.Method == "GET" && r.URL.Path == "/api/activity":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"time":    "2026-12-17T10:00:00Z",
+					"kind":    "system",
+					"agent":   "claude",
+					"tool":    "agent.scopes",
+					"outcome": "ok",
+					"actor":   "admin",
+					"before":  []string{"*"},
+					"after":   []string{"*", "-gitlab"},
+				},
+			})
 		default:
 			http.NotFound(w, r)
 		}
@@ -136,8 +149,19 @@ func TestAgentScopesDenyAllowAndLs(t *testing.T) {
 		}
 	}
 
+	// deny with leading '-' is rejected
+	if _, err := stdout(t, func() error { return cmdAgent([]string{"deny", "claude", "-gitlab"}) }); err == nil {
+		t.Fatal("deny with leading '-' should fail")
+	}
+
+	// allow when no deny exists is a clean no-op
+	out, err := stdout(t, func() error { return cmdAgent([]string{"allow", "claude", "gitlab"}) })
+	if err != nil || !strings.Contains(out, "no deny for gitlab") {
+		t.Fatalf("allow without deny: out=%q err=%v", out, err)
+	}
+
 	// deny server
-	out, err := stdout(t, func() error { return cmdAgent([]string{"deny", "claude", "gitlab"}) })
+	out, err = stdout(t, func() error { return cmdAgent([]string{"deny", "claude", "gitlab"}) })
 	if err != nil || strings.TrimSpace(out) != "claude: *,-gitlab" {
 		t.Fatalf("deny gitlab: out=%q err=%v", out, err)
 	}
@@ -163,5 +187,11 @@ func TestAgentScopesDenyAllowAndLs(t *testing.T) {
 	out, err = stdout(t, func() error { return cmdAgent([]string{"scopes", "claude/w1", "*", "-sentry:delete_project"}) })
 	if err != nil || strings.TrimSpace(out) != "claude/w1: *,-sentry:delete_project" {
 		t.Fatalf("scopes child: out=%q err=%v", out, err)
+	}
+
+	// activity renders actor, before, after
+	out, err = stdout(t, func() error { return cmdActivity(nil) })
+	if err != nil || !strings.Contains(out, "by admin: [*] -> [*,-gitlab]") {
+		t.Fatalf("activity: out=%q err=%v", out, err)
 	}
 }

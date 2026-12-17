@@ -278,3 +278,71 @@ func TestParentDenyAppliesToOldChildrenAndGrandchildren(t *testing.T) {
 		t.Errorf("SetAgentScopes rejected valid narrower child scopes: %v", err)
 	}
 }
+
+func TestParentPositiveNarrowingAndToolDenyCovers(t *testing.T) {
+	s, _ := open(t)
+	p, _, err := s.AddAgent("office", []string{"*"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, ctok, err := s.AddChild(p.ID, "e1", []string{"gitlab", "sentry"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Narrow parent with positive scopes only (no '-'): old child still loses gitlab.
+	if _, _, err := s.SetAgentScopes(p.ID, []string{"sentry"}); err != nil {
+		t.Fatal(err)
+	}
+	ag, err := s.Authenticate(ctok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ag.Allows("gitlab", "get_issue") || ag.UsesServer("gitlab") {
+		t.Error("old child kept gitlab after parent narrowed to positive [sentry]")
+	}
+	if !ag.Allows("sentry", "search") {
+		t.Error("old child lost sentry")
+	}
+
+	// Tool-level deny on parent: child cannot claim whole server without the tool deny.
+	if _, _, err := s.SetAgentScopes(p.ID, []string{"*", "-gitlab:create_issue"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range [][]string{{"*"}, {"gitlab"}, {"gitlab:*"}, {"gitlab:create_issue"}} {
+		if _, _, err := s.AddChild(p.ID, "bad", bad, 0); err == nil {
+			t.Errorf("AddChild accepted %q despite parent -gitlab:create_issue", bad)
+		}
+	}
+	if _, _, err := s.AddChild(p.ID, "ok-srv", []string{"gitlab", "-gitlab:create_issue"}, 0); err != nil {
+		t.Errorf("AddChild rejected [gitlab -gitlab:create_issue]: %v", err)
+	}
+	if _, _, err := s.AddChild(p.ID, "ok-tool", []string{"gitlab:get_issue"}, 0); err != nil {
+		t.Errorf("AddChild rejected [gitlab:get_issue]: %v", err)
+	}
+	if _, _, err := s.SetAgentScopes(c.ID, []string{"gitlab"}); err == nil {
+		t.Error("SetAgentScopes accepted [gitlab] despite parent -gitlab:create_issue")
+	}
+}
+
+func TestLegacyVaultWithoutDeniesLoadsCleanly(t *testing.T) {
+	s, dir := open(t)
+	_, tok, err := s.AddAgent("legacy", []string{"*", "ithil:issue_agent"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir, FileKey{Path: filepath.Join(dir, "key")})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	a, err := reopened.Authenticate(tok)
+	if err != nil {
+		t.Fatalf("auth after reopen: %v", err)
+	}
+	if !a.Allows("gitlab", "get_issue") || !a.Allows("ithil", "issue_agent") || a.Allows("ithil", "revoke_agent") {
+		t.Fatalf("unexpected scopes after reopen: %+v", a.Scopes)
+	}
+	if reopened.Snapshot().Settings.IntegrationScopes != nil {
+		t.Fatalf("expected nil IntegrationScopes, got %v", reopened.Snapshot().Settings.IntegrationScopes)
+	}
+}
