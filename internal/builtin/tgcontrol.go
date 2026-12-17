@@ -248,8 +248,12 @@ func (c *Control) onMessage(ctx context.Context, s vault.TelegramSettings, updat
 	}
 	msg := Message{UpdateID: updateID, ChatID: m.Chat.ID, ChatType: m.Chat.Type, ChatTitle: m.Chat.Title,
 		MessageID: m.MessageID, Date: time.Unix(m.Date, 0).UTC().Format(time.RFC3339), Text: body}
+	if m.ReplyTo != nil {
+		msg.ReplyTo = m.ReplyTo.MessageID
+	}
 	if m.From != nil {
 		msg.From = strings.TrimSpace(m.From.FirstName + " " + m.From.LastName)
+		msg.FromID = m.From.ID
 		if m.From.Username != "" {
 			msg.From += " (@" + m.From.Username + ")"
 		}

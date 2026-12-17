@@ -139,6 +139,9 @@ type tgUpdate struct {
 			LastName  string `json:"last_name"`
 			Username  string `json:"username"`
 		} `json:"from"`
+		ReplyToMessage *struct {
+			MessageID int64 `json:"message_id"`
+		} `json:"reply_to_message"`
 	} `json:"message"`
 }
 
@@ -150,6 +153,8 @@ type Message struct {
 	ChatTitle string `json:"chat_title,omitempty"`
 	MessageID int64  `json:"message_id"`
 	From      string `json:"from,omitempty"`
+	FromID    int64  `json:"from_id,omitempty"`
+	ReplyTo   int64  `json:"reply_to_message_id,omitempty"` // the bot message this one replies to
 	Date      string `json:"date"`
 	Text      string `json:"text"`
 }
@@ -210,11 +215,15 @@ func (t *Telegram) Call(ctx context.Context, agent vault.Agent, tool string, arg
 			m := u.Message
 			msg := Message{UpdateID: u.UpdateID, ChatID: m.Chat.ID, ChatType: m.Chat.Type, ChatTitle: m.Chat.Title,
 				MessageID: m.MessageID, Date: time.Unix(m.Date, 0).UTC().Format(time.RFC3339), Text: m.Text}
+			if m.ReplyToMessage != nil {
+				msg.ReplyTo = m.ReplyToMessage.MessageID
+			}
 			if msg.Text == "" {
 				msg.Text = m.Caption
 			}
 			if m.From != nil {
 				msg.From = strings.TrimSpace(m.From.FirstName + " " + m.From.LastName)
+				msg.FromID = m.From.ID
 				if m.From.Username != "" {
 					msg.From += " (@" + m.From.Username + ")"
 				}

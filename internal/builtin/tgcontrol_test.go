@@ -456,3 +456,14 @@ func TestControlExpiredQuestionNotAwaited(t *testing.T) {
 		t.Fatal("waited on an expired question")
 	}
 }
+
+// Office intake: a reply carries the bot message it answers and the sender's ID.
+func TestControlInboxKeepsReplyAndSender(t *testing.T) {
+	_, tg, bot, _ := newControl(t, true)
+	bot.push(message(testOwner, testChat, "ответ", 42))
+	var got []Message
+	waitFor(t, "inbox", func() bool { got = tg.Control.take(10, false); return len(got) == 1 })
+	if got[0].ReplyTo != 42 || got[0].FromID != testOwner {
+		t.Fatalf("reply %d from %d", got[0].ReplyTo, got[0].FromID)
+	}
+}
