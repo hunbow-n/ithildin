@@ -269,6 +269,49 @@ func (s *Syncer) Run(ctx context.Context) Report {
 		}
 		put(t)
 	}
+
+	agyFiles := AntigravitySessions(s.Home)
+	var agyMeta map[string]antigravityMeta
+	if len(agyFiles) > 0 {
+		agyMeta = AntigravitySummaries(ctx, s.Home)
+	}
+	for _, f := range agyFiles {
+		if ctx.Err() != nil {
+			return r
+		}
+		r.Scanned["antigravity"]++
+		st, err := os.Stat(f)
+		if err != nil {
+			continue
+		}
+		id := AntigravitySessionID(f)
+		meta := agyMeta[id]
+		ver := antigravityVersion(st, meta)
+		if s.Store.ThreadVersion("antigravity", id) == ver {
+			r.Skipped++
+			continue
+		}
+		t, err := ParseAntigravity(f)
+		if err != nil {
+			r.Errors = append(r.Errors, "antigravity "+id+": "+err.Error())
+			continue
+		}
+		t.Version = ver
+		if meta.Cwd != "" {
+			t.Cwd = meta.Cwd
+		}
+		if meta.Title != "" {
+			t.Title = meta.Title
+		}
+		if meta.ParentID != "" {
+			t.Parent = "antigravity:" + meta.ParentID
+			t.Subagent = true
+		}
+		if len(t.Msgs) == 0 {
+			continue
+		}
+		put(t)
+	}
 	// Re-group threads whose project rule changed (cheap: cached per cwd).
 	if n, err := s.Store.Regroup(ctx, pr.resolve); err != nil {
 		r.Errors = append(r.Errors, "regroup: "+err.Error())

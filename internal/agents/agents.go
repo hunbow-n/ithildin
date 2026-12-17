@@ -58,7 +58,7 @@ func (e Env) path(parts ...string) string {
 
 // All returns the supported agents.
 func (e Env) All() []Agent {
-	return []Agent{&claude{e: e}, &codex{e}, &qwen{e}, &opencode{e}, &dsh{e}, &cursor{e}}
+	return []Agent{&claude{e: e}, &codex{e}, &qwen{e}, &opencode{e}, &dsh{e}, &antigravity{e}, &cursor{e}}
 }
 
 // Get returns one agent by name.
