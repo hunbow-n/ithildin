@@ -465,6 +465,9 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			if s.ClaudeStatusLine == nil {
 				s.ClaudeStatusLine = st.Settings.ClaudeStatusLine
 			}
+			// set only through /api/telegram, which checks it: a client
+			// sending back old settings must not restore a previous owner
+			s.Telegram = st.Settings.Telegram
 			st.Settings = s
 			return nil
 		})
@@ -475,6 +478,42 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 		d.Tunlock.Policy = s.TunlockGate
 		d.Proxy.Upstream = s.Upstream
 		d.rebuildMasker()
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+
+	// Telegram control chat: approvals with buttons, agents' questions.
+	h("GET /api/telegram", func(w http.ResponseWriter, r *http.Request) {
+		t := d.Store.Snapshot().Settings.Telegram
+		if t == nil {
+			t = &vault.TelegramSettings{}
+		}
+		writeJSON(w, 200, t)
+	})
+	h("PUT /api/telegram", func(w http.ResponseWriter, r *http.Request) {
+		var in vault.TelegramSettings
+		if err := readJSON(r, &in); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		if (in.ChatID == 0) != (in.OwnerID == 0) {
+			fail(w, 400, fmt.Errorf("chat_id and owner_id go together; both 0 turns the control chat off"))
+			return
+		}
+		if in.OwnerID < 0 {
+			fail(w, 400, fmt.Errorf("owner_id must be a positive Telegram user ID"))
+			return
+		}
+		err := d.Store.Update(func(st *vault.State) error {
+			st.Settings.Telegram = nil
+			if in.ChatID != 0 {
+				st.Settings.Telegram = &in
+			}
+			return nil
+		})
+		if err != nil {
+			fail(w, 400, err)
+			return
+		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
 

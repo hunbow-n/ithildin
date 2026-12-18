@@ -800,3 +800,66 @@ func TestIthilStatusAndInstructionsShowEffectiveApprovalMode(t *testing.T) {
 		t.Fatalf("new session instructions missing fake=writes: %q", s2.InitializeResult().Instructions)
 	}
 }
+
+func TestTelegramControlAPIAndSettingsPreservation(t *testing.T) {
+	e := setup(t)
+
+	// Initially off.
+	var got vault.TelegramSettings
+	if code := e.api(t, "GET", "/api/telegram", nil, &got); code != 200 {
+		t.Fatalf("GET /api/telegram: %d", code)
+	}
+	if got != (vault.TelegramSettings{}) {
+		t.Fatalf("initial telegram settings = %+v, want zero", got)
+	}
+
+	// Validation: chat_id and owner_id must go together, and owner_id must be positive.
+	for _, bad := range []vault.TelegramSettings{
+		{ChatID: -500, OwnerID: 0, Approvals: true},
+		{ChatID: 0, OwnerID: 77, Approvals: true},
+		{ChatID: -500, OwnerID: -77, Approvals: true},
+	} {
+		if code := e.api(t, "PUT", "/api/telegram", bad, nil); code != 400 {
+			t.Fatalf("PUT /api/telegram %+v: got %d, want 400", bad, code)
+		}
+	}
+
+	// Configure control chat.
+	want := vault.TelegramSettings{ChatID: -500, OwnerID: 77, Approvals: true}
+	if code := e.api(t, "PUT", "/api/telegram", want, nil); code != 200 {
+		t.Fatalf("PUT /api/telegram valid: %d", code)
+	}
+	if code := e.api(t, "GET", "/api/telegram", nil, &got); code != 200 || got != want {
+		t.Fatalf("GET /api/telegram after setup = %d %+v, want %+v", code, got, want)
+	}
+
+	// PUT /api/settings (e.g. from the app) must not erase or overwrite Settings.Telegram.
+	var st vault.Settings
+	if code := e.api(t, "GET", "/api/settings", nil, &st); code != 200 {
+		t.Fatalf("GET /api/settings: %d", code)
+	}
+	st.Telegram = nil
+	if code := e.api(t, "PUT", "/api/settings", st, nil); code != 200 {
+		t.Fatalf("PUT /api/settings (nil telegram): %d", code)
+	}
+	if code := e.api(t, "GET", "/api/telegram", nil, &got); code != 200 || got != want {
+		t.Fatalf("PUT /api/settings erased telegram: %+v, want %+v", got, want)
+	}
+
+	// Sending a stale telegram block in PUT /api/settings must also be ignored.
+	st.Telegram = &vault.TelegramSettings{ChatID: -999, OwnerID: 1, Approvals: false}
+	if code := e.api(t, "PUT", "/api/settings", st, nil); code != 200 {
+		t.Fatalf("PUT /api/settings (stale telegram): %d", code)
+	}
+	if code := e.api(t, "GET", "/api/telegram", nil, &got); code != 200 || got != want {
+		t.Fatalf("PUT /api/settings overwrote telegram: %+v, want %+v", got, want)
+	}
+
+	// Turn off.
+	if code := e.api(t, "PUT", "/api/telegram", vault.TelegramSettings{}, nil); code != 200 {
+		t.Fatalf("PUT /api/telegram off: %d", code)
+	}
+	if code := e.api(t, "GET", "/api/telegram", nil, &got); code != 200 || got != (vault.TelegramSettings{}) {
+		t.Fatalf("GET /api/telegram after off = %d %+v, want zero", code, got)
+	}
+}
