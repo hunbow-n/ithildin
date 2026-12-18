@@ -408,9 +408,10 @@ func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession
 			headers[k] = rv
 		}
 		transport = &mcp.StreamableClientTransport{
-			Endpoint:   cfg.URL,
-			HTTPClient: &http.Client{Transport: headerRT{headers: headers, base: http.DefaultTransport}},
-			MaxRetries: 1,
+			Endpoint:             cfg.URL,
+			HTTPClient:           &http.Client{Transport: headerRT{headers: headers, base: http.DefaultTransport}},
+			MaxRetries:           1,
+			DisableStandaloneSSE: true,
 		}
 	default:
 		return nil, nil, nil, fmt.Errorf("unsupported server kind %q", cfg.Kind)
@@ -447,9 +448,10 @@ func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession
 	return sess, stop, tools, nil
 }
 
-// connectBy is client.Connect bounded by ctx. go-sdk (checked up to 1.9.1) opens the
-// standalone SSE stream and sends notifications/initialized without ctx, so
-// a server that goes silent there would hold Connect forever.
+// connectBy is client.Connect bounded by ctx. go-sdk's Close on a failed
+// handshake issues a session-termination DELETE with its own detached
+// timeout, so a server that goes silent there would otherwise hold Connect
+// past ctx's deadline.
 // shortcut: the abandoned Connect lives until such a server drops the connection.
 func connectBy(ctx context.Context, client *mcp.Client, transport mcp.Transport) (*mcp.ClientSession, error) {
 	type result struct {
