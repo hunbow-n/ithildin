@@ -1,0 +1,5 @@
+go test fuzz v1
+byte('¯')
+string("0000{")
+string("t_123")
+string("0000t_123")

@@ -2,6 +2,7 @@ package mask
 
 import (
 	"encoding/json"
+	"sort"
 	"strconv"
 	"sync"
 	"unicode/utf8"
@@ -30,10 +31,9 @@ type Table struct {
 	count   map[Type]int
 	gen     uint64
 
-	acMu     sync.Mutex
-	acGen    uint64
-	acBuilt  *ac.AhoCorasick
-	acValues []*Entry
+	acMu    sync.Mutex
+	acGen   uint64
+	acBuilt *knownSet
 
 	// OnChange is called after a new value is added, outside the lock.
 	OnChange func()
@@ -94,33 +94,93 @@ func (t *Table) Len() int {
 	return len(t.byToken)
 }
 
-// known returns an automaton over all known values of at least
-// minKnownLen runes, rebuilt lazily when the table changes.
-func (t *Table) known() (*ac.AhoCorasick, []*Entry) {
+// knownSet holds automata over the values a table knows, rebuilt lazily
+// when the table changes. Secrets get an automaton of their own, so a
+// longer known value of another type never hides a secret inside it.
+type knownSet struct {
+	secrets *ac.AhoCorasick
+	// secretsOverlap finds every occurrence of a secret, overlapping ones
+	// included, to check masked output.
+	secretsOverlap *ac.AhoCorasick
+	secretValues   []*Entry
+	others         *ac.AhoCorasick
+	// otherValues[i] lists every non-secret entry with pattern i's value.
+	otherValues [][]*Entry
+	secretSet   map[string]bool
+}
+
+// known returns the automata over all known values of at least
+// minKnownLen runes. Pattern order is deterministic across map iterations
+// and reloads.
+func (t *Table) known() *knownSet {
 	gen := t.Generation()
 	t.acMu.Lock()
 	defer t.acMu.Unlock()
 	if t.acBuilt != nil && t.acGen == gen {
-		return t.acBuilt, t.acValues
+		return t.acBuilt
 	}
 	t.mu.RLock()
-	vals := make([]*Entry, 0, len(t.byToken))
-	pats := make([]string, 0, len(t.byToken))
+	ks := &knownSet{secretSet: map[string]bool{}}
+	byValue := map[string][]*Entry{}
 	for _, e := range t.byToken {
+		if e.Type == Secret {
+			ks.secretSet[e.Value] = true
+			if utf8.RuneCountInString(e.Value) >= minKnownLen {
+				ks.secretValues = append(ks.secretValues, e)
+			}
+			continue
+		}
 		if utf8.RuneCountInString(e.Value) >= minKnownLen {
-			vals = append(vals, e)
-			pats = append(pats, e.Value)
+			byValue[e.Value] = append(byValue[e.Value], e)
 		}
 	}
 	t.mu.RUnlock()
-	if len(pats) == 0 {
-		t.acBuilt, t.acValues, t.acGen = nil, nil, gen
-		return nil, nil
+
+	sort.Slice(ks.secretValues, func(i, j int) bool { return ks.secretValues[i].Value < ks.secretValues[j].Value })
+	if len(ks.secretValues) > 0 {
+		pats := make([]string, len(ks.secretValues))
+		for i, e := range ks.secretValues {
+			pats[i] = e.Value
+		}
+		b := ac.NewAhoCorasickBuilder(ac.Opts{MatchKind: ac.LeftMostLongestMatch, DFA: true})
+		a := b.Build(pats)
+		ks.secrets = &a
+		// Standard match kind for overlapping search over masked output.
+		ob := ac.NewAhoCorasickBuilder(ac.Opts{MatchKind: ac.StandardMatch, DFA: true})
+		o := ob.Build(pats)
+		ks.secretsOverlap = &o
 	}
-	b := ac.NewAhoCorasickBuilder(ac.Opts{MatchKind: ac.LeftMostLongestMatch, DFA: true})
-	a := b.Build(pats)
-	t.acBuilt, t.acValues, t.acGen = &a, vals, gen
-	return t.acBuilt, t.acValues
+	pats := make([]string, 0, len(byValue))
+	for v := range byValue {
+		if !ks.secretSet[v] { // the secret entry already covers this value
+			pats = append(pats, v)
+		}
+	}
+	sort.Strings(pats)
+	if len(pats) > 0 {
+		ks.otherValues = make([][]*Entry, len(pats))
+		for i, v := range pats {
+			g := byValue[v]
+			sort.Slice(g, func(a, b int) bool { return g[a].Token < g[b].Token })
+			ks.otherValues[i] = g
+		}
+		b := ac.NewAhoCorasickBuilder(ac.Opts{MatchKind: ac.LeftMostLongestMatch, DFA: true})
+		a := b.Build(pats)
+		ks.others = &a
+	}
+	t.acBuilt, t.acGen = ks, gen
+	return ks
+}
+
+// holdsSecret reports whether value is a known secret or contains one.
+// Restoring such a value would reveal the secret even when its placeholder
+// is of another type, as one issued before the secret was registered.
+func (t *Table) holdsSecret(value string) bool {
+	ks := t.known()
+	if ks.secretSet[value] {
+		return true
+	}
+	return ks.secrets != nil && len(ks.secrets.FindAll(value)) > 0
 }
 
 // MarshalJSON exports all entries, for encrypted persistence.

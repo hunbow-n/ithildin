@@ -261,3 +261,59 @@ func BenchmarkMaskRequest200KB(b *testing.B) {
 		MaskRequest(m, body) // history re-sent: blocks are cached
 	}
 }
+
+// A secret spelled by the tail of a placeholder and the text after it must
+// not leave in the request: the placeholder issued for the secret itself
+// can end with the secret's first bytes.
+func TestMaskRequestHidesSecretAcrossPlaceholderEdge(t *testing.T) {
+	const secret = "1}}000"
+	type known struct {
+		typ   mask.Type
+		value string
+	}
+	for _, pre := range []known{{}, {mask.SNILS, "00000"}, {mask.Person, "000000"}, {mask.INN, "000000"}} {
+		for _, in := range []string{"1}}000000", "x1}}000000", "0000000000"} {
+			m := mask.New(mask.NewTable(), mask.Options{})
+			if pre.typ != "" {
+				m.Register(pre.typ, pre.value)
+			}
+			m.Register(mask.Secret, secret)
+			body, _ := json.Marshal(map[string]any{
+				"model":    "claude-test",
+				"messages": []any{map[string]any{"role": "user", "content": in}},
+			})
+			out, _, _, err := MaskRequest(m, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if exposed(m.Table(), string(out), secret) {
+				t.Fatalf("known %v, input %q: secret leaves in %s", pre, in, out)
+			}
+		}
+	}
+}
+
+// exposed reports whether secret occurs in s anywhere but inside a single
+// placeholder the table issued.
+func exposed(t *mask.Table, s, secret string) bool {
+	var issued [][]int
+	for _, loc := range placeholderRe.FindAllStringIndex(s, -1) {
+		if _, ok := t.Lookup(s[loc[0]:loc[1]]); ok {
+			issued = append(issued, loc)
+		}
+	}
+	for i := 0; ; i++ {
+		n := strings.Index(s[i:], secret)
+		if n < 0 {
+			return false
+		}
+		i += n
+		inside := false
+		for _, loc := range issued {
+			inside = inside || loc[0] <= i && i+len(secret) <= loc[1]
+		}
+		if !inside {
+			return true
+		}
+	}
+}

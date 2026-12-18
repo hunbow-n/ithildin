@@ -56,3 +56,21 @@ func BenchmarkUnmask100KB(b *testing.B) {
 		m.Unmask(masked)
 	}
 }
+
+// BenchmarkMaskManyPlaceholders masks text dense with issued placeholders and known
+// values, the worst case for overlap checks between spans.
+func BenchmarkMaskManyPlaceholders(b *testing.B) {
+	m := New(NewTable(), Options{})
+	var sb strings.Builder
+	for i := 0; i < 5000; i++ {
+		tok := m.Register(Person, fmt.Sprintf("value-%05d", i))
+		m.Register(Secret, fmt.Sprintf("secret-%05d", i))
+		fmt.Fprintf(&sb, "%s value-%05d secret-%05d ", tok, i, i)
+	}
+	text := sb.String()
+	b.SetBytes(int64(len(text)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		m.Mask(text + fmt.Sprint(i)) // defeat the cache
+	}
+}
