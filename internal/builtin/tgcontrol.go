@@ -32,12 +32,17 @@ type Control struct {
 	// Now is for tests.
 	Now func() time.Time
 
-	mu        sync.Mutex
-	offset    int64
-	cards     map[string]*card     // approval ID -> its message
-	decided   map[string]bool      // approval ID -> allowed, decided from Telegram
-	questions map[string]*question // question ID -> question
-	inbox     []Message
+	mu         sync.Mutex
+	offset     int64
+	cards      map[string]*card     // approval ID -> its message
+	decided    map[string]bool      // approval ID -> allowed, decided from Telegram
+	questions  map[string]*question // question ID -> question
+	inbox      []Message
+	seen       map[int64]struct{} // recently processed update_ids for deduplication
+	seenOrder  []int64
+	dlSem      chan struct{}
+	dlInFlight int
+	dlWG       sync.WaitGroup
 }
 
 type card struct {
@@ -58,7 +63,11 @@ type question struct {
 	done    chan struct{}
 }
 
-const inboxCap = 200
+const (
+	inboxCap               = 200
+	seenCap                = 1000
+	maxConcurrentDownloads = 2
+)
 
 // questionTTL: an unanswered question is forgotten after this.
 const questionTTL = 24 * time.Hour
@@ -78,15 +87,19 @@ func (c *Control) init() {
 		c.cards = map[string]*card{}
 		c.decided = map[string]bool{}
 		c.questions = map[string]*question{}
+		c.seen = map[int64]struct{}{}
+		c.dlSem = make(chan struct{}, maxConcurrentDownloads)
 	}
 }
 
 // Run polls the bot and mirrors the approval queue until ctx ends.
 func (c *Control) Run(ctx context.Context) {
+	defer c.dlWG.Wait()
 	c.mu.Lock()
 	c.init()
 	c.mu.Unlock()
 	go c.watchApprovals(ctx)
+	go c.pruneFiles(ctx)
 	for ctx.Err() == nil {
 		s := c.Settings()
 		if s.ChatID == 0 { // off: only watch for it to be turned on
@@ -100,6 +113,17 @@ func (c *Control) Run(ctx context.Context) {
 	}
 }
 
+// pruneFiles enforces the attachment retention on start and every hour, even
+// when no new files arrive or control is turned off.
+func (c *Control) pruneFiles(ctx context.Context) {
+	for ctx.Err() == nil {
+		if c.T != nil {
+			c.T.PruneFiles()
+		}
+		sleepCtx(ctx, time.Hour)
+	}
+}
+
 func sleepCtx(ctx context.Context, d time.Duration) {
 	t := time.NewTimer(d)
 	defer t.Stop()
@@ -109,39 +133,14 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 	}
 }
 
-type ctlChat struct {
-	ID    int64  `json:"id"`
-	Type  string `json:"type"`
-	Title string `json:"title"`
-}
-
-type ctlUser struct {
-	ID        int64  `json:"id"`
-	FirstName string `json:"first_name"`
-	LastName  string `json:"last_name"`
-	Username  string `json:"username"`
-}
-
-type ctlMessage struct {
-	MessageID int64    `json:"message_id"`
-	Date      int64    `json:"date"`
-	Text      string   `json:"text"`
-	Caption   string   `json:"caption"`
-	Chat      ctlChat  `json:"chat"`
-	From      *ctlUser `json:"from"`
-	ReplyTo   *struct {
-		MessageID int64 `json:"message_id"`
-	} `json:"reply_to_message"`
-}
-
 type ctlUpdate struct {
-	UpdateID int64       `json:"update_id"`
-	Message  *ctlMessage `json:"message"`
+	UpdateID int64      `json:"update_id"`
+	Message  *tgMessage `json:"message"`
 	Callback *struct {
-		ID      string      `json:"id"`
-		From    ctlUser     `json:"from"`
-		Message *ctlMessage `json:"message"`
-		Data    string      `json:"data"`
+		ID      string     `json:"id"`
+		From    tgUser     `json:"from"`
+		Message *tgMessage `json:"message"`
+		Data    string     `json:"data"`
 	} `json:"callback_query"`
 }
 
@@ -171,6 +170,9 @@ func (c *Control) poll(ctx context.Context) error {
 			c.offset = u.UpdateID + 1
 		}
 		c.mu.Unlock()
+		if c.markSeen(u.UpdateID) {
+			continue
+		}
 		// settings are read again for each update: a long poll can outlive
 		// a change of owner or chat, and the old owner must not decide
 		switch {
@@ -183,7 +185,7 @@ func (c *Control) poll(ctx context.Context) error {
 	return nil
 }
 
-func (c *Control) onCallback(ctx context.Context, s vault.TelegramSettings, id string, from int64, m *ctlMessage, data string) {
+func (c *Control) onCallback(ctx context.Context, s vault.TelegramSettings, id string, from int64, m *tgMessage, data string) {
 	if s.ChatID == 0 || from != s.OwnerID || m == nil || m.Chat.ID != s.ChatID {
 		c.answerCallback(ctx, id, "Решает только владелец")
 		return
@@ -235,29 +237,27 @@ func (c *Control) onCallback(ctx context.Context, s vault.TelegramSettings, id s
 	}
 }
 
-func (c *Control) onMessage(ctx context.Context, s vault.TelegramSettings, updateID int64, m *ctlMessage) {
-	body := m.Text
-	if body == "" {
-		body = m.Caption
+func (c *Control) markSeen(id int64) bool {
+	if id == 0 {
+		return false
 	}
-	if s.ChatID != 0 && m.Chat.ID == s.ChatID && m.From != nil && m.From.ID == s.OwnerID && body != "" {
-		if q := c.questionFor(m); q != nil && c.resolve(q, body, "reply") {
-			c.markAnswered(ctx, q, body)
-			return
-		}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.init()
+	if _, ok := c.seen[id]; ok {
+		return true
 	}
-	msg := Message{UpdateID: updateID, ChatID: m.Chat.ID, ChatType: m.Chat.Type, ChatTitle: m.Chat.Title,
-		MessageID: m.MessageID, Date: time.Unix(m.Date, 0).UTC().Format(time.RFC3339), Text: body}
-	if m.ReplyTo != nil {
-		msg.ReplyTo = m.ReplyTo.MessageID
+	c.seen[id] = struct{}{}
+	c.seenOrder = append(c.seenOrder, id)
+	if len(c.seenOrder) > seenCap {
+		drop := c.seenOrder[0]
+		c.seenOrder = c.seenOrder[1:]
+		delete(c.seen, drop)
 	}
-	if m.From != nil {
-		msg.From = strings.TrimSpace(m.From.FirstName + " " + m.From.LastName)
-		msg.FromID = m.From.ID
-		if m.From.Username != "" {
-			msg.From += " (@" + m.From.Username + ")"
-		}
-	}
+	return false
+}
+
+func (c *Control) pushInbox(msg Message) {
 	c.mu.Lock()
 	c.inbox = append(c.inbox, msg)
 	if len(c.inbox) > inboxCap {
@@ -266,10 +266,93 @@ func (c *Control) onMessage(ctx context.Context, s vault.TelegramSettings, updat
 	c.mu.Unlock()
 }
 
+func (c *Control) waitDownloads() { c.dlWG.Wait() }
+
+func (c *Control) onMessage(ctx context.Context, s vault.TelegramSettings, updateID int64, m *tgMessage) {
+	body := m.Text
+	if body == "" {
+		body = m.Caption
+	}
+	owner := isOwnerMessage(s, m)
+	answered := false
+	if owner && body != "" {
+		if q := c.questionFor(m); q != nil && c.resolve(q, body, "reply") {
+			c.markAnswered(ctx, q, body)
+			answered = true
+		}
+	}
+	atts := extractAttachments(m)
+	if answered && !(owner && len(atts) > 0) {
+		return
+	}
+	msg := baseMessage(updateID, m)
+	if owner && len(atts) > 0 {
+		c.enqueueDownload(ctx, msg, m, answered)
+		return
+	}
+	c.pushInbox(msg)
+}
+
+func (c *Control) enqueueDownload(ctx context.Context, msg Message, m *tgMessage, answered bool) {
+	c.mu.Lock()
+	c.init()
+	if c.dlInFlight >= inboxCap {
+		c.mu.Unlock()
+		for _, att := range extractAttachments(m) {
+			msg.Files = append(msg.Files, File{
+				Name:  sanitizeFileName(att.name, att.fallbackName),
+				Mime:  att.mime,
+				Size:  att.size,
+				Error: "too many pending downloads",
+			})
+		}
+		c.pushInbox(msg)
+		return
+	}
+	c.dlInFlight++
+	sem := c.dlSem
+	c.dlWG.Add(1)
+	c.mu.Unlock()
+
+	go func() {
+		defer c.dlWG.Done()
+		defer func() {
+			c.mu.Lock()
+			c.dlInFlight--
+			c.mu.Unlock()
+		}()
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		defer func() { <-sem }()
+
+		stillOwner := func() bool {
+			return isOwnerMessage(c.Settings(), m)
+		}
+		if !stillOwner() {
+			if !answered {
+				c.pushInbox(msg)
+			}
+			return
+		}
+		files, aborted := c.T.downloadAttachments(ctx, m, stillOwner)
+		if aborted {
+			if !answered {
+				c.pushInbox(msg)
+			}
+			return
+		}
+		msg.Files = files
+		c.pushInbox(msg)
+	}()
+}
+
 // questionFor: the question the owner's message answers. A reply to the
 // question's message answers it; a plain message answers the only open
 // question. With several open questions a plain message goes to the inbox.
-func (c *Control) questionFor(m *ctlMessage) *question {
+func (c *Control) questionFor(m *tgMessage) *question {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var open []*question

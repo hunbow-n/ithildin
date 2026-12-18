@@ -190,6 +190,9 @@ type Store struct {
 	state *State
 }
 
+// Dir returns the directory containing the vault file.
+func (s *Store) Dir() string { return filepath.Dir(s.path) }
+
 // Dir returns the Ithildin data directory.
 func Dir() string {
 	if d := os.Getenv("ITHIL_HOME"); d != "" {

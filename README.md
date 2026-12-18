@@ -58,7 +58,7 @@ Approve calls and answer your agents from Telegram while you are away from the M
 Then:
 - a call that waits for approval appears in the chat with **Allow** and **Deny** buttons; the first decision wins, in the chat, the app or the CLI, and the message shows the outcome;
 - `telegram__ask` asks you a question with optional answer buttons; you press one or reply with any text, and the agent gets the answer. A plain message answers the only open question. `ask` waits up to `wait_seconds` (default 50), then returns `pending` with a `question_id` for `telegram__wait_answer`, so clients with short tool timeouts keep waiting;
-- `telegram__notify` sends a report to the chat; other messages you send to the bot wait for `telegram__get_updates`, with the sender's `from_id` and, for a reply, the bot message it answers (`reply_to_message_id`).
+- `telegram__notify` sends a report to the chat; other messages you send to the bot wait for `telegram__get_updates`, with the sender's `from_id` and, for a reply, the bot message it answers (`reply_to_message_id`). Documents, photos, voice notes and audio up to 20 MB that you send in the control chat are saved to Ithildin's data folder (`telegram/files/`, directory mode 0700, file mode 0600, kept for 7 days) and returned in `files`.
 
 Only your user ID in that chat can decide or answer; other people's buttons are ignored and their messages are data for `get_updates`. While the chat is on, Ithildin reads the bot's updates itself, so do not run another program that calls `getUpdates` with the same bot. Calls still expire after 5 minutes without a decision. Unanswered questions and unread messages live in memory and are lost when Ithildin restarts; a question lives 24 hours.
 

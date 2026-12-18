@@ -156,7 +156,7 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 		Instructions: d.instructionsForAgents, ProposeInstructions: d.proposeInstructions, Remember: d.remember,
 		AgentApprovals: d.agentApprovals, Integrations: func() any { return d.agentIntegrations() },
 		ResolveProjects: d.resolveProjects})
-	tg := &builtin.Telegram{Store: store}
+	tg := &builtin.Telegram{Store: store, DataDir: dir}
 	d.Control = &builtin.Control{T: tg, Approvals: d.Hub.Approvals, Settings: func() vault.TelegramSettings {
 		var t vault.TelegramSettings // read for every update: View, not a copy of the whole vault
 		d.Store.View(func(st *vault.State) {
