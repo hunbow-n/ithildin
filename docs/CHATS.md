@@ -14,8 +14,32 @@ anywhere (app, CLI, MCP), and resumable in its own agent.
 | DeepSeek Harness | `~/.dsh/sessions/<project>/<session>/session.v4.jsonl.zstd` | Event log in concatenated zstd frames, header line first; a torn last frame of a live session is skipped. Only the v4 format is read. Running: a process holds `session.lock` open (`lsof`); the last frames give the state. Resume opens the app: `dsh://` cannot open one session yet, and headless continues a session only one message at a time |
 | Antigravity | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl` (fallback `transcript.jsonl`), `conversation_summaries.db` | Prefers untruncated `transcript_full.jsonl`; reads `Cwd`, `Title` and `Parent` from `conversation_summaries.db` when present. Resumed with `agy --resume <id>` |
 
-Projects: the Codex project whose root contains the folder, else the git
-repository, else the folder.
+Projects: an enclosing git repository (with git worktrees resolved to the
+main repository root through `commondir`, and symlinks normalized on macOS)
+takes priority over a Codex project root, else the folder itself, else
+`"(none)"` when empty. Archival threads whose folder was deleted from disk
+keep their existing project on regrouping.
+
+## Project-scoped tokens
+
+An agent token can be restricted to one or more canonical project roots
+(`projects` on the token, orthogonal to tool `scopes`; empty on a root token
+means unrestricted for backward compatibility):
+
+- All archive tools (`chats__search`, `chats__list_projects`,
+  `chats__list_threads`, `chats__get_thread`, `chats__resume`,
+  `chats__status`) and `ithil__status` filter strictly to the token's
+  effective allowed projects before `LIMIT` and before reading messages or
+  generating resume commands. Foreign projects and threads return the same
+  not-found error (`no project ...` / `no thread ...`), and restricted status
+  responses omit global `last_sync` counters and errors.
+- `chats__active` and `GET /events` filter running sessions by canonical
+  `ProjectKey`; sessions with an unknown project (`""` or `"(none)"`) are
+  hidden from restricted tokens (fail-closed) and appear once their project
+  becomes known. Cross-project approval fallback matching by tool name is
+  blocked.
+- Changing a token's (or any ancestor's) `projects` immediately closes its
+  `GET /events` stream so the client reconnects with a clean snapshot.
 
 ## Storage
 

@@ -20,22 +20,23 @@ import (
 // Session is an agent session running now. It never holds message text;
 // Ask carries raw tool arguments that the daemon masks and shortens.
 type Session struct {
-	Source   string           `json:"source"`            // claude | codex | qwen | dsh
-	ID       string           `json:"id"`                // the agent's own session id
-	Profile  string           `json:"profile,omitempty"` // Ithildin Claude profile; empty for ~/.claude
-	PID      int              `json:"pid,omitempty"`
-	Cwd      string           `json:"cwd,omitempty"`
-	Project  string           `json:"project,omitempty"`
-	Title    string           `json:"title,omitempty"`
-	Thread   int64            `json:"thread,omitempty"` // archive id; 0 until the next sync imports it
-	State    string           `json:"state"`            // working | waiting | paused
-	Activity string           `json:"activity,omitempty"`
-	Tool     string           `json:"tool,omitempty"`     // agent-facing tool name while a tool runs
-	Approval string           `json:"approval,omitempty"` // pending approval id in Ithildin
-	Request  *PendingApproval `json:"request,omitempty"`  // what the pending approval asks for
-	Started  time.Time        `json:"started,omitzero"`
-	Last     time.Time        `json:"last"`
-	Guessed  bool             `json:"guessed,omitempty"` // no process check: alive because the file changed recently
+	Source     string           `json:"source"`            // claude | codex | qwen | dsh
+	ID         string           `json:"id"`                // the agent's own session id
+	Profile    string           `json:"profile,omitempty"` // Ithildin Claude profile; empty for ~/.claude
+	PID        int              `json:"pid,omitempty"`
+	Cwd        string           `json:"cwd,omitempty"`
+	Project    string           `json:"project,omitempty"`
+	ProjectKey string           `json:"-"`
+	Title      string           `json:"title,omitempty"`
+	Thread     int64            `json:"thread,omitempty"` // archive id; 0 until the next sync imports it
+	State      string           `json:"state"`            // working | waiting | paused
+	Activity   string           `json:"activity,omitempty"`
+	Tool       string           `json:"tool,omitempty"`     // agent-facing tool name while a tool runs
+	Approval   string           `json:"approval,omitempty"` // pending approval id in Ithildin
+	Request    *PendingApproval `json:"request,omitempty"`  // what the pending approval asks for
+	Started    time.Time        `json:"started,omitzero"`
+	Last       time.Time        `json:"last"`
+	Guessed    bool             `json:"guessed,omitempty"` // no process check: alive because the file changed recently
 	// Transcript is the Claude transcript path; only the daemon reads it.
 	Transcript string `json:"-"`
 
@@ -92,7 +93,8 @@ const qwenRecent = 2 * time.Minute
 type Live struct {
 	Home              string
 	ClaudeProfilesDir string
-	Store             *Store // titles and archive ids; may be nil
+	Store             *Store           // titles and archive ids; may be nil
+	Resolver          *ProjectResolver // canonical project key resolver; nil creates one for Home
 	// CodexOpen lists Codex transcripts a codex process holds open; nil uses lsof.
 	CodexOpen func(ctx context.Context) []string
 	// DSHOpen lists the session.lock files of the given ones that a process
@@ -163,9 +165,13 @@ func (l *Live) Sessions(ctx context.Context) []Session {
 			delete(l.heads, path)
 		}
 	}
+	resolver := l.Resolver
+	if resolver == nil {
+		resolver = NewProjectResolver(l.Home, nil)
+	}
 	keys := map[string]bool{}
 	for i := range out {
-		l.describe(ctx, &out[i])
+		l.describe(ctx, &out[i], resolver)
 		l.settle(&out[i])
 		keys[out[i].Source+":"+out[i].ID] = true
 	}
@@ -194,15 +200,27 @@ func SortSessions(ss []Session) {
 	})
 }
 
-// describe adds the archive's title, project and id.
-func (l *Live) describe(ctx context.Context, s *Session) {
+// describe adds the archive's title, project, canonical project key and id.
+func (l *Live) describe(ctx context.Context, s *Session, resolver *ProjectResolver) {
 	if l.Store != nil {
 		if t, err := l.Store.FindThread(ctx, s.Source+":"+s.ID); err == nil {
-			s.Thread, s.Title, s.Project = t.ID, t.Title, t.Project
+			s.Thread, s.Title, s.Project, s.ProjectKey = t.ID, t.Title, t.Project, t.ProjectKey
 			if s.Cwd == "" {
 				s.Cwd = t.Cwd
 			}
 		}
+	}
+	if (s.ProjectKey == "" || s.ProjectKey == "(none)") && s.Cwd != "" && resolver != nil {
+		key, name := resolver.Resolve(s.Cwd)
+		if key != "(none)" {
+			s.ProjectKey = key
+			if s.Project == "" {
+				s.Project = name
+			}
+		}
+	}
+	if s.ProjectKey == "(none)" {
+		s.ProjectKey = ""
 	}
 	if s.Project == "" && s.Cwd != "" {
 		s.Project = filepath.Base(s.Cwd)

@@ -66,8 +66,13 @@ An agent token may issue child tokens. A child:
   can show its agents in the log as `claude` or another integration;
   child names are unique; the suffix is ASCII (`ValidName`), display names
   stay with the system;
-- has scopes covered by the parent's and an expiry no later than the
-  parent's. This is an invariant of issuing, not a rule that can be relaxed;
+- has scopes covered by the parent's, an expiry no later than the parent's,
+  and project restrictions that inherit from the parent when omitted and can
+  only narrow (never widen or clear a restricted parent's projects). If a
+  parent's projects are later narrowed so the intersection with a child is
+  empty, the child becomes deny-all (never unrestricted), its pending
+  approvals are denied, and its `GET /events` stream closes immediately.
+  This is an invariant of issuing, not a rule that can be relaxed;
 - records its parent. Revoking a token revokes its descendants and denies
   their pending approvals, so a call approved after revocation never runs.
 

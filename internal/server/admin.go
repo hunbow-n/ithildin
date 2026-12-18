@@ -284,13 +284,19 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 		var in struct {
 			Name     string   `json:"name"`
 			Scopes   []string `json:"scopes"`
+			Projects []string `json:"projects"`
 			TTLHours float64  `json:"ttl_hours"`
 		}
 		if err := readJSON(r, &in); err != nil {
 			fail(w, 400, err)
 			return
 		}
-		a, tok, err := d.Store.AddAgent(in.Name, in.Scopes, time.Duration(in.TTLHours*float64(time.Hour)))
+		projects, err := d.resolveProjects(in.Projects)
+		if err != nil {
+			fail(w, 400, err)
+			return
+		}
+		a, tok, err := d.Store.AddAgentWithProjects(in.Name, in.Scopes, projects, time.Duration(in.TTLHours*float64(time.Hour)))
 		if err != nil {
 			fail(w, 400, err)
 			return
@@ -326,6 +332,43 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			Actor:   "admin",
 			Before:  oldScopes,
 			After:   updated.Scopes,
+		})
+		updated.TokenHash = ""
+		writeJSON(w, 200, updated)
+	})
+	h("PUT /api/agents/{id}/projects", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Projects []string `json:"projects"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		projects, err := d.resolveProjects(in.Projects)
+		if err != nil {
+			fail(w, 400, err)
+			return
+		}
+		oldProjects, updated, err := d.Store.SetAgentProjects(r.PathValue("id"), projects)
+		if err != nil {
+			code := 400
+			if errors.Is(err, vault.ErrNoAgent) {
+				code = 404
+			}
+			fail(w, code, err)
+			return
+		}
+		d.syncIntegrationProjects(updated.Name, updated.Projects)
+		d.Hub.EnforceScopes()
+		d.notifyScopesChanged()
+		d.Audit.Add(hub.Event{
+			Kind:    "system",
+			Agent:   updated.Name,
+			Tool:    "agent.projects",
+			Outcome: "ok",
+			Actor:   "admin",
+			Before:  oldProjects,
+			After:   updated.Projects,
 		})
 		updated.TokenHash = ""
 		writeJSON(w, 200, updated)
@@ -409,6 +452,9 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			}
 			if s.IntegrationScopes == nil {
 				s.IntegrationScopes = st.Settings.IntegrationScopes
+			}
+			if s.IntegrationProjects == nil {
+				s.IntegrationProjects = st.Settings.IntegrationProjects
 			}
 			if s.Instructions == nil {
 				s.Instructions = st.Settings.Instructions

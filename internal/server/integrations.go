@@ -150,9 +150,9 @@ func (d *Daemon) proxyBase() string {
 }
 
 // issue revokes an agent token by name and creates a new one.
-func (d *Daemon) issue(name string, scopes []string) (string, error) {
+func (d *Daemon) issue(name string, scopes, projects []string) (string, error) {
 	_ = d.Hub.RevokeAgent(name, "")
-	_, tok, err := d.Store.AddAgent(name, scopes, 0)
+	_, tok, err := d.Store.AddAgentWithProjects(name, scopes, projects, 0)
 	return tok, err
 }
 
@@ -170,6 +170,25 @@ func (d *Daemon) integrationScopes(name string) []string {
 		return append([]string(nil), saved...)
 	}
 	return []string{"*"}
+}
+
+// integrationProjects returns the project restrictions to use when (re-)issuing
+// an integration token: the existing agent's projects if present, otherwise
+// remembered projects from Settings.IntegrationProjects.
+func (d *Daemon) integrationProjects(name string) []string {
+	st := d.Store.Snapshot()
+	for _, ag := range st.Agents {
+		if ag.Name == name {
+			if len(ag.Projects) > 0 {
+				return append([]string(nil), ag.Projects...)
+			}
+			return nil
+		}
+	}
+	if saved := st.Settings.IntegrationProjects[name]; len(saved) > 0 {
+		return append([]string(nil), saved...)
+	}
+	return nil
 }
 
 // syncIntegrationScopes updates Settings.IntegrationScopes when an integration
@@ -191,6 +210,25 @@ func (d *Daemon) syncIntegrationScopes(name string, scopes []string) {
 	})
 }
 
+// syncIntegrationProjects updates Settings.IntegrationProjects when an
+// integration token's projects are edited, so re-enabling preserves them.
+func (d *Daemon) syncIntegrationProjects(name string, projects []string) {
+	if !d.isIntegrationTokenName(name) {
+		return
+	}
+	_ = d.Store.Update(func(st *vault.State) error {
+		if len(projects) == 0 {
+			delete(st.Settings.IntegrationProjects, name)
+			return nil
+		}
+		if st.Settings.IntegrationProjects == nil {
+			st.Settings.IntegrationProjects = map[string][]string{}
+		}
+		st.Settings.IntegrationProjects[name] = append([]string(nil), projects...)
+		return nil
+	})
+}
+
 func (d *Daemon) isIntegrationTokenName(name string) bool {
 	if strings.HasPrefix(name, "ccp-") && !strings.HasSuffix(name, "-proxy") {
 		return true
@@ -204,6 +242,7 @@ func (d *Daemon) rememberIntegrationScopes(name string) {
 	for _, ag := range st.Agents {
 		if ag.Name == name {
 			d.syncIntegrationScopes(name, ag.Scopes)
+			d.syncIntegrationProjects(name, ag.Projects)
 			return
 		}
 	}
@@ -292,7 +331,7 @@ func (d *Daemon) applyIntegration(a agents.Agent, force bool) error {
 	}
 	st := a.Status()
 	if force || !st.MCP || !d.validIntegrationToken(a.Name(), st.MCPToken) {
-		tok, err := d.issue(a.Name(), d.integrationScopes(a.Name()))
+		tok, err := d.issue(a.Name(), d.integrationScopes(a.Name()), d.integrationProjects(a.Name()))
 		if err != nil {
 			return err
 		}
@@ -301,7 +340,7 @@ func (d *Daemon) applyIntegration(a agents.Agent, force bool) error {
 		}
 	}
 	if st.CanMask && (force || !st.Masking || !d.validIntegrationToken(a.Name()+"-proxy", st.MaskingToken)) {
-		tok, err := d.issue(a.Name()+"-proxy", []string{"proxy"})
+		tok, err := d.issue(a.Name()+"-proxy", []string{"proxy"}, nil)
 		if err != nil {
 			return err
 		}

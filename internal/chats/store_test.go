@@ -154,14 +154,14 @@ func TestProjectHomeRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := filepath.Join(home, "notes")
-	pr := &projectResolver{home: home, roots: map[string]string{home: "me", filepath.Join(home, "IdeaProjects"): "ideas"}, cache: map[string][2]string{}}
+	pr := NewProjectResolver(home, map[string]string{home: "me", filepath.Join(home, "IdeaProjects"): "ideas"})
 	for cwd, want := range map[string]string{
 		filepath.Join(repo, "app"):               "tunlock",
 		home:                                     "me",
 		other:                                    "notes",
 		filepath.Join(home, "IdeaProjects", "x"): "ideas",
 	} {
-		if _, name := pr.resolve(cwd); name != want {
+		if _, name := pr.Resolve(cwd); name != want {
 			t.Errorf("%s -> %s, want %s", cwd, name, want)
 		}
 	}

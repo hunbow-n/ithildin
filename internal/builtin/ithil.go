@@ -42,7 +42,7 @@ func readOnly() *mcp.ToolAnnotations { return &mcp.ToolAnnotations{ReadOnlyHint:
 // Ithil exposes Ithildin itself: status and configuration drafts.
 type Ithil struct {
 	Hub    *hub.Hub
-	Status func() any // extra status (tunlock, masking), set by the daemon
+	Status func(vault.Agent) any // extra status (tunlock, masking), set by the daemon
 	// Instructions returns the shared rules and every agent's global
 	// instructions; ProposeInstructions saves a draft of new shared rules.
 	Instructions        func(sections []string) any
@@ -55,6 +55,8 @@ type Ithil struct {
 	AgentApprovals func(agent vault.Agent) any
 	// Integrations lists agent engines without tokens or config paths.
 	Integrations func() any
+	// ResolveProjects canonicalizes project paths before issuing child tokens.
+	ResolveProjects func([]string) ([]string, error)
 }
 
 func (s *Ithil) Name() string { return "ithil" }
@@ -109,6 +111,7 @@ func (s *Ithil) Tools() []*mcp.Tool {
 			InputSchema: obj(map[string]*jsonschema.Schema{
 				"name":      str("Suffix of the agent's name: letters, digits, '-', '_', '.'"),
 				"scopes":    {Type: "array", Items: &jsonschema.Schema{Type: "string"}, Description: `"*", "server" or "server:tool", each covered by your scopes`},
+				"projects":  {Type: "array", Items: &jsonschema.Schema{Type: "string"}, Description: "Optional absolute project paths to restrict chat archive and live session access; inherits your projects when omitted and may only narrow them"},
 				"ttl_hours": {Type: "number", Description: "Lifetime in hours; omit to end with your token"},
 			}, "name", "scopes")},
 		{Name: "revoke_agent",
@@ -148,7 +151,7 @@ func (s *Ithil) Call(ctx context.Context, agent vault.Agent, tool string, args j
 	case "status":
 		out := map[string]any{"servers": s.Hub.Status()}
 		if s.Status != nil {
-			out["box"] = s.Status()
+			out["box"] = s.Status(agent)
 		}
 		return text(out), nil
 	case "integrations":
@@ -194,6 +197,7 @@ func (s *Ithil) Call(ctx context.Context, agent vault.Agent, tool string, args j
 		var in struct {
 			Name     string   `json:"name"`
 			Scopes   []string `json:"scopes"`
+			Projects []string `json:"projects"`
 			TTLHours float64  `json:"ttl_hours"`
 		}
 		if err := json.Unmarshal(args, &in); err != nil {
@@ -202,11 +206,22 @@ func (s *Ithil) Call(ctx context.Context, agent vault.Agent, tool string, args j
 		if in.TTLHours < 0 {
 			return nil, fmt.Errorf("ttl_hours must not be negative")
 		}
-		a, tok, err := s.Hub.Store.AddChild(agent.ID, in.Name, in.Scopes, time.Duration(in.TTLHours*float64(time.Hour)))
+		projects := in.Projects
+		if len(projects) > 0 && s.ResolveProjects != nil {
+			var err error
+			projects, err = s.ResolveProjects(projects)
+			if err != nil {
+				return nil, err
+			}
+		}
+		a, tok, err := s.Hub.Store.AddChildWithProjects(agent.ID, in.Name, in.Scopes, projects, time.Duration(in.TTLHours*float64(time.Hour)))
 		if err != nil {
 			return nil, err
 		}
 		out := map[string]any{"id": a.ID, "name": a.Name, "scopes": a.Scopes, "token": tok}
+		if len(a.Projects) > 0 {
+			out["projects"] = a.Projects
+		}
 		if !a.Expires.IsZero() {
 			out["expires"] = a.Expires
 		}

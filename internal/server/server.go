@@ -37,15 +37,16 @@ import (
 
 // Daemon holds the running services.
 type Daemon struct {
-	Dir     string
-	Store   *vault.Store
-	Hub     *hub.Hub
-	Audit   *hub.Audit
-	Tunlock *tunlock.Reader
-	Proxy   *proxy.Proxy
-	Chats   *chats.Store
-	Sync    *chats.Syncer
-	Live    *chats.Live
+	Dir      string
+	Store    *vault.Store
+	Hub      *hub.Hub
+	Audit    *hub.Audit
+	Tunlock  *tunlock.Reader
+	Proxy    *proxy.Proxy
+	Chats    *chats.Store
+	Sync     *chats.Syncer
+	Live     *chats.Live
+	Resolver *chats.ProjectResolver
 
 	table        *mask.Table
 	masker       atomic.Pointer[mask.Masker]
@@ -144,23 +145,25 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 	d.Hub.Redact = d.redactSecrets
 	d.Audit.SetRedact(d.redactSecrets)
 	d.Hub.Instructions = d.mcpInstructions
-	d.Hub.AddBuiltin(&builtin.Ithil{Hub: d.Hub, Status: func() any { return d.boxStatus() },
+	home, _ := os.UserHomeDir()
+	if h := os.Getenv("ITHIL_CHATS_HOME"); h != "" {
+		home = h
+	}
+	d.Resolver = chats.NewProjectResolver(home, nil)
+	d.Hub.AddBuiltin(&builtin.Ithil{Hub: d.Hub, Status: func(a vault.Agent) any { return d.boxStatusFor(a) },
 		Instructions: d.instructionsForAgents, ProposeInstructions: d.proposeInstructions, Remember: d.remember,
-		AgentApprovals: d.agentApprovals, Integrations: func() any { return d.agentIntegrations() }})
+		AgentApprovals: d.agentApprovals, Integrations: func() any { return d.agentIntegrations() },
+		ResolveProjects: d.resolveProjects})
 	d.Hub.AddBuiltin(&builtin.Telegram{Store: store})
 	if os.Getenv("ITHIL_CHATS") != "0" {
 		cs, err := chats.Open(filepath.Join(dir, "chats.ith"), store.DeriveKey("chats"))
 		if err != nil {
 			return nil, fmt.Errorf("chat archive: %w", err)
 		}
-		home, _ := os.UserHomeDir()
-		if h := os.Getenv("ITHIL_CHATS_HOME"); h != "" {
-			home = h
-		}
 		d.Chats = cs
-		d.Sync = &chats.Syncer{Store: cs, Home: home, Redact: d.redactSecrets, ClaudeProfilesDir: vault.ClaudeProfilesDir(dir)}
-		d.Live = &chats.Live{Home: home, ClaudeProfilesDir: vault.ClaudeProfilesDir(dir), Store: cs}
-		d.Hub.AddBuiltin(&builtin.Chats{Store: cs, Sync: d.Sync, Redact: d.redactSecrets, Active: d.sessions})
+		d.Sync = &chats.Syncer{Store: cs, Home: home, Redact: d.redactSecrets, ClaudeProfilesDir: vault.ClaudeProfilesDir(dir), Resolver: d.Resolver}
+		d.Live = &chats.Live{Home: home, ClaudeProfilesDir: vault.ClaudeProfilesDir(dir), Store: cs, Resolver: d.Resolver}
+		d.Hub.AddBuiltin(&builtin.Chats{Store: cs, Sync: d.Sync, Redact: d.redactSecrets, Active: d.sessionsFor})
 	}
 	d.Proxy = &proxy.Proxy{
 		Upstream: st.Settings.Upstream,
@@ -295,7 +298,36 @@ func (d *Daemon) saveTable() {
 	})
 }
 
+func (d *Daemon) resolveProjects(paths []string) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	norm, err := vault.NormalizeProjects(paths)
+	if err != nil {
+		return nil, err
+	}
+	res := d.Resolver
+	if res == nil {
+		home, _ := os.UserHomeDir()
+		res = chats.NewProjectResolver(home, nil)
+	}
+	out := make([]string, 0, len(norm))
+	for _, p := range norm {
+		key, _ := res.Resolve(p)
+		out = append(out, key)
+	}
+	return vault.NormalizeProjects(out)
+}
+
 func (d *Daemon) boxStatus() map[string]any {
+	return d.boxStatusScoped(vault.ProjectScope{})
+}
+
+func (d *Daemon) boxStatusFor(agent vault.Agent) map[string]any {
+	return d.boxStatusScoped(agent.ProjectScope())
+}
+
+func (d *Daemon) boxStatusScoped(scope vault.ProjectScope) map[string]any {
 	st := d.Store.Snapshot()
 	ts := d.Tunlock.Status()
 	gate := ""
@@ -317,7 +349,7 @@ func (d *Daemon) boxStatus() map[string]any {
 		"agents":       len(st.Agents),
 		"pending":      len(pending),
 		"vault":        d.Store.Path(),
-		"chats":        d.chatStatus(),
+		"chats":        d.chatStatusScoped(scope),
 		"audit":        d.Audit.Status(),
 	}
 }
@@ -505,18 +537,50 @@ func (d *Daemon) syncChats(ctx context.Context) {
 	}
 }
 
-// sessions lists running agent sessions and marks those whose tool call
-// waits in the approval queue.
+// sessions lists all running agent sessions (admin API) and marks those whose
+// tool call waits in the approval queue.
 func (d *Daemon) sessions(ctx context.Context) []chats.Session {
-	ss := markApprovals(d.Live.Sessions(ctx), d.Hub.Approvals.List(), d.Hub.Approvals.Timeout, d.Hub.Approvals.Bind)
-	for _, s := range ss {
-		if s.Ask != nil {
+	return d.sessionsFor(ctx, vault.Agent{})
+}
+
+// sessionsFor lists running agent sessions visible to agent, after matching
+// pending approvals against the full set of sessions so a foreign approval
+// cannot bind to a session of another project.
+func (d *Daemon) sessionsFor(ctx context.Context, agent vault.Agent) []chats.Session {
+	ss := d.markApprovals(d.Live.Sessions(ctx))
+	scope := agent.ProjectScope()
+	if scope.Restricted {
+		filtered := make([]chats.Session, 0, len(ss))
+		for _, s := range ss {
+			if scope.Allows(s.ProjectKey) {
+				filtered = append(filtered, s)
+			}
+		}
+		ss = filtered
+	}
+	for i := range ss {
+		if ss[i].Ask != nil {
 			// Full masking: chats__active can reach a model without the masking proxy.
-			s.Ask.Args = shorten(d.maskText(s.Ask.Args), argsPreview)
+			ss[i].Ask.Args = shorten(d.maskText(ss[i].Ask.Args), argsPreview)
 		}
 	}
 	chats.SortSessions(ss)
 	return ss
+}
+
+func (d *Daemon) markApprovals(ss []chats.Session) []chats.Session {
+	return markApprovalsScoped(ss, d.Hub.Approvals.List(), d.Hub.Approvals.Timeout, d.Hub.Approvals.Bind, d.allowApprovalMatch)
+}
+
+func (d *Daemon) allowApprovalMatch(p hub.Pending, projectKey string) bool {
+	if p.AgentID() == "" || d.Store == nil {
+		return true
+	}
+	ag, ok := d.Store.ActiveAgent(p.AgentID())
+	if !ok {
+		return false
+	}
+	return ag.AllowsProject(projectKey)
 }
 
 // markApprovals finds the session of each pending call and remembers it with
@@ -527,24 +591,54 @@ func (d *Daemon) sessions(ctx context.Context) []chats.Session {
 // mcp__<ithildin alias>__<server>__<tool>. The request's arguments leave
 // shortened; the hub masked their secrets when it queued the call.
 func markApprovals(ss []chats.Session, pending []hub.Pending, timeout time.Duration, bind func(id, session string)) []chats.Session {
+	return markApprovalsScoped(ss, pending, timeout, bind, nil)
+}
+
+func markApprovalsScoped(ss []chats.Session, pending []hub.Pending, timeout time.Duration, bind func(id, session string), allowMatch func(hub.Pending, string) bool) []chats.Session {
 	key := func(s chats.Session) string { return s.Source + ":" + s.ID }
 	marked := map[int]bool{}
 	find := func(p hub.Pending) int {
-		for i, s := range ss {
-			switch {
-			case p.Session != "":
+		if p.Session != "" {
+			for i, s := range ss {
 				if key(s) == p.Session {
 					return i
 				}
-			case p.ToolUse != "":
+			}
+			return -1
+		}
+		if p.ToolUse != "" {
+			for i, s := range ss {
 				if s.HasToolUse(p.ToolUse) {
 					return i
 				}
-			case !marked[i] && s.Activity == chats.ActTool && strings.HasSuffix(s.Tool, "__"+hub.ToolName(p.Server, p.Tool)):
-				return i
+			}
+			return -1
+		}
+		suffix := "__" + hub.ToolName(p.Server, p.Tool)
+		var candidates []int
+		for i, s := range ss {
+			if marked[i] || s.Activity != chats.ActTool || !strings.HasSuffix(s.Tool, suffix) {
+				continue
+			}
+			if allowMatch != nil && !allowMatch(p, s.ProjectKey) {
+				continue
+			}
+			candidates = append(candidates, i)
+		}
+		if len(candidates) == 0 {
+			return -1
+		}
+		if len(candidates) > 1 {
+			// Do not guess-bind across different projects when multiple
+			// sessions run the same tool simultaneously.
+			firstKey := ss[candidates[0]].ProjectKey
+			for _, idx := range candidates[1:] {
+				if ss[idx].ProjectKey != firstKey {
+					return -1
+				}
 			}
 		}
-		return -1
+		return candidates[0]
 	}
 	// Known sessions first, so a name guess cannot take their place.
 	sort.SliceStable(pending, func(i, j int) bool { return pending[i].Session != "" && pending[j].Session == "" })
@@ -575,9 +669,24 @@ const argsPreview = 500 // runes of arguments in a session's approval request
 // tokens it issued, for an agent system to show where its agents wait.
 func (d *Daemon) agentApprovals(a vault.Agent) any {
 	out := []chats.PendingApproval{}
+	scope := a.ProjectScope()
 	for _, p := range d.Hub.Approvals.List() {
 		if !d.Store.Descends(p.AgentID(), a.ID) {
 			continue
+		}
+		if scope.Restricted {
+			if scope.DenyAll() {
+				continue
+			}
+			child, ok := d.Store.ActiveAgent(p.AgentID())
+			if !ok || child.ProjectScope().DenyAll() {
+				continue
+			}
+			if p.Session != "" {
+				if pk, known := d.sessionProjectKey(p.Session); known && !scope.Allows(pk) {
+					continue
+				}
+			}
 		}
 		// Full masking: the list can reach a model, as chats__active does.
 		out = append(out, chats.PendingApproval{ID: p.ID, Agent: p.Agent, Server: p.Server, Tool: p.Tool,
@@ -585,6 +694,18 @@ func (d *Daemon) agentApprovals(a vault.Agent) any {
 			Expires: p.Created.Add(d.Hub.Approvals.Timeout), OpenURL: "ithildin://approval/" + p.ID})
 	}
 	return out
+}
+
+func (d *Daemon) sessionProjectKey(sessionRef string) (string, bool) {
+	if pk, ok := d.watch.projectKeyOf(sessionRef); ok {
+		return pk, true
+	}
+	if d.Chats != nil {
+		if t, err := d.Chats.FindThread(context.Background(), sessionRef); err == nil {
+			return t.ProjectKey, true
+		}
+	}
+	return "", false
 }
 
 // shorten cuts s to n runes.
@@ -596,10 +717,23 @@ func shorten(s string, n int) string {
 }
 
 func (d *Daemon) chatStatus() map[string]any {
+	return d.chatStatusScoped(vault.ProjectScope{})
+}
+
+func (d *Daemon) chatStatusScoped(scope vault.ProjectScope) map[string]any {
 	if d.Chats == nil {
 		return map[string]any{"enabled": false}
 	}
-	st, _ := d.Chats.Stats()
-	return map[string]any{"enabled": true, "threads": st.Threads, "projects": st.Projects, "by_source": st.BySource,
-		"stored_bytes": st.ZBytes, "last_sync": d.Sync.Last()}
+	st, _ := d.Chats.Scoped(scope).Stats()
+	out := map[string]any{
+		"enabled":      true,
+		"threads":      st.Threads,
+		"projects":     st.Projects,
+		"by_source":    st.BySource,
+		"stored_bytes": st.ZBytes,
+	}
+	if !scope.Restricted {
+		out["last_sync"] = d.Sync.Last()
+	}
+	return out
 }

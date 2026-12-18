@@ -195,3 +195,89 @@ func TestAgentScopesDenyAllowAndLs(t *testing.T) {
 		t.Fatalf("activity: out=%q err=%v", out, err)
 	}
 }
+
+func TestAgentProjectsCLI(t *testing.T) {
+	var createdProjects []string
+	agents := []map[string]any{
+		{"id": "p1", "name": "helper", "scopes": []string{"chats"}},
+		{"id": "c1", "name": "helper/w1", "parent": "p1", "scopes": []string{"chats"}},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/api/agents":
+			var body struct {
+				Name     string   `json:"name"`
+				Projects []string `json:"projects"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			createdProjects = body.Projects
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"agent": map[string]any{"id": "new1", "name": body.Name, "projects": body.Projects},
+				"token": "ith_proj_tok",
+			})
+		case r.Method == "GET" && r.URL.Path == "/api/agents":
+			_ = json.NewEncoder(w).Encode(agents)
+		case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/api/agents/") && strings.HasSuffix(r.URL.Path, "/projects"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/agents/"), "/projects")
+			var body struct {
+				Projects []string `json:"projects"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			for i := range agents {
+				if agents[i]["id"] == id {
+					agents[i]["projects"] = body.Projects
+					_ = json.NewEncoder(w).Encode(agents[i])
+					return
+				}
+			}
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	home := t.TempDir()
+	t.Setenv("ITHIL_HOME", home)
+	info, _ := json.Marshal(server.Info{Listen: strings.TrimPrefix(srv.URL, "http://")})
+	for p, b := range map[string][]byte{server.AdminTokenPath(home): []byte("admin"), server.InfoPath(home): info} {
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// agent add --project resolves relative/absolute paths.
+	out, err := stdout(t, func() error {
+		return cmdAgent([]string{"add", "proj-helper", "--scopes", "chats", "--project", "/work/alpha", "--project", "/work/beta"})
+	})
+	if err != nil || strings.TrimSpace(out) != "ith_proj_tok" {
+		t.Fatalf("add --project: out=%q err=%v", out, err)
+	}
+	if len(createdProjects) != 2 || createdProjects[0] != "/work/alpha" || createdProjects[1] != "/work/beta" {
+		t.Fatalf("createdProjects = %v", createdProjects)
+	}
+
+	// agent projects sets paths; ls shows own and inherited projects.
+	out, err = stdout(t, func() error { return cmdAgent([]string{"projects", "helper", "/work/alpha"}) })
+	if err != nil || strings.TrimSpace(out) != "helper: /work/alpha" {
+		t.Fatalf("projects set: out=%q err=%v", out, err)
+	}
+	out, err = stdout(t, func() error { return cmdAgent([]string{"ls"}) })
+	if err != nil || !strings.Contains(out, "/work/alpha") || !strings.Contains(out, "inherited: /work/alpha") {
+		t.Fatalf("ls with projects: out=%q err=%v", out, err)
+	}
+
+	// agent projects --clear removes restriction.
+	out, err = stdout(t, func() error { return cmdAgent([]string{"projects", "helper", "--clear"}) })
+	if err != nil || strings.TrimSpace(out) != "helper: *" {
+		t.Fatalf("projects clear: out=%q err=%v", out, err)
+	}
+
+	// invalid combinations rejected.
+	if _, err := stdout(t, func() error { return cmdAgent([]string{"projects", "helper"}) }); err == nil {
+		t.Fatal("projects without paths or --clear should fail")
+	}
+	if _, err := stdout(t, func() error { return cmdAgent([]string{"projects", "helper", "--clear", "/work/alpha"}) }); err == nil {
+		t.Fatal("projects with both --clear and path should fail")
+	}
+}
