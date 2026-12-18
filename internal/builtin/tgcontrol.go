@@ -527,13 +527,13 @@ func (c *Control) watchApprovals(ctx context.Context) {
 // of calls that left the queue.
 func (c *Control) syncCards(ctx context.Context) {
 	s := c.Settings()
-	if s.ChatID == 0 || !s.Approvals {
-		return
-	}
 	pending := c.Approvals.List()
 	live := map[string]bool{}
 	for _, p := range pending {
 		live[p.ID] = true
+		if s.ChatID == 0 || !s.Approvals {
+			continue
+		}
 		c.mu.Lock()
 		c.init()
 		_, known := c.cards[p.ID]
@@ -550,7 +550,7 @@ func (c *Control) syncCards(ctx context.Context) {
 			c.mu.Lock()
 			delete(c.cards, p.ID)
 			c.mu.Unlock()
-			return
+			continue
 		}
 		body := cardText(p, c.Approvals.Timeout)
 		rows := [][]map[string]string{{

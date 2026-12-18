@@ -499,6 +499,10 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			fail(w, 400, fmt.Errorf("chat_id and owner_id go together; both 0 turns the control chat off"))
 			return
 		}
+		if in.OwnerID < 0 {
+			fail(w, 400, fmt.Errorf("owner_id must be a positive Telegram user ID"))
+			return
+		}
 		err := d.Store.Update(func(st *vault.State) error {
 			st.Settings.Telegram = nil
 			if in.ChatID != 0 {

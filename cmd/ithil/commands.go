@@ -847,7 +847,6 @@ func cmdMask() error {
 }
 
 func cmdTelegram(args []string) error {
-	c := mustClient()
 	type settings struct {
 		ChatID    int64 `json:"chat_id"`
 		OwnerID   int64 `json:"owner_id"`
@@ -859,8 +858,11 @@ func cmdTelegram(args []string) error {
 	}
 	switch args[0] {
 	case "status":
+		if len(args) != 1 {
+			return usage
+		}
 		var s settings
-		if err := c.do("GET", "/api/telegram", nil, &s); err != nil {
+		if err := mustClient().do("GET", "/api/telegram", nil, &s); err != nil {
 			return err
 		}
 		if s.ChatID == 0 {
@@ -870,7 +872,10 @@ func cmdTelegram(args []string) error {
 		fmt.Printf("Telegram control chat: %d, owner %d, approvals %v\n", s.ChatID, s.OwnerID, s.Approvals)
 		return nil
 	case "off":
-		return c.do("PUT", "/api/telegram", settings{}, nil)
+		if len(args) != 1 {
+			return usage
+		}
+		return mustClient().do("PUT", "/api/telegram", settings{}, nil)
 	case "setup":
 		if len(args) < 3 {
 			return usage
@@ -880,8 +885,16 @@ func cmdTelegram(args []string) error {
 		if err1 != nil || err2 != nil || chat == 0 || owner <= 0 {
 			return fmt.Errorf("CHAT_ID and OWNER_ID are Telegram numeric IDs (a group ID is negative)")
 		}
-		s := settings{ChatID: chat, OwnerID: owner, Approvals: !slices.Contains(args[3:], "--no-approvals")}
-		if err := c.do("PUT", "/api/telegram", s, nil); err != nil {
+		approvals := true
+		for _, arg := range args[3:] {
+			if arg == "--no-approvals" {
+				approvals = false
+			} else {
+				return fmt.Errorf("unknown flag %q\n%w", arg, usage)
+			}
+		}
+		s := settings{ChatID: chat, OwnerID: owner, Approvals: approvals}
+		if err := mustClient().do("PUT", "/api/telegram", s, nil); err != nil {
 			return err
 		}
 		fmt.Println("Telegram control chat is on. Approvals:", s.Approvals)

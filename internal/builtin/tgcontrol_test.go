@@ -467,3 +467,30 @@ func TestControlInboxKeepsReplyAndSender(t *testing.T) {
 		t.Fatalf("reply %d from %d", got[0].ReplyTo, got[0].FromID)
 	}
 }
+
+func TestControlCardClosesAfterApprovalsTurnedOff(t *testing.T) {
+	c, _, bot, ap, box := newControlBox(t, true)
+	result := make(chan error, 1)
+	go func() {
+		result <- ap.Request(context.Background(), &hub.Pending{Agent: "a", Server: "s", Tool: "t"})
+	}()
+	waitFor(t, "card", func() bool { s, _, _ := bot.snapshot(); return len(s) == 1 })
+
+	// Turn off Telegram approvals while the card is already posted.
+	box.set(vault.TelegramSettings{ChatID: testChat, OwnerID: testOwner, Approvals: false})
+
+	// Decide in the app: the previously posted card must still be closed and removed.
+	ap.Decide(ap.List()[0].ID, false)
+	<-result
+	waitFor(t, "card closed", func() bool { _, e, _ := bot.snapshot(); return len(e) == 1 })
+	_, edits, _ := bot.snapshot()
+	if edits[0]["chat_id"] != fmt.Sprint(testChat) || !strings.Contains(edits[0]["text"], "Больше не ждёт") {
+		t.Fatalf("edit %+v", edits[0])
+	}
+	c.mu.Lock()
+	remaining := len(c.cards)
+	c.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("cards map still has %d entries after closing", remaining)
+	}
+}
