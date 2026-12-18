@@ -19,7 +19,7 @@ type Chats struct {
 	Store  *chats.Store
 	Sync   *chats.Syncer
 	Redact chats.Redactor // removes secrets from returned text
-	Active func(ctx context.Context) []chats.Session
+	Active func(ctx context.Context, agent vault.Agent) []chats.Session
 }
 
 func (c *Chats) Name() string { return "chats" }
@@ -126,12 +126,14 @@ func (c *Chats) Call(ctx context.Context, agent vault.Agent, tool string, args j
 			return nil, err
 		}
 	}
+	scope := agent.ProjectScope()
+	st := c.Store.Scoped(scope)
 	switch tool {
 	case "search":
 		if in.Limit <= 0 || in.Limit > 30 {
 			in.Limit = 10
 		}
-		hits, err := c.Store.Search(ctx, chats.Query{Text: in.Query, Variants: in.Variants, Project: in.Project, Source: in.Source,
+		hits, err := st.Search(ctx, chats.Query{Text: in.Query, Variants: in.Variants, Project: in.Project, Source: in.Source,
 			Since: day(in.Since, false), Until: day(in.Until, true), Limit: in.Limit, Subagent: in.Subagents})
 		if err != nil {
 			return nil, err
@@ -155,7 +157,7 @@ func (c *Chats) Call(ctx context.Context, agent vault.Agent, tool string, args j
 		}
 		return text(map[string]any{"results": out, "count": len(out)}), nil
 	case "get_thread":
-		t, err := c.Store.FindThread(ctx, in.Thread)
+		t, err := st.FindThread(ctx, in.Thread)
 		if err != nil {
 			return nil, err
 		}
@@ -190,7 +192,7 @@ func (c *Chats) Call(ctx context.Context, agent vault.Agent, tool string, args j
 		}
 		return text(b.String()), nil
 	case "list_projects":
-		ps, err := c.Store.Projects(ctx)
+		ps, err := st.Projects(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -198,7 +200,7 @@ func (c *Chats) Call(ctx context.Context, agent vault.Agent, tool string, args j
 	case "list_threads":
 		var pid int64
 		if in.Project != "" {
-			ps, _ := c.Store.Projects(ctx)
+			ps, _ := st.Projects(ctx)
 			for _, p := range ps {
 				if fmt.Sprint(p.ID) == in.Project || strings.EqualFold(p.Name, in.Project) {
 					pid = p.ID
@@ -208,7 +210,7 @@ func (c *Chats) Call(ctx context.Context, agent vault.Agent, tool string, args j
 				return nil, fmt.Errorf("no project %q", in.Project)
 			}
 		}
-		ts, err := c.Store.Threads(ctx, pid, in.Source, in.Limit)
+		ts, err := st.Threads(ctx, pid, in.Source, in.Limit)
 		if err != nil {
 			return nil, err
 		}
@@ -226,7 +228,7 @@ func (c *Chats) Call(ctx context.Context, agent vault.Agent, tool string, args j
 		}
 		return text(out), nil
 	case "resume":
-		t, err := c.Store.FindThread(ctx, in.Thread)
+		t, err := st.FindThread(ctx, in.Thread)
 		if err != nil {
 			return nil, err
 		}
@@ -235,14 +237,14 @@ func (c *Chats) Call(ctx context.Context, agent vault.Agent, tool string, args j
 		if c.Active == nil {
 			return nil, fmt.Errorf("live sessions are not available")
 		}
-		return text(c.Active(ctx)), nil
+		return text(c.Active(ctx, agent)), nil
 	case "status":
-		st, err := c.Store.Stats()
+		stats, err := st.Stats()
 		if err != nil {
 			return nil, err
 		}
-		out := map[string]any{"archive": st}
-		if c.Sync != nil {
+		out := map[string]any{"archive": stats}
+		if c.Sync != nil && !scope.Restricted {
 			out["last_sync"] = c.Sync.Last()
 		}
 		return text(out), nil

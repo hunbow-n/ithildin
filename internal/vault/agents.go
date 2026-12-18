@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 )
@@ -91,9 +93,133 @@ func NormalizeScopes(scopes []string) ([]string, error) {
 	return out, nil
 }
 
+// ProjectScope is the effective project restriction computed across an agent
+// and every ancestor in its chain. When Restricted is false, all projects are
+// allowed. When Restricted is true, only keys in Allowed are permitted; an
+// empty Allowed map means deny-all (never unrestricted).
+type ProjectScope struct {
+	Restricted bool
+	Allowed    map[string]struct{}
+}
+
+// Allows reports whether projectKey is permitted under this scope.
+// Empty and "(none)" keys are never allowed when Restricted is true.
+func (p ProjectScope) Allows(projectKey string) bool {
+	if !p.Restricted {
+		return true
+	}
+	if projectKey == "" || projectKey == "(none)" {
+		return false
+	}
+	_, ok := p.Allowed[projectKey]
+	return ok
+}
+
+// DenyAll reports whether the scope is restricted with no allowed projects.
+func (p ProjectScope) DenyAll() bool {
+	return p.Restricted && len(p.Allowed) == 0
+}
+
+// Keys returns the sorted list of allowed project keys, or nil when unrestricted
+// or empty.
+func (p ProjectScope) Keys() []string {
+	if !p.Restricted || len(p.Allowed) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(p.Allowed))
+	for k := range p.Allowed {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Equal reports whether two scopes grant the exact same project access.
+func (p ProjectScope) Equal(other ProjectScope) bool {
+	if p.Restricted != other.Restricted || len(p.Allowed) != len(other.Allowed) {
+		return false
+	}
+	for k := range p.Allowed {
+		if _, ok := other.Allowed[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func intersectProjects(scope ProjectScope, projects []string) ProjectScope {
+	if len(projects) == 0 {
+		return scope
+	}
+	if !scope.Restricted {
+		allowed := make(map[string]struct{}, len(projects))
+		for _, proj := range projects {
+			if proj == "" || proj == "(none)" {
+				continue
+			}
+			allowed[proj] = struct{}{}
+		}
+		return ProjectScope{Restricted: true, Allowed: allowed}
+	}
+	next := make(map[string]struct{}, len(scope.Allowed))
+	for _, proj := range projects {
+		if _, ok := scope.Allowed[proj]; ok {
+			next[proj] = struct{}{}
+		}
+	}
+	return ProjectScope{Restricted: true, Allowed: next}
+}
+
+// NormalizeProjects validates project root paths and removes duplicates while
+// preserving order. An empty list means unrestricted.
+func NormalizeProjects(projects []string) ([]string, error) {
+	if len(projects) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(projects))
+	for _, p := range projects {
+		if strings.TrimSpace(p) == "" {
+			return nil, errors.New("empty project path")
+		}
+		if p == "(none)" {
+			return nil, errors.New(`project path "(none)" is not allowed`)
+		}
+		if !filepath.IsAbs(p) {
+			return nil, fmt.Errorf("project path %q must be absolute", p)
+		}
+		clean := filepath.Clean(p)
+		if !slices.Contains(out, clean) {
+			out = append(out, clean)
+		}
+	}
+	return out, nil
+}
+
+// ProjectScope returns the agent's effective project restriction.
+func (a Agent) ProjectScope() ProjectScope {
+	if a.projectScope.Restricted {
+		return a.projectScope
+	}
+	if len(a.Projects) > 0 {
+		return intersectProjects(ProjectScope{}, a.Projects)
+	}
+	return ProjectScope{}
+}
+
+// AllowsProject reports whether the agent may access data belonging to projectKey.
+func (a Agent) AllowsProject(projectKey string) bool {
+	return a.ProjectScope().Allows(projectKey)
+}
+
 // AddAgent creates an agent and returns its token. The token is shown
 // once; only its hash is stored.
 func (s *Store) AddAgent(name string, scopes []string, ttl time.Duration) (Agent, string, error) {
+	return s.AddAgentWithProjects(name, scopes, nil, ttl)
+}
+
+// AddAgentWithProjects creates an agent with optional project restrictions and
+// returns its token.
+func (s *Store) AddAgentWithProjects(name string, scopes, projects []string, ttl time.Duration) (Agent, string, error) {
 	if !ValidName(name) {
 		return Agent{}, "", fmt.Errorf("invalid agent name %q", name)
 	}
@@ -104,8 +230,12 @@ func (s *Store) AddAgent(name string, scopes []string, ttl time.Duration) (Agent
 	if err != nil {
 		return Agent{}, "", err
 	}
+	normProj, err := NormalizeProjects(projects)
+	if err != nil {
+		return Agent{}, "", err
+	}
 	token := TokenPrefix + randomHex(24)
-	a := Agent{ID: randomHex(6), Name: name, TokenHash: hashToken(token), Scopes: norm, Created: time.Now().UTC()}
+	a := Agent{ID: randomHex(6), Name: name, TokenHash: hashToken(token), Scopes: norm, Projects: normProj, Created: time.Now().UTC()}
 	if ttl > 0 {
 		a.Expires = a.Created.Add(ttl)
 	}
@@ -121,6 +251,13 @@ func (s *Store) AddAgent(name string, scopes []string, ttl time.Duration) (Agent
 // log. Its scopes must be covered by the parent's (and every ancestor's) and
 // it cannot outlive the parent; ttl 0 takes the parent's expiry.
 func (s *Store) AddChild(parentID, suffix string, scopes []string, ttl time.Duration) (Agent, string, error) {
+	return s.AddChildWithProjects(parentID, suffix, scopes, nil, ttl)
+}
+
+// AddChildWithProjects issues a child token with optional project narrowing.
+// When the parent is project-restricted and projects is empty, the child
+// inherits the parent's effective allowed projects.
+func (s *Store) AddChildWithProjects(parentID, suffix string, scopes, projects []string, ttl time.Duration) (Agent, string, error) {
 	if strings.Contains(suffix, "/") || !ValidName(suffix) {
 		return Agent{}, "", fmt.Errorf("invalid agent name %q", suffix)
 	}
@@ -128,6 +265,10 @@ func (s *Store) AddChild(parentID, suffix string, scopes []string, ttl time.Dura
 		return Agent{}, "", errors.New("a child token needs scopes")
 	}
 	norm, err := NormalizeScopes(scopes)
+	if err != nil {
+		return Agent{}, "", err
+	}
+	normProj, err := NormalizeProjects(projects)
 	if err != nil {
 		return Agent{}, "", err
 	}
@@ -153,7 +294,23 @@ func (s *Store) AddChild(parentID, suffix string, scopes []string, ttl time.Dura
 		if err := p.coversSet(norm); err != nil {
 			return err
 		}
-		a = Agent{ID: randomHex(6), Name: name, Parent: p.ID, TokenHash: hashToken(token), Scopes: norm, Created: now, Expires: p.Expires}
+		childProj := normProj
+		parentScope := p.ProjectScope()
+		if parentScope.Restricted {
+			if parentScope.DenyAll() {
+				return errors.New("parent agent has no allowed projects")
+			}
+			if len(childProj) == 0 {
+				childProj = parentScope.Keys()
+			} else {
+				for _, proj := range childProj {
+					if !parentScope.Allows(proj) {
+						return fmt.Errorf("project %q is not allowed by parent agent", proj)
+					}
+				}
+			}
+		}
+		a = Agent{ID: randomHex(6), Name: name, Parent: p.ID, TokenHash: hashToken(token), Scopes: norm, Projects: childProj, Created: now, Expires: p.Expires}
 		if ttl > 0 {
 			if a.Expires = now.Add(ttl); !p.Expires.IsZero() && a.Expires.After(p.Expires) {
 				return errors.New("the token would outlive its parent")
@@ -200,6 +357,50 @@ func (s *Store) SetAgentScopes(nameOrID string, scopes []string) (old []string, 
 		st.Agents[i].Scopes = norm
 		updated = st.Agents[i]
 		updated.Scopes = append([]string(nil), norm...)
+		return nil
+	})
+	return old, updated, err
+}
+
+// SetAgentProjects replaces an agent's allowed projects by ID or name.
+// An empty list clears the restriction on a root agent (or on a child whose
+// ancestors are all unrestricted). For a child under a restricted ancestor,
+// projects cannot be cleared and must stay within the ancestor's allowed set.
+func (s *Store) SetAgentProjects(nameOrID string, projects []string) (old []string, updated Agent, err error) {
+	norm, err := NormalizeProjects(projects)
+	if err != nil {
+		return nil, Agent{}, err
+	}
+	err = s.Update(func(st *State) error {
+		i := slices.IndexFunc(st.Agents, func(a Agent) bool { return a.ID == nameOrID || a.Name == nameOrID })
+		if i < 0 {
+			return fmt.Errorf("%w: %q", ErrNoAgent, nameOrID)
+		}
+		if st.Agents[i].Parent != "" {
+			pi := slices.IndexFunc(st.Agents, func(a Agent) bool { return a.ID == st.Agents[i].Parent })
+			if pi < 0 {
+				return errors.New("parent agent no longer exists")
+			}
+			p, ok := agentWithAncestors(st.Agents, pi, time.Now().UTC())
+			if !ok {
+				return errors.New("parent agent has expired")
+			}
+			parentScope := p.ProjectScope()
+			if parentScope.Restricted {
+				if len(norm) == 0 {
+					return errors.New("cannot remove project restriction on a child of a restricted parent")
+				}
+				for _, proj := range norm {
+					if !parentScope.Allows(proj) {
+						return fmt.Errorf("project %q is not allowed by parent agent", proj)
+					}
+				}
+			}
+		}
+		old = append([]string(nil), st.Agents[i].Projects...)
+		st.Agents[i].Projects = norm
+		updated = st.Agents[i]
+		updated.Projects = append([]string(nil), norm...)
 		return nil
 	})
 	return old, updated, err
@@ -264,15 +465,18 @@ func (s *Store) Descends(id, ancestor string) bool {
 }
 
 // agentWithAncestors returns a copy of agents[idx] with its ancestor scope
-// chain populated. It returns false if the agent or any ancestor is missing
-// or expired, or if a parent cycle exists.
+// chain and effective project scope populated. It returns false if the agent
+// or any ancestor is missing or expired, or if a parent cycle exists.
 func agentWithAncestors(agents []Agent, idx int, now time.Time) (Agent, bool) {
 	cur := agents[idx]
 	if cur.expired(now) {
 		return Agent{}, false
 	}
 	cur.Scopes = append([]string(nil), cur.Scopes...)
+	cur.Projects = append([]string(nil), cur.Projects...)
+	ps := intersectProjects(ProjectScope{}, cur.Projects)
 	if cur.Parent == "" {
+		cur.projectScope = ps
 		return cur, true
 	}
 	visited := map[string]bool{cur.ID: true}
@@ -287,8 +491,10 @@ func agentWithAncestors(agents []Agent, idx int, now time.Time) (Agent, bool) {
 			return Agent{}, false
 		}
 		cur.ancestors = append(cur.ancestors, append([]string(nil), agents[pi].Scopes...))
+		ps = intersectProjects(ps, agents[pi].Projects)
 		parentID = agents[pi].Parent
 	}
+	cur.projectScope = ps
 	return cur, true
 }
 

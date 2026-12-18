@@ -805,13 +805,21 @@ func (h *Hub) checkAuth(agent vault.Agent, server, tool string) error {
 }
 
 // EnforceScopes immediately denies any pending approval whose agent (or any
-// ancestor) is no longer authorised for the requested server and tool.
+// ancestor) is no longer authorised for the requested server and tool, or
+// whose effective project scope became empty (deny-all).
 func (h *Hub) EnforceScopes() {
 	if h.Approvals == nil || h.Store == nil {
 		return
 	}
 	h.Approvals.DenyMatching(func(p Pending) error {
-		return h.checkAuth(vault.Agent{ID: p.AgentID()}, p.Server, p.Tool)
+		cur, err := h.checkAuthAgent(vault.Agent{ID: p.AgentID()}, p.Server, p.Tool)
+		if err != nil {
+			return err
+		}
+		if cur.ProjectScope().DenyAll() {
+			return ErrUnauthorized
+		}
+		return nil
 	})
 }
 

@@ -18,6 +18,7 @@ type Syncer struct {
 	Home              string
 	Redact            Redactor
 	ClaudeProfilesDir string
+	Resolver          *ProjectResolver // optional shared resolver updated with Codex roots on sync
 	runMu             sync.Mutex
 
 	mu   sync.Mutex
@@ -42,54 +43,6 @@ func (s *Syncer) Last() Report {
 	return s.last
 }
 
-// projectResolver maps a working directory to a project: a Codex project
-// root when one contains it, else the enclosing git repository, else the
-// directory itself.
-type projectResolver struct {
-	home  string
-	roots map[string]string
-	cache map[string][2]string
-}
-
-func (p *projectResolver) resolve(cwd string) (key, name string) {
-	if cwd == "" {
-		return "(none)", "Без папки"
-	}
-	if v, ok := p.cache[cwd]; ok {
-		return v[0], v[1]
-	}
-	key, name = p.find(filepath.Clean(cwd))
-	p.cache[cwd] = [2]string{key, name}
-	return
-}
-
-func (p *projectResolver) find(cwd string) (string, string) {
-	// A Codex root that is the home folder itself (Codex lets you open ~)
-	// would swallow every project, so it only claims the home folder.
-	best := ""
-	for root := range p.roots {
-		if root == p.home && cwd != root {
-			continue
-		}
-		if (cwd == root || strings.HasPrefix(cwd, root+"/")) && len(root) > len(best) {
-			best = root
-		}
-	}
-	// A git repository inside a Codex root is the more specific project.
-	for d := cwd; d != "/" && d != "." && d != p.home && len(d) > len(best); d = filepath.Dir(d) {
-		if _, err := os.Stat(filepath.Join(d, ".git")); err == nil {
-			return d, filepath.Base(d)
-		}
-	}
-	if best != "" {
-		return best, p.roots[best]
-	}
-	if cwd == p.home {
-		return cwd, "~"
-	}
-	return cwd, filepath.Base(cwd)
-}
-
 // Run imports everything that changed since the last run.
 func (s *Syncer) Run(ctx context.Context) Report {
 	s.runMu.Lock()
@@ -112,9 +65,12 @@ func (s *Syncer) Run(ctx context.Context) Report {
 			r.Errors = append(r.Errors, "codex: "+err.Error())
 		}
 	}
-	pr := &projectResolver{home: s.Home, roots: roots, cache: map[string][2]string{}}
+	if s.Resolver != nil {
+		s.Resolver.SetRoots(roots)
+	}
+	resolve := NewProjectResolver(s.Home, roots).Cached()
 	put := func(t *Thread) {
-		key, name := pr.resolve(t.Cwd)
+		key, name := resolve(t.Cwd)
 		if err := s.Store.Put(ctx, t, key, name, s.Redact); err != nil {
 			r.Errors = append(r.Errors, t.Source+" "+t.SourceID+": "+err.Error())
 			return
@@ -313,7 +269,7 @@ func (s *Syncer) Run(ctx context.Context) Report {
 		put(t)
 	}
 	// Re-group threads whose project rule changed (cheap: cached per cwd).
-	if n, err := s.Store.Regroup(ctx, pr.resolve); err != nil {
+	if n, err := s.Store.Regroup(ctx, resolve); err != nil {
 		r.Errors = append(r.Errors, "regroup: "+err.Error())
 	} else if n > 0 {
 		r.Imported["regrouped"] = n

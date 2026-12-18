@@ -67,6 +67,17 @@ func closeRO(db *sql.DB) {
 // CodexHome returns ~/.codex.
 func CodexHome(home string) string { return filepath.Join(home, ".codex") }
 
+// CodexRoots returns Codex project roots from state_5.sqlite, or an empty map
+// if Codex is not installed or unreadable.
+func CodexRoots(dir string) map[string]string {
+	state, err := openRO(filepath.Join(dir, "state_5.sqlite"))
+	if err != nil {
+		return map[string]string{}
+	}
+	defer closeRO(state)
+	return codexRoots(state)
+}
+
 // codexRoots maps project root paths to Codex project names.
 func codexRoots(state *sql.DB) map[string]string {
 	out := map[string]string{}

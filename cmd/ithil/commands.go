@@ -375,20 +375,49 @@ type agentResp struct {
 	Agent struct {
 		ID, Name string
 		Scopes   []string
+		Projects []string
 		Expires  time.Time
 	} `json:"agent"`
 	Token string `json:"token"`
 }
 
-func addAgent(c *client, name string, scopes []string, ttl time.Duration) (agentResp, error) {
+func resolveCLIProjects(paths []string) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	home, _ := os.UserHomeDir()
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if strings.TrimSpace(p) == "" {
+			return nil, errors.New("empty --project path")
+		}
+		if p == "~" && home != "" {
+			p = home
+		} else if strings.HasPrefix(p, "~/") && home != "" {
+			p = filepath.Join(home, p[2:])
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return nil, fmt.Errorf("bad project path %q: %w", p, err)
+		}
+		out = append(out, abs)
+	}
+	return out, nil
+}
+
+func addAgent(c *client, name string, scopes, projects []string, ttl time.Duration) (agentResp, error) {
 	var r agentResp
-	err := c.do("POST", "/api/agents", map[string]any{"name": name, "scopes": scopes, "ttl_hours": ttl.Hours()}, &r)
+	body := map[string]any{"name": name, "scopes": scopes, "ttl_hours": ttl.Hours()}
+	if len(projects) > 0 {
+		body["projects"] = projects
+	}
+	err := c.do("POST", "/api/agents", body, &r)
 	return r, err
 }
 
 // addAgentToFile writes the new token to path with mode 0600 instead of
 // printing it, so an agent that runs the command never has it in its chat.
-func addAgentToFile(c *client, name string, scopes []string, ttl time.Duration, path string, force bool) error {
+func addAgentToFile(c *client, name string, scopes, projects []string, ttl time.Duration, path string, force bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -415,7 +444,7 @@ func addAgentToFile(c *client, name string, scopes []string, ttl time.Duration, 
 			os.Remove(f.Name())
 		}
 	}()
-	r, err := addAgent(c, name, scopes, ttl)
+	r, err := addAgent(c, name, scopes, projects, ttl)
 	if err != nil {
 		return err
 	}
@@ -455,6 +484,7 @@ func parseScopesTTL(args []string) ([]string, time.Duration, []string, error) {
 type agentItem struct {
 	ID, Name, Parent string
 	Scopes           []string
+	Projects         []string
 	Created, Expires time.Time
 }
 
@@ -521,9 +551,35 @@ func setAgentScopes(c *client, nameOrID string, scopes []string) (agentItem, err
 	return updated, nil
 }
 
+func formatAgentProjects(list []agentItem, a agentItem) string {
+	if len(a.Projects) > 0 {
+		return strings.Join(a.Projects, ",")
+	}
+	if a.Parent == "" {
+		return "*"
+	}
+	byID := make(map[string]agentItem, len(list))
+	for _, item := range list {
+		byID[item.ID] = item
+	}
+	visited := map[string]bool{a.ID: true}
+	for pid := a.Parent; pid != "" && !visited[pid]; {
+		visited[pid] = true
+		p, ok := byID[pid]
+		if !ok {
+			break
+		}
+		if len(p.Projects) > 0 {
+			return "inherited: " + strings.Join(p.Projects, ",")
+		}
+		pid = p.Parent
+	}
+	return "*"
+}
+
 func cmdAgent(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: ithil agent ls|add|scopes|deny|allow|revoke")
+		return errors.New("usage: ithil agent ls|add|scopes|projects|deny|allow|revoke")
 	}
 	c := mustClient()
 	switch args[0] {
@@ -533,7 +589,7 @@ func cmdAgent(args []string) error {
 			return err
 		}
 		w := table()
-		fmt.Fprintln(w, "NAME\tID\tSCOPES\tEXPIRES")
+		fmt.Fprintln(w, "NAME\tID\tSCOPES\tPROJECTS\tEXPIRES")
 		for _, a := range list {
 			exp := "never"
 			if !a.Expires.IsZero() {
@@ -546,7 +602,7 @@ func cmdAgent(args []string) error {
 			if inh := inheritedDenies(list, a); len(inh) > 0 {
 				sc += " (inherited: " + strings.Join(inh, ",") + ")"
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", a.Name, a.ID, sc, exp)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", a.Name, a.ID, sc, formatAgentProjects(list, a), exp)
 		}
 		return w.Flush()
 	case "add":
@@ -554,23 +610,62 @@ func cmdAgent(args []string) error {
 		if err != nil {
 			return err
 		}
+		rawProjects, rest := flagValues(rest, "--project")
 		saves, rest := flagValues(rest, "--save")
 		force := slices.Contains(rest, "--force")
 		rest = slices.DeleteFunc(rest, func(a string) bool { return a == "--force" })
 		// An empty --save= must not fall back to printing the token.
-		if len(rest) != 1 || (force && len(saves) == 0) || slices.Contains(saves, "") {
-			return errors.New("usage: ithil agent add NAME [--scopes a,b] [--ttl 720h] [--save PATH [--force]]")
+		if len(rest) != 1 || (force && len(saves) == 0) || slices.Contains(saves, "") || slices.Contains(rawProjects, "") {
+			return errors.New("usage: ithil agent add NAME [--scopes a,b] [--project PATH]... [--ttl 720h] [--save PATH [--force]]")
+		}
+		projects, err := resolveCLIProjects(rawProjects)
+		if err != nil {
+			return err
 		}
 		if len(saves) > 0 {
-			return addAgentToFile(c, rest[0], scopes, ttl, saves[len(saves)-1], force)
+			return addAgentToFile(c, rest[0], scopes, projects, ttl, saves[len(saves)-1], force)
 		}
-		r, err := addAgent(c, rest[0], scopes, ttl)
+		r, err := addAgent(c, rest[0], scopes, projects, ttl)
 		if err != nil {
 			return err
 		}
 		fmt.Fprintf(os.Stderr, "Agent %s created. The token is shown once:\n", r.Agent.Name)
 		fmt.Println(r.Token)
 		fmt.Fprintf(os.Stderr, "MCP endpoint: http://%s/mcp  (Authorization: Bearer <token>)\n", listenAddr())
+		return nil
+	case "projects":
+		const projUsage = "usage: ithil agent projects NAME|ID PATH... | --clear"
+		if len(args) < 3 {
+			return errors.New(projUsage)
+		}
+		clearFlag := slices.Contains(args[2:], "--clear")
+		paths := slices.DeleteFunc(append([]string(nil), args[2:]...), func(s string) bool { return s == "--clear" })
+		if clearFlag && len(paths) > 0 || (!clearFlag && len(paths) == 0) {
+			return errors.New(projUsage)
+		}
+		var projects []string
+		if !clearFlag {
+			var err error
+			projects, err = resolveCLIProjects(paths)
+			if err != nil {
+				return err
+			}
+		} else {
+			projects = []string{}
+		}
+		a, err := findAgent(c, args[1])
+		if err != nil {
+			return err
+		}
+		var updated agentItem
+		if err := c.do("PUT", "/api/agents/"+url.PathEscape(a.ID)+"/projects", map[string]any{"projects": projects}, &updated); err != nil {
+			return err
+		}
+		if len(updated.Projects) == 0 {
+			fmt.Printf("%s: *\n", updated.Name)
+		} else {
+			fmt.Printf("%s: %s\n", updated.Name, strings.Join(updated.Projects, ","))
+		}
 		return nil
 	case "scopes":
 		if len(args) < 3 {

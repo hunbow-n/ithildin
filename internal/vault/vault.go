@@ -61,8 +61,9 @@ type Agent struct {
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
 	TokenHash string    `json:"token_hash"`
-	Scopes    []string  `json:"scopes"`           // "*", "server", "server:tool", "-server", "-server:tool"
-	Parent    string    `json:"parent,omitempty"` // ID of the agent that issued this one
+	Scopes    []string  `json:"scopes"`             // "*", "server", "server:tool", "-server", "-server:tool"
+	Projects  []string  `json:"projects,omitempty"` // canonical project root paths; empty means unrestricted unless an ancestor restricts
+	Parent    string    `json:"parent,omitempty"`   // ID of the agent that issued this one
 	Created   time.Time `json:"created"`
 	Expires   time.Time `json:"expires,omitempty"`
 	LastUsed  time.Time `json:"last_used,omitempty"`
@@ -70,6 +71,9 @@ type Agent struct {
 	// ancestors holds the scopes of each ancestor (parent up to root),
 	// populated by Authenticate and ActiveAgent for effective-scope checks.
 	ancestors [][]string
+	// projectScope is the effective project restriction across this agent and
+	// its ancestors, populated by Authenticate and ActiveAgent.
+	projectScope ProjectScope
 }
 
 // Settings are box-wide options.
@@ -89,6 +93,9 @@ type Settings struct {
 	// IntegrationScopes remembers customised scopes for integration tokens
 	// so re-enabling an integration does not reset denies back to "*".
 	IntegrationScopes map[string][]string `json:"integration_scopes,omitempty"`
+	// IntegrationProjects remembers customised project restrictions for
+	// integration tokens so re-enabling an integration preserves them.
+	IntegrationProjects map[string][]string `json:"integration_projects,omitempty"`
 	// Instructions: agents that get the shared instructions (claude means
 	// every Claude account).
 	Instructions map[string]bool `json:"instructions,omitempty"`

@@ -11,19 +11,78 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/hunbow-n/ithildin/internal/vault"
 )
 
 // Query is a search request. Variants are alternative phrasings (synonyms,
 // translations) that the calling agent may add; any of them can match.
 type Query struct {
-	Text     string   `json:"query"`
-	Variants []string `json:"variants,omitempty"`
-	Project  string   `json:"project,omitempty"` // name substring
-	Source   string   `json:"source,omitempty"`  // claude | codex | qwen | opencode | dsh | antigravity
-	Since    int64    `json:"since_ms,omitempty"`
-	Until    int64    `json:"until_ms,omitempty"`
-	Limit    int      `json:"limit,omitempty"`
-	Subagent bool     `json:"include_subagents,omitempty"`
+	Text     string             `json:"query"`
+	Variants []string           `json:"variants,omitempty"`
+	Project  string             `json:"project,omitempty"` // name substring
+	Source   string             `json:"source,omitempty"`  // claude | codex | qwen | opencode | dsh | antigravity
+	Since    int64              `json:"since_ms,omitempty"`
+	Until    int64              `json:"until_ms,omitempty"`
+	Limit    int                `json:"limit,omitempty"`
+	Subagent bool               `json:"include_subagents,omitempty"`
+	Scope    vault.ProjectScope `json:"-"`
+}
+
+// projectInClause builds a SQL IN predicate for scope on col (e.g. "p.key").
+// When denyAll is true, the caller must return an empty result without running
+// the query.
+func projectInClause(col string, scope vault.ProjectScope) (clause string, args []any, denyAll bool) {
+	if !scope.Restricted {
+		return "", nil, false
+	}
+	keys := scope.Keys()
+	if len(keys) == 0 {
+		return "", nil, true
+	}
+	placeholders := make([]string, len(keys))
+	args = make([]any, len(keys))
+	for i, k := range keys {
+		placeholders[i] = "?"
+		args[i] = k
+	}
+	return col + " IN (" + strings.Join(placeholders, ",") + ")", args, false
+}
+
+// ScopedStore is a read view of Store restricted to a single ProjectScope.
+type ScopedStore struct {
+	store *Store
+	scope vault.ProjectScope
+}
+
+// Scoped returns a view of Store that enforces scope on every query.
+func (s *Store) Scoped(scope vault.ProjectScope) ScopedStore {
+	return ScopedStore{store: s, scope: scope}
+}
+
+func (ss ScopedStore) Search(ctx context.Context, q Query) ([]Hit, error) {
+	q.Scope = ss.scope
+	return ss.store.Search(ctx, q)
+}
+
+func (ss ScopedStore) FindThread(ctx context.Context, ref string) (Thread, error) {
+	return ss.store.findThread(ctx, ref, ss.scope)
+}
+
+func (ss ScopedStore) Projects(ctx context.Context) ([]Project, error) {
+	return ss.ProjectsOf(ctx, "")
+}
+
+func (ss ScopedStore) ProjectsOf(ctx context.Context, source string) ([]Project, error) {
+	return ss.store.projectsOf(ctx, source, ss.scope)
+}
+
+func (ss ScopedStore) Threads(ctx context.Context, projectID int64, source string, limit int) ([]Thread, error) {
+	return ss.store.threads(ctx, projectID, source, limit, ss.scope)
+}
+
+func (ss ScopedStore) Stats() (Stats, error) {
+	return ss.store.statsScoped(ss.scope)
 }
 
 // Hit is one thread that matched, with its best message.
@@ -108,8 +167,16 @@ func (s *Store) search(ctx context.Context, q Query, join string) ([]Hit, error)
 	if q.Limit <= 0 || q.Limit > 50 {
 		q.Limit = 10
 	}
+	scopeClause, scopeArgs, denyAll := projectInClause("p.key", q.Scope)
+	if denyAll {
+		return nil, nil
+	}
 	where := []string{"fts MATCH ?"}
 	args := []any{expr}
+	if scopeClause != "" {
+		where = append(where, scopeClause)
+		args = append(args, scopeArgs...)
+	}
 	if q.Source != "" {
 		where = append(where, "t.source = ?")
 		args = append(args, q.Source)
@@ -179,7 +246,9 @@ func (s *Store) search(ctx context.Context, q Query, join string) ([]Hit, error)
 	rows.Close()
 	// Thread titles: a title hit is strong evidence on its own.
 	trows, err := s.db.QueryContext(ctx, `SELECT titles.rowid, bm25(titles) FROM titles
-		JOIN threads t ON t.id = titles.rowid WHERE titles MATCH ? `+titleFilter(q)+` ORDER BY 2 LIMIT 50`, titleArgs(expr, q)...)
+		JOIN threads t ON t.id = titles.rowid
+		LEFT JOIN projects p ON p.id = t.project_id
+		WHERE titles MATCH ? `+titleFilter(q, scopeClause)+` ORDER BY 2 LIMIT 50`, titleArgs(expr, q, scopeArgs)...)
 	if err != nil {
 		return nil, fmt.Errorf("title search: %w", err)
 	}
@@ -292,14 +361,15 @@ func snippet(text string, terms [][]string, width int) string {
 func (s *Store) thread(ctx context.Context, id int64) (Thread, error) {
 	var t Thread
 	var sub int
-	var proj sql.NullString
+	var proj, pkey sql.NullString
 	err := s.db.QueryRowContext(ctx, `SELECT t.id, t.source, t.source_id, t.title, t.cwd, t.branch, t.model, t.parent, t.subagent,
-		t.created_ms, t.updated_ms, t.messages, coalesce(t.project_id,0), p.name, t.source_path
+		t.created_ms, t.updated_ms, t.messages, coalesce(t.project_id,0), p.name, p.key, t.source_path
 		FROM threads t LEFT JOIN projects p ON p.id=t.project_id WHERE t.id=?`, id).
 		Scan(&t.ID, &t.Source, &t.SourceID, &t.Title, &t.Cwd, &t.Branch, &t.Model, &t.Parent, &sub,
-			&t.Created, &t.Updated, &t.Messages, &t.ProjectID, &proj, &t.SourcePath)
+			&t.Created, &t.Updated, &t.Messages, &t.ProjectID, &proj, &pkey, &t.SourcePath)
 	t.Subagent = sub == 1
 	t.Project = proj.String
+	t.ProjectKey = pkey.String
 	return t, err
 }
 
@@ -308,18 +378,37 @@ func (s *Store) Thread(ctx context.Context, id int64) (Thread, error) { return s
 
 // FindThread looks a thread up by "source:source_id" or by source id alone.
 func (s *Store) FindThread(ctx context.Context, ref string) (Thread, error) {
-	var id int64
-	src, sid, ok := strings.Cut(ref, ":")
-	var err error
-	if ok && (src == "claude" || src == "codex" || src == "qwen" || src == "opencode" || src == "dsh" || src == "antigravity") {
-		err = s.db.QueryRowContext(ctx, `SELECT id FROM threads WHERE source=? AND source_id=?`, src, sid).Scan(&id)
-	} else {
-		err = s.db.QueryRowContext(ctx, `SELECT id FROM threads WHERE source_id=? OR CAST(id AS TEXT)=?`, ref, ref).Scan(&id)
-	}
-	if err != nil {
+	return s.findThread(ctx, ref, vault.ProjectScope{})
+}
+
+func (s *Store) findThread(ctx context.Context, ref string, scope vault.ProjectScope) (Thread, error) {
+	scopeClause, scopeArgs, denyAll := projectInClause("p.key", scope)
+	if denyAll {
 		return Thread{}, fmt.Errorf("no thread %q", ref)
 	}
-	return s.thread(ctx, id)
+	var id int64
+	src, sid, ok := strings.Cut(ref, ":")
+	var q string
+	var args []any
+	if ok && (src == "claude" || src == "codex" || src == "qwen" || src == "opencode" || src == "dsh" || src == "antigravity") {
+		q = `SELECT t.id FROM threads t LEFT JOIN projects p ON p.id=t.project_id WHERE t.source=? AND t.source_id=?`
+		args = []any{src, sid}
+	} else {
+		q = `SELECT t.id FROM threads t LEFT JOIN projects p ON p.id=t.project_id WHERE (t.source_id=? OR CAST(t.id AS TEXT)=?)`
+		args = []any{ref, ref}
+	}
+	if scopeClause != "" {
+		q += ` AND ` + scopeClause
+		args = append(args, scopeArgs...)
+	}
+	if err := s.db.QueryRowContext(ctx, q+` LIMIT 1`, args...).Scan(&id); err != nil {
+		return Thread{}, fmt.Errorf("no thread %q", ref)
+	}
+	t, err := s.thread(ctx, id)
+	if err != nil || !scope.Allows(t.ProjectKey) {
+		return Thread{}, fmt.Errorf("no thread %q", ref)
+	}
+	return t, nil
 }
 
 // MessagesOpts selects part of a thread.
@@ -403,14 +492,28 @@ func (s *Store) Projects(ctx context.Context) ([]Project, error) {
 // ProjectsOf is Projects counting only one agent's threads ("" for all);
 // projects without such threads are left out.
 func (s *Store) ProjectsOf(ctx context.Context, source string) ([]Project, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT p.id, p.name, p.key, count(t.id), coalesce(max(t.updated_ms),0)
-		FROM projects p JOIN threads t ON t.project_id=p.id AND t.subagent=0 AND (?='' OR t.source=?)
-		GROUP BY p.id ORDER BY max(t.updated_ms) DESC, p.id`, source, source)
+	return s.projectsOf(ctx, source, vault.ProjectScope{})
+}
+
+func (s *Store) projectsOf(ctx context.Context, source string, scope vault.ProjectScope) ([]Project, error) {
+	scopeClause, scopeArgs, denyAll := projectInClause("p.key", scope)
+	if denyAll {
+		return []Project{}, nil
+	}
+	q := `SELECT p.id, p.name, p.key, count(t.id), coalesce(max(t.updated_ms),0)
+		FROM projects p JOIN threads t ON t.project_id=p.id AND t.subagent=0 AND (?='' OR t.source=?)`
+	args := []any{source, source}
+	if scopeClause != "" {
+		q += ` WHERE ` + scopeClause
+		args = append(args, scopeArgs...)
+	}
+	q += ` GROUP BY p.id ORDER BY max(t.updated_ms) DESC, p.id`
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Project
+	out := []Project{}
 	for rows.Next() {
 		var p Project
 		if err := rows.Scan(&p.ID, &p.Name, &p.Key, &p.Threads, &p.Updated); err != nil {
@@ -423,20 +526,32 @@ func (s *Store) ProjectsOf(ctx context.Context, source string) ([]Project, error
 
 // Threads lists threads, optionally of one project, newest first.
 func (s *Store) Threads(ctx context.Context, projectID int64, source string, limit int) ([]Thread, error) {
+	return s.threads(ctx, projectID, source, limit, vault.ProjectScope{})
+}
+
+func (s *Store) threads(ctx context.Context, projectID int64, source string, limit int, scope vault.ProjectScope) ([]Thread, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	q := `SELECT id FROM threads WHERE subagent=0`
+	scopeClause, scopeArgs, denyAll := projectInClause("p.key", scope)
+	if denyAll {
+		return []Thread{}, nil
+	}
+	q := `SELECT t.id FROM threads t LEFT JOIN projects p ON p.id=t.project_id WHERE t.subagent=0`
 	args := []any{}
+	if scopeClause != "" {
+		q += ` AND ` + scopeClause
+		args = append(args, scopeArgs...)
+	}
 	if projectID > 0 {
-		q += ` AND project_id=?`
+		q += ` AND t.project_id=?`
 		args = append(args, projectID)
 	}
 	if source != "" {
-		q += ` AND source=?`
+		q += ` AND t.source=?`
 		args = append(args, source)
 	}
-	q += ` ORDER BY updated_ms DESC, id DESC LIMIT ?`
+	q += ` ORDER BY t.updated_ms DESC, t.id DESC LIMIT ?`
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -500,13 +615,16 @@ func ResumeCommand(t Thread) string {
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-func titleFilter(q Query) string {
+func titleFilter(q Query, scopeClause string) string {
 	f := ""
+	if scopeClause != "" {
+		f += " AND " + scopeClause
+	}
 	if q.Source != "" {
 		f += " AND t.source = ?"
 	}
 	if q.Project != "" {
-		f += " AND t.project_id IN (SELECT id FROM projects WHERE lower(name) LIKE ?)"
+		f += " AND lower(p.name) LIKE ?"
 	}
 	if q.Since > 0 {
 		f += " AND t.updated_ms >= ?"
@@ -520,8 +638,9 @@ func titleFilter(q Query) string {
 	return f
 }
 
-func titleArgs(expr string, q Query) []any {
+func titleArgs(expr string, q Query, scopeArgs []any) []any {
 	args := []any{expr}
+	args = append(args, scopeArgs...)
 	if q.Source != "" {
 		args = append(args, q.Source)
 	}
@@ -535,4 +654,52 @@ func titleArgs(expr string, q Query) []any {
 		args = append(args, q.Until)
 	}
 	return args
+}
+
+func (s *Store) statsScoped(scope vault.ProjectScope) (Stats, error) {
+	if !scope.Restricted {
+		return s.Stats()
+	}
+	st := Stats{BySource: map[string]int{}}
+	scopeClause, scopeArgs, denyAll := projectInClause("p.key", scope)
+	if denyAll {
+		return st, nil
+	}
+	if err := s.db.QueryRow(`SELECT count(*) FROM projects p WHERE `+scopeClause, scopeArgs...).Scan(&st.Projects); err != nil {
+		return st, err
+	}
+	if err := s.db.QueryRow(`SELECT count(*) FROM threads t JOIN projects p ON p.id=t.project_id WHERE `+scopeClause, scopeArgs...).Scan(&st.Threads); err != nil {
+		return st, err
+	}
+	if err := s.db.QueryRow(`SELECT count(*), coalesce(sum(CASE WHEN m.indexed=1 THEN 1 ELSE 0 END),0), coalesce(sum(m.size),0)
+		FROM messages m JOIN threads t ON t.id=m.thread_id JOIN projects p ON p.id=t.project_id WHERE `+scopeClause, scopeArgs...).
+		Scan(&st.Messages, &st.Indexed, &st.RawBytes); err != nil {
+		return st, err
+	}
+	var chunkBytes, imgBytes int64
+	if err := s.db.QueryRow(`SELECT coalesce(sum(length(c.z)),0)
+		FROM chunks c JOIN threads t ON t.id=c.thread_id JOIN projects p ON p.id=t.project_id WHERE `+scopeClause, scopeArgs...).
+		Scan(&chunkBytes); err != nil {
+		return st, err
+	}
+	if err := s.db.QueryRow(`SELECT count(*), coalesce(sum(length(i.data)),0) FROM images i
+		WHERE substr(i.hash,1,16) IN (
+			SELECT DISTINCT m.hash FROM messages m JOIN threads t ON t.id=m.thread_id JOIN projects p ON p.id=t.project_id
+			WHERE m.chunk < 0 AND `+scopeClause+`
+		)`, scopeArgs...).Scan(&st.Blobs, &imgBytes); err != nil {
+		return st, err
+	}
+	st.ZBytes = chunkBytes + imgBytes
+	rows, err := s.db.Query(`SELECT t.source, count(*) FROM threads t JOIN projects p ON p.id=t.project_id WHERE `+scopeClause+` GROUP BY t.source`, scopeArgs...)
+	if err != nil {
+		return st, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k string
+		var n int
+		_ = rows.Scan(&k, &n)
+		st.BySource[k] = n
+	}
+	return st, nil
 }

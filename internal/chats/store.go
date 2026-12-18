@@ -63,6 +63,7 @@ type Thread struct {
 	Messages   int       `json:"messages"`
 	ProjectID  int64     `json:"project_id"`
 	Project    string    `json:"project,omitempty"`
+	ProjectKey string    `json:"-"`
 	Subagent   bool      `json:"subagent,omitempty"`
 	SourcePath string    `json:"-"`
 	Version    string    `json:"-"` // change marker from the source (mtime/size or updated_at)
@@ -305,7 +306,7 @@ func (s *Store) Put(ctx context.Context, t *Thread, projectKey, projectName stri
 		return err
 	}
 	defer insImage.Close()
-	seenText, err := tx.Prepare(`SELECT 1 FROM messages WHERE hash=? AND indexed=1 LIMIT 1`)
+	seenText, err := tx.Prepare(`SELECT 1 FROM messages m JOIN threads t ON t.id=m.thread_id WHERE m.hash=? AND m.indexed=1 AND t.project_id=? LIMIT 1`)
 	if err != nil {
 		return err
 	}
@@ -359,7 +360,7 @@ func (s *Store) Put(ctx context.Context, t *Thread, projectKey, projectName stri
 			dup := false
 			if len(m.Text) > 512 {
 				var one int
-				dup = seenText.QueryRow(h[:16]).Scan(&one) == nil
+				dup = seenText.QueryRow(h[:16], pid).Scan(&one) == nil
 			}
 			if !dup {
 				indexed = 1
@@ -490,6 +491,13 @@ func (s *Store) Regroup(ctx context.Context, resolve func(cwd string) (key, name
 		if err := rows.Scan(&id, &cwd, &cur); err != nil {
 			rows.Close()
 			return 0, err
+		}
+		if cwd != "" && cur != "" {
+			if _, err := os.Stat(cwd); os.IsNotExist(err) {
+				// Keep existing project grouping when the thread's folder was
+				// deleted from disk so old threads are not split into subfolders.
+				continue
+			}
 		}
 		if key, name := resolve(cwd); key != cur {
 			moves = append(moves, move{id, key, name})
