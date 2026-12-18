@@ -321,7 +321,12 @@ struct ServersView: View {
     @EnvironmentObject var store: Store
     @State private var adding = false
     @State private var expanded: String?
+    @State private var expandedAccess: Set<String> = []
     @State private var deleting: ServerInfo?
+
+    private var mcpRootAgents: [AgentScopeSpec] {
+        rootAgents(from: store.agents.map(\.scopeSpec)).filter { !isProxyOnlyAgent($0) }
+    }
 
     var body: some View {
         HStack {
@@ -366,6 +371,21 @@ struct ServersView: View {
                         }
                         if s.kind != "builtin" { controls(s) }
                     }
+                }
+                if s.draft != true {
+                    Divider()
+                    ServerAgentAccessSection(
+                        server: s,
+                        roots: mcpRootAgents,
+                        isExpanded: expandedAccess.contains(s.name),
+                        onToggleExpand: {
+                            if expandedAccess.contains(s.name) {
+                                expandedAccess.remove(s.name)
+                            } else {
+                                expandedAccess.insert(s.name)
+                            }
+                        }
+                    )
                 }
             }
         }
@@ -417,6 +437,115 @@ struct ServersView: View {
             .help(T("Delete server", "Удалить сервер"))
         }
         .controlSize(.small)
+    }
+}
+
+struct ServerAgentAccessSection: View {
+    @EnvironmentObject var store: Store
+    var server: ServerInfo
+    var roots: [AgentScopeSpec]
+    var isExpanded: Bool
+    var onToggleExpand: () -> Void
+
+    private var allSpecs: [AgentScopeSpec] { store.agents.map(\.scopeSpec) }
+    private var integrationTitles: [(name: String, title: String)] { store.integrations.map { ($0.name, $0.title) } }
+
+    private var summaryText: String {
+        if roots.isEmpty {
+            return T("Agent access: no connected tokens", "Доступ агентов: нет подключённых токенов")
+        }
+        let tools = server.toolNames ?? []
+        let states = roots.map { ($0, effectiveServerAccess(scopes: $0.scopes, server: server.name, toolNames: tools)) }
+        let allowed = states.filter(\.1.isAllowed).count
+        let deniedNames = states.filter { !$0.1.isAllowed }.map(\.0.name)
+        let partialCount = states.filter(\.1.isPartial).count
+        if allowed == roots.count && partialCount == 0 {
+            return T("Agent access: all (\(roots.count))", "Доступ агентов: все (\(roots.count))")
+        }
+        var parts = [T("Agent access: \(allowed) of \(roots.count)", "Доступ агентов: \(allowed) из \(roots.count)")]
+        if !deniedNames.isEmpty {
+            parts.append(T("off: ", "отключён: ") + deniedNames.joined(separator: ", "))
+        } else if partialCount > 0 {
+            parts.append(T("\(partialCount) partial", "частично: \(partialCount)"))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button(action: onToggleExpand) {
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12)
+                    Text(summaryText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(T("Agent access for \(server.name): \(summaryText)", "Доступ агентов к серверу \(server.name): \(summaryText)"))
+
+            if isExpanded {
+                Text(accessHintText(ru: Lang.ru))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if roots.isEmpty {
+                    Text(T("Enable an integration or issue a token in Agents to manage access.",
+                           "Включите интеграцию или выпустите токен в разделе «Агенты», чтобы управлять доступом."))
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(roots, id: \.id) { ag in
+                            let tools = server.toolNames ?? []
+                            let access = effectiveServerAccess(scopes: ag.scopes, server: server.name, toolNames: tools)
+                            let children = childAgents(of: ag.id, in: allSpecs)
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(agentDisplayTitle(ag.name, integrations: integrationTitles))
+                                            .font(.callout.weight(.medium))
+                                        if !children.isEmpty {
+                                            Text(T("+\(children.count) child", "+\(children.count) дочерн."))
+                                                .font(.caption2)
+                                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                                .background(Capsule().fill(Color.secondary.opacity(0.15)))
+                                                .foregroundStyle(.secondary)
+                                                .help(T("Child tokens inherit parent restrictions.", "Дочерние токены наследуют запреты родителя."))
+                                        }
+                                    }
+                                    Text(serverAccessCaption(access, ru: Lang.ru))
+                                        .font(.caption)
+                                        .foregroundStyle(access.isAllowed ? Color.secondary : Color.orange)
+                                }
+                                Spacer()
+                                Toggle(isOn: Binding(
+                                    get: { access.isAllowed },
+                                    set: { on in
+                                        let next = togglingServer(ag.scopes, server: server.name, allow: on, knownTools: tools)
+                                        store.setAgentScopes(ag.id, next)
+                                    }
+                                )) {
+                                    Text(serverToggleAccessibilityLabel(agent: ag.name, server: server.name, ru: Lang.ru))
+                                }
+                                .toggleStyle(.switch)
+                                .labelsHidden()
+                                .controlSize(.small)
+                                .disabled(store.busy || !store.online)
+                                .accessibilityLabel(serverToggleAccessibilityLabel(agent: ag.name, server: server.name, ru: Lang.ru))
+                                .help(accessHintText(ru: Lang.ru))
+                            }
+                            if ag.id != roots.last?.id { Divider() }
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+        }
     }
 }
 
@@ -572,6 +701,10 @@ struct AgentsView: View {
     @EnvironmentObject var store: Store
     @State private var adding = false
     @State private var revoking: AgentInfo?
+    @State private var expandedAgents: Set<String> = []
+
+    private var allSpecs: [AgentScopeSpec] { store.agents.map(\.scopeSpec) }
+    private var integrationTitles: [(name: String, title: String)] { store.integrations.map { ($0.name, $0.title) } }
 
     var body: some View {
         Card(title: T("Agents that work through Ithildin", "Агенты, которые работают через Ithildin")) {
@@ -590,24 +723,97 @@ struct AgentsView: View {
             Button { adding = true } label: { Label(T("New token", "Новый токен"), systemImage: "plus") }
         }
         Card {
-            if store.agents.isEmpty {
+            let specs = allSpecs
+            let roots = rootAgents(from: specs)
+            let byID = Dictionary(uniqueKeysWithValues: store.agents.map { ($0.id, $0) })
+            if roots.isEmpty {
                 EmptyHint(symbol: "person.crop.circle", text: T("No agents yet.", "Агентов пока нет."))
             }
-            ForEach(store.agents) { a in
-                HStack {
-                    Image(systemName: "person.crop.circle").foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(a.name).font(.body.weight(.medium))
-                        Text(T("scopes: ", "права: ") + a.scopes.joined(separator: ", ")).font(.caption).foregroundStyle(.secondary)
+            ForEach(roots, id: \.id) { spec in
+                if let a = byID[spec.id] {
+                    let proxyOnly = isProxyOnlyAgent(spec)
+                    let children = childAgents(of: spec.id, in: specs).compactMap { byID[$0.id] }
+                    let isExpanded = expandedAgents.contains(a.id)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .top) {
+                            Image(systemName: proxyOnly ? "eye.slash" : "person.crop.circle")
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(agentDisplayTitle(a.name, integrations: integrationTitles))
+                                    .font(.body.weight(.medium))
+                                if proxyOnly {
+                                    Text(T("Masking proxy token only (no MCP server access)",
+                                           "Только токен прокси маскирования (без доступа к MCP-серверам)"))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                } else {
+                                    Text(agentEffectiveScopesSummary(spec, in: specs, ru: Lang.ru))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            Spacer()
+                            if let e = a.expires, e.timeIntervalSince1970 > 0 {
+                                Text((e < Date() ? T("expired ", "истёк ") : T("until ", "до ")) + e.short)
+                                    .font(.caption)
+                                    .foregroundStyle(e < Date() ? .red : .secondary)
+                            }
+                            if !proxyOnly {
+                                Button {
+                                    if isExpanded {
+                                        expandedAgents.remove(a.id)
+                                    } else {
+                                        expandedAgents.insert(a.id)
+                                    }
+                                } label: {
+                                    Label(serverAccessButtonTitle(for: spec), systemImage: isExpanded ? "chevron.up" : "chevron.down")
+                                }
+                                .controlSize(.small)
+                                .accessibilityLabel(T("Configure MCP server access for \(a.name)", "Настроить доступ \(a.name) к MCP-серверам"))
+                            }
+                            Button(T("Revoke", "Отозвать"), role: .destructive) { revoking = a }
+                                .controlSize(.small)
+                        }
+
+                        if !proxyOnly && isExpanded {
+                            AgentServerAccessSection(agent: a)
+                                .padding(.leading, 24)
+                        }
+
+                        if !children.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(children) { child in
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Image(systemName: "arrow.turn.down.right")
+                                            .font(.caption)
+                                            .foregroundStyle(.tertiary)
+                                            .padding(.top, 3)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(child.name).font(.callout.weight(.medium))
+                                            Text(agentEffectiveScopesSummary(child.scopeSpec, in: specs, ru: Lang.ru))
+                                                .font(.caption).foregroundStyle(.secondary)
+                                                .textSelection(.enabled)
+                                            Text(T("Managed through parent \(a.name): parent denies apply automatically.",
+                                                   "Управляется через родителя \(a.name): запреты родителя действуют автоматически."))
+                                                .font(.caption2).foregroundStyle(.tertiary)
+                                        }
+                                        Spacer()
+                                        if let e = child.expires, e.timeIntervalSince1970 > 0 {
+                                            Text((e < Date() ? T("expired ", "истёк ") : T("until ", "до ")) + e.short)
+                                                .font(.caption)
+                                                .foregroundStyle(e < Date() ? .red : .secondary)
+                                        }
+                                        Button(T("Revoke", "Отозвать"), role: .destructive) { revoking = child }
+                                            .controlSize(.small)
+                                    }
+                                }
+                            }
+                            .padding(.leading, 24)
+                            .padding(.top, 2)
+                        }
                     }
-                    Spacer()
-                    if let e = a.expires, e.timeIntervalSince1970 > 0 {
-                        Text((e < Date() ? T("expired ", "истёк ") : T("until ", "до ")) + e.short).font(.caption).foregroundStyle(e < Date() ? .red : .secondary)
-                    }
-                    Button(T("Revoke", "Отозвать"), role: .destructive) { revoking = a }
-                    .controlSize(.small)
+                    if spec.id != roots.last?.id { Divider() }
                 }
-                if a.id != store.agents.last?.id { Divider() }
             }
         }
         .sheet(isPresented: $adding) { AddAgentSheet().environmentObject(store) }
@@ -621,6 +827,155 @@ struct AgentsView: View {
             Text(T("The agent and every token it issued lose access. A new token will be needed to reconnect it.",
                    "Агент и все выпущенные им токены потеряют доступ. Чтобы подключить агента снова, понадобится новый токен."))
         }
+    }
+
+    private func serverAccessButtonTitle(for spec: AgentScopeSpec) -> String {
+        let activeServers = store.servers.filter { $0.draft != true }
+        if activeServers.isEmpty {
+            return T("Servers", "Серверы")
+        }
+        let allowed = activeServers.filter {
+            effectiveServerAccess(scopes: spec.scopes, server: $0.name, toolNames: $0.toolNames ?? []).isAllowed
+        }.count
+        if allowed == activeServers.count {
+            return T("Servers (\(allowed))", "Серверы (\(allowed))")
+        }
+        return T("Servers (\(allowed)/\(activeServers.count))", "Серверы (\(allowed)/\(activeServers.count))")
+    }
+}
+
+struct AgentServerAccessSection: View {
+    @EnvironmentObject var store: Store
+    var agent: AgentInfo
+    @State private var expandedServers: Set<String> = []
+
+    private var activeServers: [ServerInfo] {
+        store.servers.filter { $0.draft != true }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(accessHintText(ru: Lang.ru))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if activeServers.isEmpty {
+                Text(T("No MCP servers configured yet.", "MCP-серверы ещё не добавлены."))
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(activeServers) { s in
+                        let liveTools = s.toolNames ?? []
+                        let allTools = mergedServerTools(server: s.name, toolNames: liveTools, scopes: agent.scopes)
+                        let access = effectiveServerAccess(scopes: agent.scopes, server: s.name, toolNames: liveTools)
+                        let toolsExpanded = expandedServers.contains(s.name)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            // Server-level toggle first, then per-tool detail below.
+                            HStack(spacing: 10) {
+                                StatusDot(color: stateColor(s.state), label: stateLabel(s.state))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(s.name).font(.callout.weight(.medium))
+                                        Text(s.kind)
+                                            .font(.caption2)
+                                            .padding(.horizontal, 5).padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.secondary.opacity(0.15)))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(serverAccessCaption(access, ru: Lang.ru))
+                                        .font(.caption)
+                                        .foregroundStyle(access.isAllowed ? Color.secondary : Color.orange)
+                                }
+                                Spacer()
+                                Button {
+                                    if toolsExpanded {
+                                        expandedServers.remove(s.name)
+                                    } else {
+                                        expandedServers.insert(s.name)
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(allTools.isEmpty
+                                             ? T("Tools", "Инструменты")
+                                             : T("Tools (\(allTools.count))", "Инструменты (\(allTools.count))"))
+                                        Image(systemName: toolsExpanded ? "chevron.up" : "chevron.down")
+                                    }
+                                    .font(.caption)
+                                }
+                                .buttonStyle(.link)
+                                .accessibilityLabel(T("Tools of \(s.name) for \(agent.name)", "Инструменты сервера \(s.name) для \(agent.name)"))
+
+                                Toggle(isOn: Binding(
+                                    get: { access.isAllowed },
+                                    set: { on in
+                                        let next = togglingServer(agent.scopes, server: s.name, allow: on, knownTools: liveTools)
+                                        store.setAgentScopes(agent.id, next)
+                                    }
+                                )) {
+                                    Text(serverToggleAccessibilityLabel(agent: agent.name, server: s.name, ru: Lang.ru))
+                                }
+                                .toggleStyle(.switch)
+                                .labelsHidden()
+                                .controlSize(.small)
+                                .disabled(store.busy || !store.online)
+                                .accessibilityLabel(serverToggleAccessibilityLabel(agent: agent.name, server: s.name, ru: Lang.ru))
+                                .help(accessHintText(ru: Lang.ru))
+                            }
+
+                            if toolsExpanded {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    if allTools.isEmpty {
+                                        Text(T("Tools appear once the server connects.", "Инструменты появятся после подключения сервера."))
+                                            .font(.caption)
+                                            .foregroundStyle(.tertiary)
+                                    } else {
+                                        ForEach(allTools, id: \.self) { tool in
+                                            let toolState = effectiveToolAccess(scopes: agent.scopes, server: s.name, tool: tool)
+                                            let caption = toolAccessCaption(toolState, ru: Lang.ru)
+                                            HStack(spacing: 10) {
+                                                VStack(alignment: .leading, spacing: 1) {
+                                                    Text(tool)
+                                                        .font(.system(.caption, design: .monospaced))
+                                                        .foregroundStyle(toolState.isAllowed ? Color.primary : Color.secondary)
+                                                    if let caption {
+                                                        Text(caption)
+                                                            .font(.caption2)
+                                                            .foregroundStyle(toolState.canToggle ? Color.secondary : Color.orange)
+                                                    }
+                                                }
+                                                Spacer()
+                                                Toggle(isOn: Binding(
+                                                    get: { toolState.isAllowed },
+                                                    set: { on in
+                                                        let next = togglingTool(agent.scopes, server: s.name, tool: tool, allow: on)
+                                                        store.setAgentScopes(agent.id, next)
+                                                    }
+                                                )) {
+                                                    Text(toolToggleAccessibilityLabel(agent: agent.name, server: s.name, tool: tool, ru: Lang.ru))
+                                                }
+                                                .toggleStyle(.switch)
+                                                .labelsHidden()
+                                                .controlSize(.mini)
+                                                .disabled(store.busy || !store.online || !toolState.canToggle)
+                                                .accessibilityLabel(toolToggleAccessibilityLabel(agent: agent.name, server: s.name, tool: tool, ru: Lang.ru))
+                                                .help(caption ?? accessHintText(ru: Lang.ru))
+                                            }
+                                            .padding(.vertical, 1)
+                                        }
+                                    }
+                                }
+                                .padding(.leading, 18)
+                                .padding(.vertical, 4)
+                            }
+                        }
+                        if s.id != activeServers.last?.id { Divider() }
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.03)))
     }
 }
 

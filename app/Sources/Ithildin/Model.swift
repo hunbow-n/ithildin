@@ -155,6 +155,11 @@ final class Store: ObservableObject {
         act { try await API.shared.send("POST", "/api/integrations/\(name)", body: ["enabled": on]) }
     }
 
+    func setAgentScopes(_ id: String, _ scopes: [String]) {
+        if let i = agents.firstIndex(where: { $0.id == id }) { agents[i].scopes = scopes }
+        act { try await API.shared.send("PUT", "/api/agents/\(API.segment(id))/scopes", body: ["scopes": scopes]) }
+    }
+
     func decide(_ id: String, allow: Bool) {
         act { try await API.shared.send("POST", "/api/approvals/\(id)", body: ["allow": allow]) }
         pending.removeAll { $0.id == id }
