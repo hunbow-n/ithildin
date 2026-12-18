@@ -286,3 +286,25 @@ for ru in [false, true] {
     precondition(projectsButtonAccessibilityLabel(agent: "office", ru: ru).contains("office"))
     precondition(!projectRestrictionHint(ru: ru).isEmpty)
 }
+
+// 7. Agent grouping & unified access summary
+let gClaude = AgentScopeSpec(id: "g1", name: "claude", scopes: ["*"], parent: nil, projects: [])
+let gClaudeProxy = AgentScopeSpec(id: "g2", name: "claude-proxy", scopes: ["proxy"], parent: nil, projects: [])
+let gProfile = AgentScopeSpec(id: "g3", name: "ccp-work", scopes: ["*", "-gitlab"], parent: nil, projects: [projA])
+let gProfileProxy = AgentScopeSpec(id: "g4", name: "ccp-work-proxy", scopes: ["proxy"], parent: nil, projects: [])
+let gOffice = AgentScopeSpec(id: "g5", name: "office", scopes: ["*"], parent: nil, projects: [projA, projB])
+let gOfficeChild = AgentScopeSpec(id: "g6", name: "office/bot", scopes: ["*"], parent: "g5", projects: [projB])
+let groupedList = [gClaude, gClaudeProxy, gProfile, gProfileProxy, gOffice, gOfficeChild]
+let intNames: Set<String> = ["claude", "codex"]
+
+precondition(claudeProfileAgents(from: groupedList).map(\.id) == ["g3"])
+precondition(externalClientAgents(from: groupedList, integrationNames: intNames).map(\.id) == ["g5"])
+precondition(proxyOnlyAgents(from: groupedList).map(\.id) == ["g2", "g4"])
+
+let sampleServers = [(name: "gitlab", tools: ["list", "create"]), (name: "sentry", tools: ["search"])]
+for ru in [false, true] {
+    let uFull = unifiedAccessSummary(for: gClaude, in: groupedList, activeServers: sampleServers, ru: ru)
+    precondition(!uFull.isRestricted && !uFull.isConflict && uFull.text.contains("2"))
+    let uRes = unifiedAccessSummary(for: gProfile, in: groupedList, activeServers: sampleServers, ru: ru)
+    precondition(uRes.isRestricted && !uRes.isConflict && uRes.text.contains("1/2"))
+}

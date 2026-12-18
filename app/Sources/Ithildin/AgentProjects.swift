@@ -293,3 +293,74 @@ func projectRestrictionHint(ru: Bool) -> String {
         ? "Ограничение сразу действует на поиск и чтение архива чатов, живые сессии и поток событий. Подпапки и git worktree приводятся к корню репозитория."
         : "Restrictions apply immediately to chat archive search and reading, live sessions, and event streams. Subfolders and git worktrees are resolved to the repository root."
 }
+
+// MARK: - Agent grouping & unified access summary
+
+/// Reports whether this token belongs to a separate Claude Code profile (ccp-<profile>), excluding its proxy token.
+func isClaudeProfileAgent(_ agent: AgentScopeSpec) -> Bool {
+    agent.name.hasPrefix("ccp-") && !isProxyOnlyAgent(agent)
+}
+
+/// Non-proxy tokens for separate Claude Code profiles, preserving order.
+func claudeProfileAgents(from agents: [AgentScopeSpec]) -> [AgentScopeSpec] {
+    rootAgents(from: agents).filter { isClaudeProfileAgent($0) }
+}
+
+/// Top-level custom/external client tokens: excludes built-in integrations, Claude profiles, and proxy-only tokens.
+func externalClientAgents(from agents: [AgentScopeSpec], integrationNames: Set<String>) -> [AgentScopeSpec] {
+    rootAgents(from: agents).filter { ag in
+        !isProxyOnlyAgent(ag) && !integrationNames.contains(ag.name) && !isClaudeProfileAgent(ag)
+    }
+}
+
+/// System masking-only proxy tokens, preserving order.
+func proxyOnlyAgents(from agents: [AgentScopeSpec]) -> [AgentScopeSpec] {
+    rootAgents(from: agents).filter { isProxyOnlyAgent($0) }
+}
+
+/// Compact combined access summary (MCP servers + projects) for an agent row.
+struct UnifiedAccessSummary: Equatable {
+    var text: String
+    var isRestricted: Bool
+    var isConflict: Bool
+    var tooltip: String
+}
+
+func unifiedAccessSummary(
+    for agent: AgentScopeSpec,
+    in agents: [AgentScopeSpec],
+    activeServers: [(name: String, tools: [String])],
+    ru: Bool
+) -> UnifiedAccessSummary {
+    let proj = agentProjectSummary(for: agent, in: agents, ru: ru)
+    var parts: [String] = []
+    var serversRestricted = false
+
+    if !activeServers.isEmpty {
+        let allowedCount = activeServers.filter {
+            effectiveServerAccess(scopes: agent.scopes, server: $0.name, toolNames: $0.tools).isAllowed
+        }.count
+        let anyPartial = activeServers.contains {
+            effectiveServerAccess(scopes: agent.scopes, server: $0.name, toolNames: $0.tools).isPartial
+        }
+        if allowedCount == activeServers.count && !anyPartial {
+            parts.append(ru ? "Все серверы (\(allowedCount))" : "All servers (\(allowedCount))")
+        } else {
+            serversRestricted = true
+            parts.append(ru ? "Серверы: \(allowedCount)/\(activeServers.count)" : "Servers: \(allowedCount)/\(activeServers.count)")
+        }
+    }
+
+    parts.append(proj.text)
+
+    var tipParts: [String] = [agentEffectiveScopesSummary(agent, in: agents, ru: ru)]
+    if !proj.fullPaths.isEmpty {
+        tipParts.append(proj.fullPaths.joined(separator: "\n"))
+    }
+    return UnifiedAccessSummary(
+        text: parts.joined(separator: " · "),
+        isRestricted: serversRestricted || proj.isRestricted,
+        isConflict: proj.isConflict,
+        tooltip: tipParts.joined(separator: "\n")
+    )
+}

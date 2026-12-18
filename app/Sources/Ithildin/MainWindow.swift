@@ -698,66 +698,148 @@ struct AddSecretSheet: View {
 // MARK: - Agents
 
 struct AgentsView: View {
+    private enum Tab: String, CaseIterable {
+        case agents, instructions, clients
+    }
+
     @EnvironmentObject var store: Store
+    @State private var tab: Tab = .agents
     @State private var adding = false
     @State private var revoking: AgentInfo?
-    @State private var editingProjects: AgentInfo?
-    @State private var expandedAgents: Set<String> = []
+    @State private var editingAccess: AgentInfo?
+    @State private var showSystemTokens = false
 
     private var allSpecs: [AgentScopeSpec] { store.agents.map(\.scopeSpec) }
-    private var integrationTitles: [(name: String, title: String)] { store.integrations.map { ($0.name, $0.title) } }
+    private var integrationNames: Set<String> { Set(store.integrations.map(\.name)) }
+    private var activeServerSpecs: [(name: String, tools: [String])] {
+        store.servers.filter { $0.draft != true }.map { ($0.name, $0.toolNames ?? []) }
+    }
 
     var body: some View {
-        Card(title: T("Agents that work through Ithildin", "Агенты, которые работают через Ithildin")) {
-            Text(T("Turn an agent on and it gets everything: all MCP servers and keys, masking of its model traffic, and search across your chat archive. Start a new session of the agent afterwards.",
-                   "Включите агента — и он получит всё: все MCP-серверы и ключи, маскирование трафика к модели и поиск по архиву чатов. После включения начните новую сессию агента."))
+        VStack(alignment: .leading, spacing: 16) {
+            Picker("", selection: $tab) {
+                Text(T("Agents", "Агенты")).tag(Tab.agents)
+                Text(T("Instructions", "Инструкции")).tag(Tab.instructions)
+                Text(T("External clients", "Внешние клиенты")).tag(Tab.clients)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            switch tab {
+            case .agents:
+                agentsTab
+            case .instructions:
+                InstructionsCard()
+            case .clients:
+                clientsTab
+            }
+        }
+        .sheet(isPresented: $adding) { AddAgentSheet().environmentObject(store) }
+        .sheet(item: $editingAccess) { agent in AgentAccessSheet(agent: agent).environmentObject(store) }
+        .confirmationDialog(T("Revoke the token of \(revoking?.name ?? "")?", "Отозвать токен \(revoking?.name ?? "")?"),
+                            isPresented: isSet($revoking), presenting: revoking) { a in
+            Button(T("Revoke", "Отозвать"), role: .destructive) {
+                store.act { try await API.shared.send("DELETE", "/api/agents/\(API.segment(a.id))") }
+            }
+            Button(T("Cancel", "Отмена"), role: .cancel) {}
+        } message: { _ in
+            Text(T("The client and every token it issued lose access. A new token will be needed to reconnect it.",
+                   "Клиент и все выпущенные им токены потеряют доступ. Чтобы подключить его снова, понадобится новый токен."))
+        }
+    }
+
+    @ViewBuilder
+    private var agentsTab: some View {
+        let specs = allSpecs
+        let byID = Dictionary(uniqueKeysWithValues: store.agents.map { ($0.id, $0) })
+        let byName = Dictionary(store.agents.filter { ($0.parent ?? "").isEmpty }.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        let profiles = claudeProfileAgents(from: specs).compactMap { byID[$0.id] }
+
+        Card(title: T("Connected agents", "Подключённые агенты")) {
+            Text(T("Turn an agent on to connect its MCP servers, model masking and chat archive through Ithildin. Use Access to limit which servers or projects it can reach.",
+                   "Включите агента, чтобы подключить его к MCP-серверам, маскированию и архиву чатов через Ithildin. Кнопкой «Доступ» можно ограничить его серверы и проекты."))
                 .font(.caption).foregroundStyle(.secondary)
             ForEach(store.integrations) { it in
-                IntegrationRow(it: it)
+                let ag = it.enabled ? byName[it.name] : nil
+                let summary = ag.map { unifiedAccessSummary(for: $0.scopeSpec, in: specs, activeServers: activeServerSpecs, ru: Lang.ru) }
+                IntegrationRow(
+                    it: it,
+                    accessSummary: summary,
+                    onConfigureAccess: ag.map { agent in { editingAccess = agent } }
+                )
                 if it.id != store.integrations.last?.id { Divider() }
             }
         }
-        InstructionsCard()
-        Text(T("Tokens", "Токены")).font(.headline).padding(.top, 6)
-        HStack {
-            Spacer()
-            Button { adding = true } label: { Label(T("New token", "Новый токен"), systemImage: "plus") }
-        }
-        Card {
-            let specs = allSpecs
-            let roots = rootAgents(from: specs)
-            let byID = Dictionary(uniqueKeysWithValues: store.agents.map { ($0.id, $0) })
-            if roots.isEmpty {
-                EmptyHint(symbol: "person.crop.circle", text: T("No agents yet.", "Агентов пока нет."))
+
+        if !profiles.isEmpty {
+            Card(title: T("Claude Code profiles", "Профили Claude Code")) {
+                Text(T("Separate Claude accounts each have their own access settings.",
+                       "У каждого отдельного профиля Claude Code свои настройки доступа."))
+                    .font(.caption).foregroundStyle(.secondary)
+                ForEach(profiles) { a in
+                    let summary = unifiedAccessSummary(for: a.scopeSpec, in: specs, activeServers: activeServerSpecs, ru: Lang.ru)
+                    HStack(alignment: .center, spacing: 10) {
+                        Image(systemName: "person.crop.circle")
+                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(agentDisplayTitle(a.name, integrations: []))
+                                .font(.body.weight(.medium))
+                            Text(summary.text)
+                                .font(.caption)
+                                .foregroundStyle(summary.isConflict ? Color.red : (summary.isRestricted ? Color.orange : Color.secondary))
+                                .help(summary.tooltip)
+                        }
+                        Spacer()
+                        Button {
+                            editingAccess = a
+                        } label: {
+                            Label(T("Access", "Доступ"), systemImage: "slider.horizontal.3")
+                        }
+                        .controlSize(.small)
+                        .disabled(!store.online)
+                        .accessibilityLabel(T("Configure access for \(a.name)", "Настроить доступ для \(a.name)"))
+                    }
+                    if a.id != profiles.last?.id { Divider() }
+                }
             }
-            ForEach(roots, id: \.id) { spec in
+        }
+    }
+
+    @ViewBuilder
+    private var clientsTab: some View {
+        let specs = allSpecs
+        let byID = Dictionary(uniqueKeysWithValues: store.agents.map { ($0.id, $0) })
+        let clients = externalClientAgents(from: specs, integrationNames: integrationNames)
+        let proxies = proxyOnlyAgents(from: specs).compactMap { byID[$0.id] }
+
+        HStack {
+            Text(T("Custom tokens for scripts, dashboards and agent orchestrators.",
+                   "Отдельные токены для скриптов, дашбордов и оркестраторов агентов."))
+                .font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Button { adding = true } label: { Label(T("New client", "Новый клиент"), systemImage: "plus") }
+        }
+
+        Card {
+            if clients.isEmpty {
+                EmptyHint(symbol: "key.horizontal", text: T("No external clients yet.", "Внешних клиентов пока нет."))
+            }
+            ForEach(clients, id: \.id) { spec in
                 if let a = byID[spec.id] {
-                    let proxyOnly = isProxyOnlyAgent(spec)
                     let children = childAgents(of: spec.id, in: specs).compactMap { byID[$0.id] }
-                    let isExpanded = expandedAgents.contains(a.id)
+                    let summary = unifiedAccessSummary(for: spec, in: specs, activeServers: activeServerSpecs, ru: Lang.ru)
                     VStack(alignment: .leading, spacing: 8) {
-                        HStack(alignment: .top) {
-                            Image(systemName: proxyOnly ? "eye.slash" : "person.crop.circle")
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "key.horizontal")
                                 .foregroundStyle(.secondary)
                                 .padding(.top, 2)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(agentDisplayTitle(a.name, integrations: integrationTitles))
-                                    .font(.body.weight(.medium))
-                                if proxyOnly {
-                                    Text(T("Masking proxy token only (no MCP server access)",
-                                           "Только токен прокси маскирования (без доступа к MCP-серверам)"))
-                                        .font(.caption).foregroundStyle(.secondary)
-                                } else {
-                                    let projSummary = agentProjectSummary(for: spec, in: specs, ru: Lang.ru)
-                                    Text(agentEffectiveScopesSummary(spec, in: specs, ru: Lang.ru))
-                                        .font(.caption).foregroundStyle(.secondary)
-                                        .textSelection(.enabled)
-                                    Text(projSummary.text)
-                                        .font(.caption)
-                                        .foregroundStyle(projSummary.isConflict ? Color.red : (projSummary.isRestricted ? Color.orange : Color.secondary))
-                                        .textSelection(.enabled)
-                                        .help(projSummary.fullPaths.isEmpty ? projSummary.text : projSummary.fullPaths.joined(separator: "\n"))
-                                }
+                                Text(a.name).font(.body.weight(.medium))
+                                Text(summary.text)
+                                    .font(.caption)
+                                    .foregroundStyle(summary.isConflict ? Color.red : (summary.isRestricted ? Color.orange : Color.secondary))
+                                    .textSelection(.enabled)
+                                    .help(summary.tooltip)
                             }
                             Spacer()
                             if let e = a.expires, e.timeIntervalSince1970 > 0 {
@@ -765,56 +847,34 @@ struct AgentsView: View {
                                     .font(.caption)
                                     .foregroundStyle(e < Date() ? .red : .secondary)
                             }
-                            if !proxyOnly {
-                                Button {
-                                    editingProjects = a
-                                } label: {
-                                    Label(projectsButtonTitle(for: spec, in: specs, ru: Lang.ru), systemImage: "folder")
-                                }
-                                .controlSize(.small)
-                                .disabled(!store.online)
-                                .accessibilityLabel(projectsButtonAccessibilityLabel(agent: a.name, ru: Lang.ru))
-
-                                Button {
-                                    if isExpanded {
-                                        expandedAgents.remove(a.id)
-                                    } else {
-                                        expandedAgents.insert(a.id)
-                                    }
-                                } label: {
-                                    Label(serverAccessButtonTitle(for: spec), systemImage: isExpanded ? "chevron.up" : "chevron.down")
-                                }
-                                .controlSize(.small)
-                                .accessibilityLabel(T("Configure MCP server access for \(a.name)", "Настроить доступ \(a.name) к MCP-серверам"))
+                            Button {
+                                editingAccess = a
+                            } label: {
+                                Label(T("Access", "Доступ"), systemImage: "slider.horizontal.3")
                             }
+                            .controlSize(.small)
+                            .disabled(!store.online)
+                            .accessibilityLabel(T("Configure access for \(a.name)", "Настроить доступ для \(a.name)"))
                             Button(T("Revoke", "Отозвать"), role: .destructive) { revoking = a }
                                 .controlSize(.small)
-                        }
-
-                        if !proxyOnly && isExpanded {
-                            AgentServerAccessSection(agent: a)
-                                .padding(.leading, 24)
                         }
 
                         if !children.isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
                                 ForEach(children) { child in
+                                    let childSummary = unifiedAccessSummary(for: child.scopeSpec, in: specs, activeServers: activeServerSpecs, ru: Lang.ru)
                                     HStack(alignment: .top, spacing: 8) {
                                         Image(systemName: "arrow.turn.down.right")
                                             .font(.caption)
                                             .foregroundStyle(.tertiary)
                                             .padding(.top, 3)
                                         VStack(alignment: .leading, spacing: 2) {
-                                            let childProj = agentProjectSummary(for: child.scopeSpec, in: specs, ru: Lang.ru)
                                             Text(child.name).font(.callout.weight(.medium))
-                                            Text(agentEffectiveScopesSummary(child.scopeSpec, in: specs, ru: Lang.ru))
-                                                .font(.caption).foregroundStyle(.secondary)
-                                                .textSelection(.enabled)
-                                            Text(childProj.text)
+                                            Text(childSummary.text)
                                                 .font(.caption)
-                                                .foregroundStyle(childProj.isConflict ? Color.red : (childProj.isRestricted ? Color.orange : Color.secondary))
+                                                .foregroundStyle(childSummary.isConflict ? Color.red : (childSummary.isRestricted ? Color.orange : Color.secondary))
                                                 .textSelection(.enabled)
-                                                .help(childProj.fullPaths.isEmpty ? childProj.text : childProj.fullPaths.joined(separator: "\n"))
+                                                .help(childSummary.tooltip)
                                             Text(T("Inherited restrictions from \(a.name) apply automatically.",
                                                    "Ограничения родителя \(a.name) действуют автоматически."))
                                                 .font(.caption2).foregroundStyle(.tertiary)
@@ -826,13 +886,13 @@ struct AgentsView: View {
                                                 .foregroundStyle(e < Date() ? .red : .secondary)
                                         }
                                         Button {
-                                            editingProjects = child
+                                            editingAccess = child
                                         } label: {
-                                            Label(projectsButtonTitle(for: child.scopeSpec, in: specs, ru: Lang.ru), systemImage: "folder")
+                                            Label(T("Access", "Доступ"), systemImage: "slider.horizontal.3")
                                         }
                                         .controlSize(.small)
                                         .disabled(!store.online)
-                                        .accessibilityLabel(projectsButtonAccessibilityLabel(agent: child.name, ru: Lang.ru))
+                                        .accessibilityLabel(T("Configure access for \(child.name)", "Настроить доступ для \(child.name)"))
                                         Button(T("Revoke", "Отозвать"), role: .destructive) { revoking = child }
                                             .controlSize(.small)
                                     }
@@ -842,36 +902,36 @@ struct AgentsView: View {
                             .padding(.top, 2)
                         }
                     }
-                    if spec.id != roots.last?.id { Divider() }
+                    if spec.id != clients.last?.id { Divider() }
                 }
             }
         }
-        .sheet(isPresented: $adding) { AddAgentSheet().environmentObject(store) }
-        .sheet(item: $editingProjects) { agent in AgentProjectsSheet(agent: agent).environmentObject(store) }
-        .confirmationDialog(T("Revoke the token of \(revoking?.name ?? "")?", "Отозвать токен агента \(revoking?.name ?? "")?"),
-                            isPresented: isSet($revoking), presenting: revoking) { a in
-            Button(T("Revoke", "Отозвать"), role: .destructive) {
-                store.act { try await API.shared.send("DELETE", "/api/agents/\(a.id)") }
-            }
-            Button(T("Cancel", "Отмена"), role: .cancel) {}
-        } message: { _ in
-            Text(T("The agent and every token it issued lose access. A new token will be needed to reconnect it.",
-                   "Агент и все выпущенные им токены потеряют доступ. Чтобы подключить агента снова, понадобится новый токен."))
-        }
-    }
 
-    private func serverAccessButtonTitle(for spec: AgentScopeSpec) -> String {
-        let activeServers = store.servers.filter { $0.draft != true }
-        if activeServers.isEmpty {
-            return T("Servers", "Серверы")
+        if !proxies.isEmpty {
+            DisclosureGroup(
+                T("System masking tokens (\(proxies.count))", "Системные токены маскирования (\(proxies.count))"),
+                isExpanded: $showSystemTokens
+            ) {
+                Card {
+                    Text(T("Internal tokens used only by the model traffic masking proxy (no MCP or chat archive access).",
+                           "Внутренние токены, которые используются только прокси маскирования трафика (без доступа к MCP и архиву чатов)."))
+                        .font(.caption).foregroundStyle(.secondary)
+                    ForEach(proxies) { p in
+                        HStack {
+                            Image(systemName: "eye.slash").foregroundStyle(.secondary)
+                            Text(p.name).font(.callout)
+                            Spacer()
+                            Button(T("Revoke", "Отозвать"), role: .destructive) { revoking = p }
+                                .controlSize(.small)
+                        }
+                        if p.id != proxies.last?.id { Divider() }
+                    }
+                }
+                .padding(.top, 6)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
-        let allowed = activeServers.filter {
-            effectiveServerAccess(scopes: spec.scopes, server: $0.name, toolNames: $0.toolNames ?? []).isAllowed
-        }.count
-        if allowed == activeServers.count {
-            return T("Servers (\(allowed))", "Серверы (\(allowed))")
-        }
-        return T("Servers (\(allowed)/\(activeServers.count))", "Серверы (\(allowed)/\(activeServers.count))")
     }
 }
 
@@ -1198,11 +1258,16 @@ struct ProjectPickerSection: View {
     }
 }
 
-struct AgentProjectsSheet: View {
+struct AgentAccessSheet: View {
+    private enum AccessTab: String, CaseIterable {
+        case servers, projects
+    }
+
     @EnvironmentObject var store: Store
     @Environment(\.dismiss) private var dismiss
     var agent: AgentInfo
 
+    @State private var tab: AccessTab = .servers
     @State private var archiveProjects: [ArchiveProjectSpec] = []
     @State private var loadingArchive = true
     @State private var archiveUnavailable = false
@@ -1213,11 +1278,14 @@ struct AgentProjectsSheet: View {
     @State private var error: String?
 
     private var allSpecs: [AgentScopeSpec] { store.agents.map(\.scopeSpec) }
+    private var integrationTitles: [(name: String, title: String)] { store.integrations.map { ($0.name, $0.title) } }
     private var currentAgent: AgentInfo { store.agents.first(where: { $0.id == agent.id }) ?? agent }
+    private var isChild: Bool { !(currentAgent.parent ?? "").isEmpty }
+    private var displayTitle: String { agentDisplayTitle(currentAgent.name, integrations: integrationTitles) }
     private var editorState: ProjectEditorState {
         buildProjectEditorState(for: currentAgent.scopeSpec, in: allSpecs, archiveProjects: archiveProjects)
     }
-    private var canSave: Bool {
+    private var canSaveProjects: Bool {
         if saving || editorState.ancestorDenyAll { return false }
         return restricted ? !selected.isEmpty : editorState.canClear
     }
@@ -1225,44 +1293,79 @@ struct AgentProjectsSheet: View {
     var body: some View {
         let state = editorState
         VStack(alignment: .leading, spacing: 12) {
-            Text(T("Projects for \(currentAgent.name)", "Проекты для \(currentAgent.name)"))
+            Text(T("Access for \(displayTitle)", "Доступ для \(displayTitle)"))
                 .font(.title3.bold())
 
-            ProjectPickerSection(
-                restricted: $restricted,
-                selected: $selected,
-                candidates: state.candidates,
-                canClear: state.canClear,
-                canAddCustom: state.canAddCustom,
-                restrictingAncestor: state.restrictingAncestor,
-                ancestorDenyAll: state.ancestorDenyAll,
-                blockedByParent: state.blockedByParent,
-                loadingArchive: loadingArchive,
-                archiveUnavailable: archiveUnavailable,
-                onAddCustomPath: { path in
-                    restricted = true
-                    if !selected.contains(path) { selected.append(path) }
-                }
-            )
-
-            if let error {
-                Text(error).foregroundStyle(.red).font(.caption)
+            Picker("", selection: $tab) {
+                Text(T("MCP servers", "MCP-серверы")).tag(AccessTab.servers)
+                Text(T("Projects", "Проекты")).tag(AccessTab.projects)
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
 
-            HStack {
-                Spacer()
-                Button(T("Cancel", "Отмена")) { dismiss() }
-                    .disabled(saving)
-                Button(T("Save", "Сохранить")) { save() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!canSave)
+            if tab == .servers {
+                if isChild {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(T("Child token MCP scopes are inherited from its parent.",
+                               "Права дочернего токена на MCP-серверы наследуются от родителя."))
+                            .font(.callout)
+                        Text(agentEffectiveScopesSummary(currentAgent.scopeSpec, in: allSpecs, ru: Lang.ru))
+                            .font(.caption).foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.03)))
+                } else {
+                    ScrollView {
+                        AgentServerAccessSection(agent: currentAgent)
+                    }
+                    .frame(maxHeight: 380)
+                }
+
+                HStack {
+                    Spacer()
+                    Button(T("Done", "Готово")) { dismiss() }
+                        .buttonStyle(.borderedProminent)
+                }
+            } else {
+                ProjectPickerSection(
+                    restricted: $restricted,
+                    selected: $selected,
+                    candidates: state.candidates,
+                    canClear: state.canClear,
+                    canAddCustom: state.canAddCustom,
+                    restrictingAncestor: state.restrictingAncestor,
+                    ancestorDenyAll: state.ancestorDenyAll,
+                    blockedByParent: state.blockedByParent,
+                    loadingArchive: loadingArchive,
+                    archiveUnavailable: archiveUnavailable,
+                    onAddCustomPath: { path in
+                        restricted = true
+                        if !selected.contains(path) { selected.append(path) }
+                    }
+                )
+
+                if let error {
+                    Text(error).foregroundStyle(.red).font(.caption)
+                }
+
+                HStack {
+                    Spacer()
+                    Button(T("Cancel", "Отмена")) { dismiss() }
+                        .disabled(saving)
+                    Button(T("Save", "Сохранить")) { saveProjects() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!canSaveProjects)
+                }
             }
         }
         .padding(20)
-        .frame(width: 520)
+        .frame(width: 540)
         .onAppear {
             guard !initialized else { return }
             initialized = true
+            if isChild { tab = .projects }
             let st = editorState
             restricted = st.initialRestricted
             selected = st.initialSelected
@@ -1281,7 +1384,7 @@ struct AgentProjectsSheet: View {
         }
     }
 
-    private func save() {
+    private func saveProjects() {
         saving = true
         error = nil
         let payload = restricted ? selected : []
@@ -1629,6 +1732,8 @@ struct SettingsView: View {
 struct IntegrationRow: View {
     @EnvironmentObject var store: Store
     var it: IntegrationInfo
+    var accessSummary: UnifiedAccessSummary? = nil
+    var onConfigureAccess: (() -> Void)? = nil
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -1644,6 +1749,12 @@ struct IntegrationRow: View {
                     chip(T("Masking", "Маскирование"), !it.canMask ? .unavailable : (it.enabled ? (it.masking ? .on : .broken) : .off))
                     chip(T("Chat archive", "Архив чатов"), it.archive ? .on : .unavailable)
                 }
+                if let summary = accessSummary {
+                    Text(summary.text)
+                        .font(.caption)
+                        .foregroundStyle(summary.isConflict ? Color.red : (summary.isRestricted ? Color.orange : Color.secondary))
+                        .help(summary.tooltip)
+                }
                 if let e = it.error, !e.isEmpty {
                     Text(e).font(.caption).foregroundStyle(.red).textSelection(.enabled)
                 } else if !it.canMask, it.installed, let n = it.maskingNote {
@@ -1651,10 +1762,22 @@ struct IntegrationRow: View {
                 }
             }
             Spacer()
-            Toggle("", isOn: Binding(get: { it.enabled }, set: { store.setIntegration(it.name, $0) }))
-                .toggleStyle(.switch)
-                .labelsHidden()
-                .disabled(!it.installed || store.busy)
+            HStack(spacing: 10) {
+                if let onConfigureAccess {
+                    Button {
+                        onConfigureAccess()
+                    } label: {
+                        Label(T("Access", "Доступ"), systemImage: "slider.horizontal.3")
+                    }
+                    .controlSize(.small)
+                    .disabled(!store.online)
+                    .accessibilityLabel(T("Configure access for \(it.title)", "Настроить доступ для \(it.title)"))
+                }
+                Toggle("", isOn: Binding(get: { it.enabled }, set: { store.setIntegration(it.name, $0) }))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .disabled(!it.installed || store.busy)
+            }
         }
         .padding(.vertical, 4)
     }
