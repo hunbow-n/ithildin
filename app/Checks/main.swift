@@ -188,3 +188,101 @@ for ru in [false, true] {
     let toolCap = toolAccessCaption(wildOffTool, ru: ru)
     precondition(toolCap != nil && toolCap!.contains("-gitlab"))
 }
+
+// MARK: - AgentProjects checks (issue #190)
+
+let projA = "/Users/dev/work/alpha"
+let projB = "/Users/dev/work/beta"
+let projC = "/Users/dev/other/alpha"
+
+// 1. Root unrestricted vs restricted
+let rootAll = AgentScopeSpec(id: "r1", name: "claude", scopes: ["*"], parent: nil, projects: [])
+let rootAB = AgentScopeSpec(id: "r2", name: "office", scopes: ["*"], parent: nil, projects: [projB, projA])
+precondition(effectiveProjectScope(for: rootAll, in: [rootAll]) == .unrestricted)
+precondition(canClearProjects(for: rootAll, in: [rootAll]))
+let effRootAB = effectiveProjectScope(for: rootAB, in: [rootAB])
+precondition(effRootAB.restricted && effRootAB.allowed == [projA, projB] && effRootAB.allows(projA) && !effRootAB.allows("(none)"))
+precondition(canClearProjects(for: rootAB, in: [rootAB]))
+
+// 2. Child inheritance, narrowing, and deny-all conflict
+let childInherited = AgentScopeSpec(id: "c1", name: "office/a", scopes: ["*"], parent: "r2", projects: [])
+let childNarrowed = AgentScopeSpec(id: "c2", name: "office/b", scopes: ["*"], parent: "r2", projects: [projB])
+let childConflict = AgentScopeSpec(id: "c3", name: "office/c", scopes: ["*"], parent: "r2", projects: [projC])
+let childOfUnrestricted = AgentScopeSpec(id: "c4", name: "claude/sub", scopes: ["*"], parent: "r1", projects: [projA])
+let projAgents = [rootAll, rootAB, childInherited, childNarrowed, childConflict, childOfUnrestricted]
+
+let effInherited = effectiveProjectScope(for: childInherited, in: projAgents)
+precondition(effInherited.restricted && effInherited.allowed == [projA, projB])
+precondition(!canClearProjects(for: childInherited, in: projAgents))
+
+let effNarrowed = effectiveProjectScope(for: childNarrowed, in: projAgents)
+precondition(effNarrowed.restricted && effNarrowed.allowed == [projB])
+precondition(!canClearProjects(for: childNarrowed, in: projAgents))
+
+let effConflict = effectiveProjectScope(for: childConflict, in: projAgents)
+precondition(effConflict.restricted && effConflict.isDenyAll && !effConflict.allows(projA) && !effConflict.allows(projC))
+
+precondition(canClearProjects(for: childOfUnrestricted, in: projAgents), "child of unrestricted parent can clear projects")
+
+// Grandchild under conflicted child remains deny-all
+let grandChild = AgentScopeSpec(id: "gc1", name: "office/c/sub", scopes: ["*"], parent: "c3", projects: [projA])
+let effGrandChild = effectiveProjectScope(for: grandChild, in: projAgents + [grandChild])
+precondition(effGrandChild.isDenyAll)
+
+// Cycle safety in ancestorProjectRestriction
+let pCycA = AgentScopeSpec(id: "pa", name: "pa", scopes: ["*"], parent: "pb", projects: [projA])
+let pCycB = AgentScopeSpec(id: "pb", name: "pb", scopes: ["*"], parent: "pa", projects: [projB])
+precondition(effectiveProjectScope(for: pCycA, in: [pCycA, pCycB]).isDenyAll)
+
+// 3. Archive filtering & path normalization
+let rawArchive = [
+    ArchiveProjectSpec(name: "(none)", path: "(none)", threads: 5),
+    ArchiveProjectSpec(name: "rel", path: "relative/path", threads: 2),
+    ArchiveProjectSpec(name: "alpha", path: projA, threads: 10),
+    ArchiveProjectSpec(name: "alpha-dup", path: projA, threads: 1),
+    ArchiveProjectSpec(name: "beta", path: projB, threads: 3),
+]
+let filteredArchive = validArchiveProjects(rawArchive)
+precondition(filteredArchive.map(\.path) == [projA, projB])
+
+precondition(normalizeInputProjectPath("  ~/repo/app/  ", home: "/Users/dev") == "/Users/dev/repo/app")
+precondition(normalizeInputProjectPath("~", home: "/Users/dev") == "/Users/dev")
+precondition(normalizeInputProjectPath("/Users/dev/a/../b/", home: "/Users/dev") == "/Users/dev/b")
+precondition(normalizeInputProjectPath("relative/dir", home: "/Users/dev") == nil)
+precondition(normalizeInputProjectPath("(none)", home: "/Users/dev") == nil)
+precondition(normalizeInputProjectPath("   ", home: "/Users/dev") == nil)
+
+// 4. Short labels disambiguate duplicate basenames
+let labels = shortProjectLabels(for: [projA, projB, projC])
+precondition(labels[projB] == "beta")
+precondition(labels[projA] == "work/alpha")
+precondition(labels[projC] == "other/alpha")
+
+// 5. Editor state for child vs root
+let childEditor = buildProjectEditorState(for: childConflict, in: projAgents, archiveProjects: rawArchive)
+precondition(!childEditor.canClear && !childEditor.canAddCustom)
+precondition(childEditor.restrictingAncestor == "office")
+precondition(childEditor.candidates.map(\.path) == [projA, projB])
+precondition(childEditor.blockedByParent == [projC])
+precondition(childEditor.initialSelected.isEmpty)
+
+let rootEditor = buildProjectEditorState(for: rootAB, in: projAgents, archiveProjects: [ArchiveProjectSpec(name: "alpha", path: projA, threads: 4)])
+precondition(rootEditor.canClear && rootEditor.canAddCustom)
+precondition(rootEditor.candidates.map(\.path) == [projB, projA], "custom non-archive project appears before archive list")
+
+// 6. Bilingual summaries & labels
+for ru in [false, true] {
+    let sAll = agentProjectSummary(for: rootAll, in: projAgents, ru: ru)
+    precondition(!sAll.isRestricted && !sAll.isConflict && !sAll.text.isEmpty)
+
+    let sInh = agentProjectSummary(for: childInherited, in: projAgents, ru: ru)
+    precondition(sInh.isRestricted && !sInh.isConflict && sInh.text.contains("office"))
+
+    let sConf = agentProjectSummary(for: childConflict, in: projAgents, ru: ru)
+    precondition(sConf.isRestricted && sConf.isConflict && sConf.text.contains("office"))
+
+    precondition(projectsButtonTitle(for: rootAll, in: projAgents, ru: ru) == (ru ? "Проекты" : "Projects"))
+    precondition(projectsButtonTitle(for: rootAB, in: projAgents, ru: ru).contains("(2)"))
+    precondition(projectsButtonAccessibilityLabel(agent: "office", ru: ru).contains("office"))
+    precondition(!projectRestrictionHint(ru: ru).isEmpty)
+}

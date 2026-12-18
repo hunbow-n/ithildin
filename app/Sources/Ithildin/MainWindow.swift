@@ -701,6 +701,7 @@ struct AgentsView: View {
     @EnvironmentObject var store: Store
     @State private var adding = false
     @State private var revoking: AgentInfo?
+    @State private var editingProjects: AgentInfo?
     @State private var expandedAgents: Set<String> = []
 
     private var allSpecs: [AgentScopeSpec] { store.agents.map(\.scopeSpec) }
@@ -747,9 +748,15 @@ struct AgentsView: View {
                                            "Только токен прокси маскирования (без доступа к MCP-серверам)"))
                                         .font(.caption).foregroundStyle(.secondary)
                                 } else {
+                                    let projSummary = agentProjectSummary(for: spec, in: specs, ru: Lang.ru)
                                     Text(agentEffectiveScopesSummary(spec, in: specs, ru: Lang.ru))
                                         .font(.caption).foregroundStyle(.secondary)
                                         .textSelection(.enabled)
+                                    Text(projSummary.text)
+                                        .font(.caption)
+                                        .foregroundStyle(projSummary.isConflict ? Color.red : (projSummary.isRestricted ? Color.orange : Color.secondary))
+                                        .textSelection(.enabled)
+                                        .help(projSummary.fullPaths.isEmpty ? projSummary.text : projSummary.fullPaths.joined(separator: "\n"))
                                 }
                             }
                             Spacer()
@@ -759,6 +766,15 @@ struct AgentsView: View {
                                     .foregroundStyle(e < Date() ? .red : .secondary)
                             }
                             if !proxyOnly {
+                                Button {
+                                    editingProjects = a
+                                } label: {
+                                    Label(projectsButtonTitle(for: spec, in: specs, ru: Lang.ru), systemImage: "folder")
+                                }
+                                .controlSize(.small)
+                                .disabled(!store.online)
+                                .accessibilityLabel(projectsButtonAccessibilityLabel(agent: a.name, ru: Lang.ru))
+
                                 Button {
                                     if isExpanded {
                                         expandedAgents.remove(a.id)
@@ -789,12 +805,18 @@ struct AgentsView: View {
                                             .foregroundStyle(.tertiary)
                                             .padding(.top, 3)
                                         VStack(alignment: .leading, spacing: 2) {
+                                            let childProj = agentProjectSummary(for: child.scopeSpec, in: specs, ru: Lang.ru)
                                             Text(child.name).font(.callout.weight(.medium))
                                             Text(agentEffectiveScopesSummary(child.scopeSpec, in: specs, ru: Lang.ru))
                                                 .font(.caption).foregroundStyle(.secondary)
                                                 .textSelection(.enabled)
-                                            Text(T("Managed through parent \(a.name): parent denies apply automatically.",
-                                                   "Управляется через родителя \(a.name): запреты родителя действуют автоматически."))
+                                            Text(childProj.text)
+                                                .font(.caption)
+                                                .foregroundStyle(childProj.isConflict ? Color.red : (childProj.isRestricted ? Color.orange : Color.secondary))
+                                                .textSelection(.enabled)
+                                                .help(childProj.fullPaths.isEmpty ? childProj.text : childProj.fullPaths.joined(separator: "\n"))
+                                            Text(T("Inherited restrictions from \(a.name) apply automatically.",
+                                                   "Ограничения родителя \(a.name) действуют автоматически."))
                                                 .font(.caption2).foregroundStyle(.tertiary)
                                         }
                                         Spacer()
@@ -803,6 +825,14 @@ struct AgentsView: View {
                                                 .font(.caption)
                                                 .foregroundStyle(e < Date() ? .red : .secondary)
                                         }
+                                        Button {
+                                            editingProjects = child
+                                        } label: {
+                                            Label(projectsButtonTitle(for: child.scopeSpec, in: specs, ru: Lang.ru), systemImage: "folder")
+                                        }
+                                        .controlSize(.small)
+                                        .disabled(!store.online)
+                                        .accessibilityLabel(projectsButtonAccessibilityLabel(agent: child.name, ru: Lang.ru))
                                         Button(T("Revoke", "Отозвать"), role: .destructive) { revoking = child }
                                             .controlSize(.small)
                                     }
@@ -817,6 +847,7 @@ struct AgentsView: View {
             }
         }
         .sheet(isPresented: $adding) { AddAgentSheet().environmentObject(store) }
+        .sheet(item: $editingProjects) { agent in AgentProjectsSheet(agent: agent).environmentObject(store) }
         .confirmationDialog(T("Revoke the token of \(revoking?.name ?? "")?", "Отозвать токен агента \(revoking?.name ?? "")?"),
                             isPresented: isSet($revoking), presenting: revoking) { a in
             Button(T("Revoke", "Отозвать"), role: .destructive) {
@@ -979,14 +1010,319 @@ struct AgentServerAccessSection: View {
     }
 }
 
+struct ProjectPickerSection: View {
+    @Binding var restricted: Bool
+    @Binding var selected: [String]
+    var candidates: [ProjectCandidate]
+    var canClear: Bool
+    var canAddCustom: Bool
+    var restrictingAncestor: String?
+    var ancestorDenyAll: Bool
+    var blockedByParent: [String]
+    var loadingArchive: Bool
+    var archiveUnavailable: Bool
+    var onAddCustomPath: (String) -> Void
+
+    @State private var customPath = ""
+    @State private var pathError: String?
+
+    private var allCandidates: [ProjectCandidate] {
+        var existing = Set(candidates.map(\.path))
+        var out = candidates
+        let extra = selected.filter { !existing.contains($0) }
+        if !extra.isEmpty {
+            let labels = shortProjectLabels(for: extra)
+            for path in extra {
+                existing.insert(path)
+                out.insert(ProjectCandidate(path: path, label: labels[path] ?? path, threads: nil, fromArchive: false), at: 0)
+            }
+        }
+        return out
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(T("Allowed projects", "Разрешённые проекты"))
+                .font(.subheadline.weight(.medium))
+
+            if canClear {
+                Picker("", selection: $restricted) {
+                    Text(T("All projects", "Все проекты")).tag(false)
+                    Text(T("Selected projects", "Выбранные проекты")).tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            } else if let src = restrictingAncestor {
+                HStack(spacing: 6) {
+                    Image(systemName: "lock.fill").foregroundStyle(.orange)
+                    Text(T("Restricted by parent \(src): access can only be narrowed, not cleared or widened.",
+                           "Ограничено родителем \(src): доступ можно только сузить, но не снять или расширить."))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.orange.opacity(0.08)))
+            }
+
+            if ancestorDenyAll {
+                Text(T("Parent has no allowed projects. Update the parent token first.",
+                       "У родителя нет доступных проектов. Сначала измените родительский токен."))
+                    .font(.caption).foregroundStyle(.red)
+            } else if restricted {
+                let list = allCandidates
+                if list.isEmpty {
+                    HStack(spacing: 6) {
+                        if loadingArchive {
+                            ProgressView().controlSize(.small)
+                            Text(T("Loading projects from archive…", "Загружаю проекты из архива…"))
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else if archiveUnavailable {
+                            Text(T("Chat archive is disabled. Choose a folder below.",
+                                   "Архив чатов выключен. Выберите папку ниже."))
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text(T("No archived projects yet. Choose a folder below.",
+                                   "В архиве пока нет проектов. Выберите папку ниже."))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(list) { c in
+                                let isOn = selected.contains(c.path)
+                                Toggle(isOn: Binding(
+                                    get: { isOn },
+                                    set: { checked in
+                                        if checked {
+                                            if !selected.contains(c.path) { selected.append(c.path) }
+                                        } else {
+                                            selected.removeAll { $0 == c.path }
+                                        }
+                                    }
+                                )) {
+                                    HStack(spacing: 8) {
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(c.label).font(.callout.weight(.medium))
+                                            Text(c.path)
+                                                .font(.system(.caption2, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                                .help(c.path)
+                                        }
+                                        Spacer()
+                                        if let threads = c.threads {
+                                            Text("\(threads) " + plural(threads, "chat", "chats", "чат", "чата", "чатов"))
+                                                .font(.caption2)
+                                                .foregroundStyle(.tertiary)
+                                        } else {
+                                            Text(T("Folder", "Папка"))
+                                                .font(.caption2)
+                                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                                .background(Capsule().fill(Color.secondary.opacity(0.15)))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                                .toggleStyle(.checkbox)
+                            }
+                        }
+                        .padding(8)
+                    }
+                    .frame(maxHeight: 190)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.03)))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.08)))
+                }
+
+                if canAddCustom {
+                    HStack(spacing: 6) {
+                        TextField(T("Folder path (e.g. ~/code/app)", "Путь к папке (например, ~/code/app)"), text: $customPath)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { addTypedPath() }
+                        Button(T("Add", "Добавить")) { addTypedPath() }
+                            .disabled(customPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button {
+                            chooseFolders()
+                        } label: {
+                            Label(T("Choose…", "Выбрать…"), systemImage: "folder")
+                        }
+                    }
+                    if let pathError {
+                        Text(pathError).font(.caption).foregroundStyle(.red)
+                    }
+                }
+
+                if selected.isEmpty {
+                    Text(T("Select at least one project.", "Выберите хотя бы один проект."))
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            }
+
+            if !blockedByParent.isEmpty {
+                Text(T("Previously set projects blocked by parent (will be removed on save): ",
+                       "Ранее заданные проекты, заблокированные родителем (будут убраны при сохранении): ")
+                     + blockedByParent.joined(separator: ", "))
+                    .font(.caption2).foregroundStyle(.orange)
+            }
+
+            Text(projectRestrictionHint(ru: Lang.ru))
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+
+    private func addTypedPath() {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        guard let norm = normalizeInputProjectPath(customPath, home: home) else {
+            pathError = T("Enter an absolute folder path (starting with / or ~/).",
+                          "Укажите абсолютный путь к папке (начинается с / или ~/).")
+            return
+        }
+        pathError = nil
+        customPath = ""
+        onAddCustomPath(norm)
+    }
+
+    private func chooseFolders() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK {
+            pathError = nil
+            for url in panel.urls {
+                onAddCustomPath(url.standardizedFileURL.path)
+            }
+        }
+    }
+}
+
+struct AgentProjectsSheet: View {
+    @EnvironmentObject var store: Store
+    @Environment(\.dismiss) private var dismiss
+    var agent: AgentInfo
+
+    @State private var archiveProjects: [ArchiveProjectSpec] = []
+    @State private var loadingArchive = true
+    @State private var archiveUnavailable = false
+    @State private var restricted = false
+    @State private var selected: [String] = []
+    @State private var initialized = false
+    @State private var saving = false
+    @State private var error: String?
+
+    private var allSpecs: [AgentScopeSpec] { store.agents.map(\.scopeSpec) }
+    private var currentAgent: AgentInfo { store.agents.first(where: { $0.id == agent.id }) ?? agent }
+    private var editorState: ProjectEditorState {
+        buildProjectEditorState(for: currentAgent.scopeSpec, in: allSpecs, archiveProjects: archiveProjects)
+    }
+    private var canSave: Bool {
+        if saving || editorState.ancestorDenyAll { return false }
+        return restricted ? !selected.isEmpty : editorState.canClear
+    }
+
+    var body: some View {
+        let state = editorState
+        VStack(alignment: .leading, spacing: 12) {
+            Text(T("Projects for \(currentAgent.name)", "Проекты для \(currentAgent.name)"))
+                .font(.title3.bold())
+
+            ProjectPickerSection(
+                restricted: $restricted,
+                selected: $selected,
+                candidates: state.candidates,
+                canClear: state.canClear,
+                canAddCustom: state.canAddCustom,
+                restrictingAncestor: state.restrictingAncestor,
+                ancestorDenyAll: state.ancestorDenyAll,
+                blockedByParent: state.blockedByParent,
+                loadingArchive: loadingArchive,
+                archiveUnavailable: archiveUnavailable,
+                onAddCustomPath: { path in
+                    restricted = true
+                    if !selected.contains(path) { selected.append(path) }
+                }
+            )
+
+            if let error {
+                Text(error).foregroundStyle(.red).font(.caption)
+            }
+
+            HStack {
+                Spacer()
+                Button(T("Cancel", "Отмена")) { dismiss() }
+                    .disabled(saving)
+                Button(T("Save", "Сохранить")) { save() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canSave)
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+        .onAppear {
+            guard !initialized else { return }
+            initialized = true
+            let st = editorState
+            restricted = st.initialRestricted
+            selected = st.initialSelected
+        }
+        .task {
+            loadingArchive = true
+            defer { loadingArchive = false }
+            do {
+                let list: [ChatProject] = try await API.shared.call("GET", "/api/chats/projects")
+                archiveProjects = list.map { ArchiveProjectSpec(name: $0.name, path: $0.path, threads: $0.threads) }
+                archiveUnavailable = false
+            } catch {
+                archiveProjects = []
+                archiveUnavailable = true
+            }
+        }
+    }
+
+    private func save() {
+        saving = true
+        error = nil
+        let payload = restricted ? selected : []
+        Task {
+            defer { saving = false }
+            do {
+                _ = try await store.updateAgentProjects(currentAgent.id, payload)
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
 struct AddAgentSheet: View {
     @EnvironmentObject var store: Store
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var scopes = "*"
     @State private var days = 30.0
+    @State private var restrictProjects = false
+    @State private var selectedProjects: [String] = []
+    @State private var archiveProjects: [ArchiveProjectSpec] = []
+    @State private var loadingArchive = true
+    @State private var archiveUnavailable = false
     @State private var token: String?
     @State private var error: String?
+
+    private var candidates: [ProjectCandidate] {
+        let valid = validArchiveProjects(archiveProjects)
+        let labels = shortProjectLabels(for: valid.map(\.path))
+        return valid.map { arch in
+            ProjectCandidate(
+                path: arch.path,
+                label: arch.name.isEmpty ? (labels[arch.path] ?? arch.path) : arch.name,
+                threads: arch.threads,
+                fromArchive: true
+            )
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1007,24 +1343,60 @@ struct AddAgentSheet: View {
                 TextField(T("Name", "Имя"), text: $name)
                 TextField(T("Scopes: * or server, server:tool, comma-separated", "Права: * или сервер, сервер:инструмент через запятую"), text: $scopes)
                 Stepper(T("Valid for \(Int(days)) days", "Действует \(Int(days)) дн."), value: $days, in: 1...365)
+                Divider()
+                ProjectPickerSection(
+                    restricted: $restrictProjects,
+                    selected: $selectedProjects,
+                    candidates: candidates,
+                    canClear: true,
+                    canAddCustom: true,
+                    restrictingAncestor: nil,
+                    ancestorDenyAll: false,
+                    blockedByParent: [],
+                    loadingArchive: loadingArchive,
+                    archiveUnavailable: archiveUnavailable,
+                    onAddCustomPath: { path in
+                        restrictProjects = true
+                        if !selectedProjects.contains(path) { selectedProjects.append(path) }
+                    }
+                )
                 if let error { Text(error).foregroundStyle(.red).font(.caption) }
                 HStack {
                     Spacer()
                     Button(T("Cancel", "Отмена")) { dismiss() }
-                    Button(T("Create", "Создать")) { create() }.buttonStyle(.borderedProminent).disabled(name.isEmpty)
+                    Button(T("Create", "Создать")) { create() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(name.isEmpty || (restrictProjects && selectedProjects.isEmpty))
                 }
             }
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: 520)
+        .task {
+            loadingArchive = true
+            defer { loadingArchive = false }
+            do {
+                let list: [ChatProject] = try await API.shared.call("GET", "/api/chats/projects")
+                archiveProjects = list.map { ArchiveProjectSpec(name: $0.name, path: $0.path, threads: $0.threads) }
+                archiveUnavailable = false
+            } catch {
+                archiveProjects = []
+                archiveUnavailable = true
+            }
+        }
     }
 
     private func create() {
         let list = scopes.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        struct Body: Encodable { var name: String; var scopes: [String]; var ttlHours: Double }
+        struct Body: Encodable { var name: String; var scopes: [String]; var projects: [String]?; var ttlHours: Double }
+        let projectsPayload: [String]? = restrictProjects ? selectedProjects : nil
         Task {
             do {
-                let r: NewAgent = try await API.shared.call("POST", "/api/agents", body: Body(name: name, scopes: list, ttlHours: days * 24))
+                let r: NewAgent = try await API.shared.call(
+                    "POST",
+                    "/api/agents",
+                    body: Body(name: name, scopes: list, projects: projectsPayload, ttlHours: days * 24)
+                )
                 token = r.token
                 await store.refresh()
             } catch { self.error = error.localizedDescription }

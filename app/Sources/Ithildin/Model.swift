@@ -160,6 +160,19 @@ final class Store: ObservableObject {
         act { try await API.shared.send("PUT", "/api/agents/\(API.segment(id))/scopes", body: ["scopes": scopes]) }
     }
 
+    func updateAgentProjects(_ id: String, _ projects: [String]) async throws -> AgentInfo {
+        let updated: AgentInfo = try await API.shared.call(
+            "PUT",
+            "/api/agents/\(API.segment(id))/projects",
+            body: ["projects": projects]
+        )
+        if let i = agents.firstIndex(where: { $0.id == updated.id }) {
+            agents[i] = updated
+        }
+        await refresh()
+        return updated
+    }
+
     func decide(_ id: String, allow: Bool) {
         act { try await API.shared.send("POST", "/api/approvals/\(id)", body: ["allow": allow]) }
         pending.removeAll { $0.id == id }
