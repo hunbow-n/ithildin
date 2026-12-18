@@ -77,3 +77,114 @@ for ru in [false, true] {
     precondition(!ovMixed.warns && ovMixed.text.contains("all: 1") && ovMixed.text.contains("writes: 1") && ovMixed.text.contains("none: 1"), "mixed overview must show all effective counts")
     precondition(ovMixed.detail != nil && (ru ? ovMixed.detail!.contains("недоверен") : ovMixed.detail!.contains("untrusted")), "mixed overview with writes must warn about untrusted hints")
 }
+
+// MARK: - AgentScopes checks (issue #130)
+
+// 1. Proxy-only detection
+precondition(isProxyOnlyAgent(AgentScopeSpec(id: "1", name: "claude-proxy", scopes: ["proxy"], parent: nil)))
+precondition(isProxyOnlyAgent(AgentScopeSpec(id: "2", name: "ccp-work-proxy", scopes: ["proxy"], parent: nil)))
+precondition(!isProxyOnlyAgent(AgentScopeSpec(id: "3", name: "claude", scopes: ["*"], parent: nil)))
+precondition(!isProxyOnlyAgent(AgentScopeSpec(id: "4", name: "claude-proxy", scopes: ["proxy", "chats"], parent: nil)))
+
+// 2. Wildcard agent: server & tool toggles
+let wildOff = togglingServer(["*"], server: "gitlab", allow: false, knownTools: ["list", "create"])
+precondition(wildOff == ["*", "-gitlab"], "toggling server off on wildcard adds -server")
+let wildOffState = effectiveServerAccess(scopes: wildOff, server: "gitlab", toolNames: ["list", "create"])
+precondition(!wildOffState.isAllowed && wildOffState.isDeniedAtServerLevel && wildOffState.denyReason == .serverDeny("-gitlab"))
+let wildOffTool = effectiveToolAccess(scopes: wildOff, server: "gitlab", tool: "list")
+precondition(!wildOffTool.isAllowed && !wildOffTool.canToggle && wildOffTool.denyReason == .serverDeny("-gitlab"))
+precondition(togglingTool(wildOff, server: "gitlab", tool: "list", allow: true) == wildOff, "cannot enable tool while server is denied")
+// Other servers remain allowed
+precondition(effectiveServerAccess(scopes: wildOff, server: "sentry", toolNames: ["search"]).isAllowed)
+
+let wildOn = togglingServer(wildOff, server: "gitlab", allow: true, knownTools: ["list", "create"])
+precondition(wildOn == ["*"], "toggling server back on removes -server")
+
+// Per-tool deny on wildcard
+let toolOff = togglingTool(["*"], server: "gitlab", tool: "create", allow: false)
+precondition(toolOff == ["*", "-gitlab:create"])
+let partialSrv = effectiveServerAccess(scopes: toolOff, server: "gitlab", toolNames: ["list", "create"])
+precondition(partialSrv.isAllowed && partialSrv.isPartial && partialSrv.allowedCount == 1 && partialSrv.totalCount == 2)
+let deniedToolState = effectiveToolAccess(scopes: toolOff, server: "gitlab", tool: "create")
+precondition(!deniedToolState.isAllowed && deniedToolState.canToggle && deniedToolState.denyReason == .toolDeny("-gitlab:create"))
+let toolBackOn = togglingTool(toolOff, server: "gitlab", tool: "create", allow: true)
+precondition(toolBackOn == ["*"])
+
+// All tools individually denied -> turning server ON clears per-tool denies
+let allToolsOff = ["*", "-gitlab:list", "-gitlab:create"]
+let allToolsOffState = effectiveServerAccess(scopes: allToolsOff, server: "gitlab", toolNames: ["list", "create"])
+precondition(!allToolsOffState.isAllowed && !allToolsOffState.isDeniedAtServerLevel)
+precondition(togglingServer(allToolsOff, server: "gitlab", allow: true, knownTools: ["list", "create"]) == ["*"])
+
+// 3. Explicit allowlist agent (without "*")
+let explicitStateOff = effectiveServerAccess(scopes: ["chats"], server: "gitlab", toolNames: ["list", "create"])
+precondition(!explicitStateOff.isAllowed && explicitStateOff.denyReason == .notInScopes)
+let explicitAdded = togglingServer(["chats"], server: "gitlab", allow: true, knownTools: ["list", "create"])
+precondition(explicitAdded == ["chats", "gitlab"], "enabling missing server on explicit list adds server grant")
+let explicitRemoved = togglingServer(explicitAdded, server: "gitlab", allow: false, knownTools: ["list", "create"])
+precondition(explicitRemoved == ["chats"], "disabling server on explicit list removes it when other scopes remain")
+
+// Single-scope explicit allowlist must never become empty
+let singleOff = togglingServer(["gitlab"], server: "gitlab", allow: false, knownTools: ["list"])
+precondition(singleOff == ["-gitlab"], "disabling last explicit scope produces non-empty -server")
+let singleBackOn = togglingServer(singleOff, server: "gitlab", allow: true, knownTools: ["list"])
+precondition(singleBackOn == ["gitlab"], "re-enabling restores explicit server scope")
+
+// Tool toggle on explicit allowlist
+let explicitOneTool = togglingTool(["chats"], server: "gitlab", tool: "list", allow: true)
+precondition(explicitOneTool == ["chats", "gitlab:list"])
+let explicitPartial = effectiveServerAccess(scopes: explicitOneTool, server: "gitlab", toolNames: ["list", "create"])
+precondition(explicitPartial.isAllowed && explicitPartial.isPartial && explicitPartial.allowedCount == 1 && explicitPartial.totalCount == 2)
+precondition(togglingTool(explicitOneTool, server: "gitlab", tool: "list", allow: false) == ["chats"])
+precondition(togglingTool(["gitlab:list"], server: "gitlab", tool: "list", allow: false) == ["-gitlab:list"])
+
+// 4. Built-in explicitTools (ithil:issue_agent)
+let ithilTools = ["status", "remember", "issue_agent", "revoke_agent", "agent_approvals"]
+let ithilWild = effectiveServerAccess(scopes: ["*"], server: "ithil", toolNames: ithilTools)
+precondition(ithilWild.isAllowed && !ithilWild.isPartial && ithilWild.allowedCount == 2 && ithilWild.totalCount == 2)
+let issueToolState = effectiveToolAccess(scopes: ["*"], server: "ithil", tool: "issue_agent")
+precondition(!issueToolState.isAllowed && issueToolState.canToggle && issueToolState.denyReason == .explicitOnly("ithil:issue_agent"))
+let issueGranted = togglingTool(["*"], server: "ithil", tool: "issue_agent", allow: true)
+precondition(issueGranted == ["*", "ithil:issue_agent"])
+precondition(effectiveToolAccess(scopes: issueGranted, server: "ithil", tool: "issue_agent").isAllowed)
+precondition(togglingTool(issueGranted, server: "ithil", tool: "issue_agent", allow: false) == ["*"])
+
+// 5. Merged tools include offline scope-referenced tools
+let merged = mergedServerTools(server: "gitlab", toolNames: [], scopes: ["*", "-gitlab:create_issue", "gitlab:list_issues"])
+precondition(merged == ["create_issue", "list_issues"])
+
+// 6. Parent/child hierarchy, inherited denies & cycle safety
+let pAgent = AgentScopeSpec(id: "p1", name: "office", scopes: ["*", "-gitlab"], parent: nil)
+let cAgent = AgentScopeSpec(id: "c1", name: "office/worker", scopes: ["*", "-sentry:delete"], parent: "p1")
+let gcAgent = AgentScopeSpec(id: "g1", name: "office/worker/sub", scopes: ["*"], parent: "c1")
+let otherAgent = AgentScopeSpec(id: "o1", name: "claude", scopes: ["*"], parent: nil)
+let allAgents = [pAgent, cAgent, gcAgent, otherAgent]
+
+precondition(rootAgents(from: allAgents).map(\.id) == ["p1", "o1"])
+precondition(childAgents(of: "p1", in: allAgents).map(\.id) == ["c1", "g1"])
+let gcDenies = inheritedDenies(for: gcAgent, in: allAgents)
+precondition(gcDenies == [
+    InheritedDeny(scope: "-sentry:delete", source: "office/worker"),
+    InheritedDeny(scope: "-gitlab", source: "office"),
+])
+// Cycle safety
+let cycA = AgentScopeSpec(id: "a", name: "a", scopes: ["*", "-x"], parent: "b")
+let cycB = AgentScopeSpec(id: "b", name: "b", scopes: ["*", "-y"], parent: "a")
+precondition(childAgents(of: "a", in: [cycA, cycB]).map(\.id) == ["b"])
+precondition(inheritedDenies(for: cycA, in: [cycA, cycB]) == [InheritedDeny(scope: "-y", source: "b")])
+
+// 7. Bilingual labels & accessibility strings
+for ru in [false, true] {
+    let hint = accessHintText(ru: ru)
+    precondition(!hint.isEmpty && hint.contains("claude"))
+    let srvLbl = serverToggleAccessibilityLabel(agent: "claude", server: "gitlab", ru: ru)
+    precondition(srvLbl.contains("claude") && srvLbl.contains("gitlab"))
+    let toolLbl = toolToggleAccessibilityLabel(agent: "claude", server: "gitlab", tool: "create_issue", ru: ru)
+    precondition(toolLbl.contains("claude") && toolLbl.contains("gitlab") && toolLbl.contains("create_issue"))
+    let gcSummary = agentEffectiveScopesSummary(gcAgent, in: allAgents, ru: ru)
+    precondition(gcSummary.contains("office") && gcSummary.contains("-gitlab") && gcSummary.contains("-sentry:delete"))
+    let srvCap = serverAccessCaption(wildOffState, ru: ru)
+    precondition(srvCap.contains("-gitlab"))
+    let toolCap = toolAccessCaption(wildOffTool, ru: ru)
+    precondition(toolCap != nil && toolCap!.contains("-gitlab"))
+}
