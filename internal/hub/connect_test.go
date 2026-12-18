@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,7 +108,7 @@ func TestStdioServerConnectsAndAnswers(t *testing.T) {
 // connection, and on the DELETE that closes the session, must not hold
 // connect past its deadline.
 func TestConnectReturnsWhenServerGoesSilent(t *testing.T) {
-	for _, step := range []string{"notifications/initialized", "GET", "tools/list"} {
+	for _, step := range []string{"notifications/initialized", "tools/list"} {
 		t.Run(step, func(t *testing.T) {
 			srv := mcp.NewServer(&mcp.Implementation{Name: "silent", Version: "1"}, nil)
 			h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil)
@@ -140,5 +141,82 @@ func TestConnectReturnsWhenServerGoesSilent(t *testing.T) {
 				t.Fatal("connect hung past its deadline")
 			}
 		})
+	}
+}
+
+// An HTTP MCP server that answers POST (initialize, notifications/initialized,
+// tools/list, tools/call) but holds GET without flushing response headers must
+// still connect cleanly and reach "ready".
+func TestHTTPServerConnectsWhenGETHoldsHeaders(t *testing.T) {
+	srv := mcp.NewServer(&mcp.Implementation{Name: "hold-get", Version: "1"}, nil)
+	mcp.AddTool(srv, &mcp.Tool{Name: "echo"}, func(_ context.Context, _ *mcp.CallToolRequest, in struct {
+		Text string `json:"text"`
+	}) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: in.Text}}}, nil, nil
+	})
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil)
+
+	block := make(chan struct{})
+	var getSeen atomic.Bool
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			getSeen.Store(true)
+			<-block
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
+	// Cleanup runs LIFO: hub closes first (sending DELETE while up is live),
+	// then block unblocks any hanging GET, then up closes.
+	t.Cleanup(up.Close)
+	t.Cleanup(func() { close(block) })
+
+	hb := newTestHub(t)
+	if err := hb.Store.Update(func(st *vault.State) error {
+		st.Servers = append(st.Servers, vault.Server{
+			Name:    "hold-get",
+			Kind:    "http",
+			URL:     up.URL,
+			Enabled: true,
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	hb.Sync(ctx)
+
+	var got *Upstream
+	for _, u := range hb.Status() {
+		if u.Name == "hold-get" {
+			u := u
+			got = &u
+			break
+		}
+	}
+	if got == nil {
+		t.Fatal("server hold-get missing from status")
+	}
+	if got.State != "ready" {
+		t.Fatalf("state = %q (error: %q), want ready", got.State, got.Error)
+	}
+	if got.Tools != 1 || len(got.ToolNames) != 1 || got.ToolNames[0] != "echo" {
+		t.Fatalf("tools = %d %v, want [echo]", got.Tools, got.ToolNames)
+	}
+	if getSeen.Load() {
+		t.Fatal("unexpected standalone SSE GET request was sent")
+	}
+
+	hb.mu.RLock()
+	sess := hb.ups["hold-get"].session
+	hb.mu.RUnlock()
+	res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"text": "hi"}})
+	if err != nil {
+		t.Fatalf("CallTool: %v", err)
+	}
+	if res.IsError || len(res.Content) != 1 || res.Content[0].(*mcp.TextContent).Text != "hi" {
+		t.Fatalf("result = %+v", res)
 	}
 }
