@@ -25,15 +25,21 @@ type Entry struct {
 // that was restored in an answer is masked again when the answer comes
 // back as history, even if no detector would find it in the new context.
 type Table struct {
-	mu      sync.RWMutex
-	byKey   map[string]*Entry
-	byToken map[string]*Entry
-	count   map[Type]int
-	gen     uint64
+	mu        sync.RWMutex
+	byKey     map[string]*Entry
+	byToken   map[string]*Entry
+	count     map[Type]int
+	gen       uint64
+	secretGen uint64
+	otherGen  uint64
 
-	acMu    sync.Mutex
-	acGen   uint64
-	acBuilt *knownSet
+	secretMu    sync.Mutex
+	secretACGen uint64
+	secretBuilt *secretIndex
+
+	otherMu    sync.Mutex
+	otherACGen uint64
+	otherBuilt *otherIndex
 
 	// OnChange is called after a new value is added, outside the lock.
 	OnChange func()
@@ -42,6 +48,10 @@ type Table struct {
 // minKnownLen is the shortest value (in runes) matched by exact search;
 // shorter values would mask common words.
 const minKnownLen = 5
+
+// maxKnownPatternLen caps the byte length of values compiled into the
+// Aho-Corasick DFAs, so a large fallback span cannot bloat DFA memory.
+const maxKnownPatternLen = 8 << 10
 
 func NewTable() *Table {
 	return &Table{byKey: map[string]*Entry{}, byToken: map[string]*Entry{}, count: map[Type]int{}}
@@ -59,15 +69,22 @@ func (t *Table) Token(typ Type, value string) string {
 		return e.Token
 	}
 	t.mu.Lock()
+	added := false
 	if e = t.byKey[k]; e == nil {
 		t.count[typ]++
 		e = &Entry{Token: "{{" + string(typ) + "_" + strconv.Itoa(t.count[typ]) + "}}", Type: typ, Value: value}
 		t.byKey[k] = e
 		t.byToken[e.Token] = e
 		t.gen++
+		if typ == Secret {
+			t.secretGen++
+		} else {
+			t.otherGen++
+		}
+		added = true
 	}
 	t.mu.Unlock()
-	if t.OnChange != nil {
+	if added && t.OnChange != nil {
 		t.OnChange()
 	}
 	return e.Token
@@ -94,93 +111,162 @@ func (t *Table) Len() int {
 	return len(t.byToken)
 }
 
-// knownSet holds automata over the values a table knows, rebuilt lazily
-// when the table changes. Secrets get an automaton of their own, so a
-// longer known value of another type never hides a secret inside it.
-type knownSet struct {
-	secrets *ac.AhoCorasick
-	// secretsOverlap finds every occurrence of a secret, overlapping ones
-	// included, to check masked output.
-	secretsOverlap *ac.AhoCorasick
-	secretValues   []*Entry
-	others         *ac.AhoCorasick
-	// otherValues[i] lists every non-secret entry with pattern i's value.
-	otherValues [][]*Entry
-	secretSet   map[string]bool
+// secretIndex holds the overlapping automaton and exact-value set for
+// Secret entries, rebuilt lazily when secretGen changes.
+type secretIndex struct {
+	ac  *ac.AhoCorasick
+	set map[string]bool
 }
 
-// known returns the automata over all known values of at least
-// minKnownLen runes. Pattern order is deterministic across map iterations
-// and reloads.
-func (t *Table) known() *knownSet {
-	gen := t.Generation()
-	t.acMu.Lock()
-	defer t.acMu.Unlock()
-	if t.acBuilt != nil && t.acGen == gen {
-		return t.acBuilt
+// otherIndex holds the automaton over non-secret entries, rebuilt lazily
+// when otherGen changes.
+type otherIndex struct {
+	ac *ac.AhoCorasick
+	// values[i] lists every non-secret entry with pattern i's value,
+	// sorted by Token for deterministic selection.
+	values [][]*Entry
+}
+
+// secrets returns the automaton and set over all registered Secret values.
+// Pattern order is deterministic across map iterations and reloads.
+func (t *Table) secrets() *secretIndex {
+	t.mu.RLock()
+	gen := t.secretGen
+	t.mu.RUnlock()
+
+	t.secretMu.Lock()
+	defer t.secretMu.Unlock()
+	if t.secretBuilt != nil && t.secretACGen == gen {
+		return t.secretBuilt
 	}
 	t.mu.RLock()
-	ks := &knownSet{secretSet: map[string]bool{}}
+	gen = t.secretGen
+	if t.secretBuilt != nil && t.secretACGen == gen {
+		t.mu.RUnlock()
+		return t.secretBuilt
+	}
+	set := map[string]bool{}
+	var pats []string
+	for _, e := range t.byToken {
+		if e.Type != Secret || set[e.Value] {
+			continue
+		}
+		set[e.Value] = true
+		if len(e.Value) <= maxKnownPatternLen && utf8.RuneCountInString(e.Value) >= minKnownLen {
+			pats = append(pats, e.Value)
+		}
+	}
+	t.mu.RUnlock()
+
+	idx := &secretIndex{set: set}
+	if len(pats) > 0 {
+		sort.Strings(pats)
+		b := ac.NewAhoCorasickBuilder(ac.Opts{MatchKind: ac.StandardMatch, DFA: true})
+		a := b.Build(pats)
+		idx.ac = &a
+	}
+	t.secretBuilt, t.secretACGen = idx, gen
+	return idx
+}
+
+// others returns the automaton over non-secret known values of at least
+// minKnownLen runes. Pattern order is deterministic across map iterations
+// and reloads.
+func (t *Table) others() *otherIndex {
+	t.mu.RLock()
+	gen := t.otherGen
+	t.mu.RUnlock()
+
+	t.otherMu.Lock()
+	defer t.otherMu.Unlock()
+	if t.otherBuilt != nil && t.otherACGen == gen {
+		return t.otherBuilt
+	}
+	t.mu.RLock()
+	gen = t.otherGen
+	if t.otherBuilt != nil && t.otherACGen == gen {
+		t.mu.RUnlock()
+		return t.otherBuilt
+	}
 	byValue := map[string][]*Entry{}
 	for _, e := range t.byToken {
 		if e.Type == Secret {
-			ks.secretSet[e.Value] = true
-			if utf8.RuneCountInString(e.Value) >= minKnownLen {
-				ks.secretValues = append(ks.secretValues, e)
-			}
 			continue
 		}
-		if utf8.RuneCountInString(e.Value) >= minKnownLen {
+		if len(e.Value) <= maxKnownPatternLen && utf8.RuneCountInString(e.Value) >= minKnownLen {
 			byValue[e.Value] = append(byValue[e.Value], e)
 		}
 	}
 	t.mu.RUnlock()
 
-	sort.Slice(ks.secretValues, func(i, j int) bool { return ks.secretValues[i].Value < ks.secretValues[j].Value })
-	if len(ks.secretValues) > 0 {
-		pats := make([]string, len(ks.secretValues))
-		for i, e := range ks.secretValues {
-			pats[i] = e.Value
-		}
-		b := ac.NewAhoCorasickBuilder(ac.Opts{MatchKind: ac.LeftMostLongestMatch, DFA: true})
-		a := b.Build(pats)
-		ks.secrets = &a
-		// Standard match kind for overlapping search over masked output.
-		ob := ac.NewAhoCorasickBuilder(ac.Opts{MatchKind: ac.StandardMatch, DFA: true})
-		o := ob.Build(pats)
-		ks.secretsOverlap = &o
-	}
-	pats := make([]string, 0, len(byValue))
-	for v := range byValue {
-		if !ks.secretSet[v] { // the secret entry already covers this value
+	idx := &otherIndex{}
+	if len(byValue) > 0 {
+		pats := make([]string, 0, len(byValue))
+		for v := range byValue {
 			pats = append(pats, v)
 		}
-	}
-	sort.Strings(pats)
-	if len(pats) > 0 {
-		ks.otherValues = make([][]*Entry, len(pats))
+		sort.Strings(pats)
+		idx.values = make([][]*Entry, len(pats))
 		for i, v := range pats {
 			g := byValue[v]
 			sort.Slice(g, func(a, b int) bool { return g[a].Token < g[b].Token })
-			ks.otherValues[i] = g
+			idx.values[i] = g
 		}
 		b := ac.NewAhoCorasickBuilder(ac.Opts{MatchKind: ac.LeftMostLongestMatch, DFA: true})
 		a := b.Build(pats)
-		ks.others = &a
+		idx.ac = &a
 	}
-	t.acBuilt, t.acGen = ks, gen
-	return ks
+	t.otherBuilt, t.otherACGen = idx, gen
+	return idx
+}
+
+// previewTokens predicts the placeholders that Token would return for each
+// span without mutating the table. It returns the predicted tokens per span
+// and the set of newly-predicted placeholder strings.
+func (t *Table) previewTokens(text string, spans []Span) ([]string, map[string]bool) {
+	tokens := make([]string, len(spans))
+	staged := map[string]string{}
+	var predicted map[string]bool
+	var counts map[Type]int
+
+	t.mu.RLock()
+	for i, s := range spans {
+		val := text[s.Start:s.End]
+		k := key(s.Type, val)
+		if e := t.byKey[k]; e != nil {
+			tokens[i] = e.Token
+			continue
+		}
+		if tok, ok := staged[k]; ok {
+			tokens[i] = tok
+			continue
+		}
+		if counts == nil {
+			counts = make(map[Type]int, len(t.count)+1)
+			for typ, n := range t.count {
+				counts[typ] = n
+			}
+			predicted = map[string]bool{}
+		}
+		counts[s.Type]++
+		tok := "{{" + string(s.Type) + "_" + strconv.Itoa(counts[s.Type]) + "}}"
+		staged[k] = tok
+		predicted[tok] = true
+		tokens[i] = tok
+	}
+	t.mu.RUnlock()
+	return tokens, predicted
 }
 
 // holdsSecret reports whether value is a known secret or contains one.
 // Restoring such a value would reveal the secret even when its placeholder
 // is of another type, as one issued before the secret was registered.
 func (t *Table) holdsSecret(value string) bool {
-	ks := t.known()
-	if ks.secretSet[value] {
+	idx := t.secrets()
+	if idx.set[value] {
 		return true
 	}
-	return ks.secrets != nil && len(ks.secrets.FindAll(value)) > 0
+	return idx.ac != nil && idx.ac.IterOverlapping(value).Next() != nil
 }
 
 // MarshalJSON exports all entries, for encrypted persistence.
@@ -218,5 +304,7 @@ func (t *Table) UnmarshalJSON(b []byte) error {
 		t.byToken[e.Token] = e
 	}
 	t.gen++
+	t.secretGen++
+	t.otherGen++
 	return nil
 }

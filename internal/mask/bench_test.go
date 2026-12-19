@@ -74,3 +74,17 @@ func BenchmarkMaskManyPlaceholders(b *testing.B) {
 		m.Mask(text + fmt.Sprint(i)) // defeat the cache
 	}
 }
+
+// BenchmarkMaskNewEmailWithSecrets measures masking a fresh non-secret value
+// when the table already holds many secrets: adding the email must not rebuild
+// the secret automaton.
+func BenchmarkMaskNewEmailWithSecrets(b *testing.B) {
+	m := New(NewTable(), Options{})
+	for i := 0; i < 500; i++ {
+		m.Register(Secret, fmt.Sprintf("vault-secret-%05d", i))
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		m.Mask(fmt.Sprintf("contact user%06d@corp-mail.test please", i))
+	}
+}

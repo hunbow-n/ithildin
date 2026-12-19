@@ -250,8 +250,8 @@ func TestSecretChainAcrossPlaceholdersIsBounded(t *testing.T) {
 	if d := time.Since(start); d > 200*time.Millisecond {
 		t.Fatalf("Mask took %v on %d bytes", d, len(text))
 	}
-	if added := m.Table().Len() - before; added > 2*(maxExposedRounds+2) {
-		t.Fatalf("Mask added %d entries on %d bytes", added, len(text))
+	if added := m.Table().Len() - before; added != 1 {
+		t.Fatalf("Mask added %d entries on %d bytes, want 1 (no intermediate pollution)", added, len(text))
 	}
 	for _, sec := range []string{"}}xxx", "startKey"} {
 		if openIn(m.Table(), masked, sec) {
@@ -260,5 +260,58 @@ func TestSecretChainAcrossPlaceholdersIsBounded(t *testing.T) {
 	}
 	if back := New(m.Table(), Options{DemaskSecrets: true}).Unmask(masked); back != text {
 		t.Fatalf("round trip: %q -> %q", masked, back)
+	}
+}
+
+// A secret wholly inside an issued placeholder must not hide an overlapping
+// second secret that crosses that placeholder's edge.
+func TestSecretOverlappingAnotherSecretInsideIssuedPlaceholder(t *testing.T) {
+	m := New(NewTable(), Options{})
+	tok := m.Register(Person, "Анна Смирнова")
+	m.Register(Secret, "PERSON_1}}")
+	m.Register(Secret, "1}}secret")
+
+	text := tok + "secret"
+	masked, _ := m.Mask(text)
+	if openIn(m.Table(), masked, "1}}secret") {
+		t.Fatalf("secret left open: %q -> %q", text, masked)
+	}
+	if back := m.Unmask(masked); openIn(m.Table(), back, "1}}secret") {
+		t.Fatalf("secret restored with DemaskSecrets=false: %q -> %q -> %q", text, masked, back)
+	}
+	if back := New(m.Table(), Options{DemaskSecrets: true}).Unmask(masked); back != text {
+		t.Fatalf("round trip: %q -> %q -> %q", text, masked, back)
+	}
+}
+
+// A secret discovered by context must also mask bare repeats of the same value
+// in the same Mask call without adding extra table entries.
+func TestContextDetectedSecretMasksAllOccurrencesInOnePass(t *testing.T) {
+	const sec = "fAkE-sEcReT-7x9Q2w"
+	m := New(NewTable(), Options{})
+	text := `password = "` + sec + `" and ` + sec
+	masked, _ := m.Mask(text)
+	if strings.Contains(masked, sec) {
+		t.Fatalf("second occurrence left open: %q", masked)
+	}
+	if m.Table().Len() != 1 {
+		t.Fatalf("Table.Len() = %d, want 1", m.Table().Len())
+	}
+	if back := New(m.Table(), Options{DemaskSecrets: true}).Unmask(masked); back != text {
+		t.Fatalf("round trip: %q -> %q", masked, back)
+	}
+}
+
+// Adding a non-secret value must not invalidate the compiled secret index.
+func TestNewNonSecretDoesNotRebuildSecretIndex(t *testing.T) {
+	tb := NewTable()
+	m := New(tb, Options{})
+	m.Register(Secret, "vault-secret-value")
+	before := tb.secrets()
+
+	m.Mask("write to plain.user@corp-mail.test")
+	after := tb.secrets()
+	if before != after {
+		t.Fatal("secret index was rebuilt after adding a non-secret entry")
 	}
 }

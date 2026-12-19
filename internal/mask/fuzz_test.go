@@ -191,26 +191,32 @@ func FuzzStreamUnmasker(f *testing.F) {
 		}
 		defer watchdog("FuzzStreamUnmasker")()
 
-		m := New(NewTable(), Options{DemaskSecrets: true})
+		tb := NewTable()
+		m := New(tb, Options{DemaskSecrets: true})
 		m.Register(Person, `Иван "Ваня" Петров`)
 		m.Register(Phone, "+7 900 000-00-01")
 		m.Register(Email, "anna.smirnova@example.com")
-		m.Register(Secret, "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8")
+		m.Register(Email, "box-topsecretvalue"+"@"+"corp-mail.test")
+		m.Register(Secret, "topsecretvalue")
+		m.Register(Secret, "ghp"+"_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8")
+		mKeep := New(tb, Options{DemaskSecrets: false})
 
-		checkStream := func(full string) {
-			want := m.Unmask(full)
+		checkStream := func(mk *Masker, full string) {
+			want := mk.Unmask(full)
 			if jsonEscape {
-				want = m.UnmaskJSON(full)
+				want = mk.UnmaskJSON(full)
 			}
-			got := runStreamChunks(t, m, full, splits, jsonEscape)
+			got := runStreamChunks(t, mk, full, splits, jsonEscape)
 			if got != want {
-				t.Fatalf("stream mismatch (json=%v):\n full %q\n got  %q\n want %q", jsonEscape, full, got, want)
+				t.Fatalf("stream mismatch (demaskSecrets=%v json=%v):\n full %q\n got  %q\n want %q", mk.Options().DemaskSecrets, jsonEscape, full, got, want)
 			}
 		}
 
-		checkStream(text)
+		checkStream(m, text)
+		checkStream(mKeep, text)
 		if masked, _ := m.Mask(text); masked != text {
-			checkStream(masked)
+			checkStream(m, masked)
+			checkStream(mKeep, masked)
 		}
 
 	})

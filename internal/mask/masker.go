@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // Options select what is masked and what may be restored.
@@ -88,39 +89,46 @@ func (m *Masker) Mask(text string) (string, Stats) {
 	}
 	m.cacheMu.Unlock()
 
-	spans := m.spans(text)
+	spans, secIdx := m.spans(text)
 	if len(spans) == 0 {
-		m.store(h, m.table.Generation(), text, nil)
+		m.store(h, gen, text, nil)
 		return text, Stats{}
 	}
-	// A placeholder next to plain text can spell a secret with it, such as
-	// the tail of one placeholder and the digits after it. Mask the source
-	// behind such an occurrence as a secret and build the output again,
-	// until no secret shows outside the placeholders we issued. Each new
-	// placeholder can spell the next secret with the text after it, so after
-	// a few rounds the secret runs to the end of the text, and then over the
-	// whole text: one placeholder leaves no edge to spell a secret across.
-	// That bounds the rounds and the entries one call adds to the table.
 	var out string
 	var found map[Type]int
-	for round := 0; ; round++ {
+	if secIdx == nil || secIdx.ac == nil {
+		out, _, found = m.build(text, spans)
+	} else {
+		// A placeholder next to plain text can spell a secret with it, such as
+		// the tail of one placeholder and the digits after it. Preview without
+		// mutating the table so intermediate rounds do not pollute it; after a
+		// few rounds the secret runs to the end of the text, and then over the
+		// whole text: one placeholder leaves no edge to spell a secret across.
+		var previewOut string
+		for round := 0; ; round++ {
+			tokens, predicted := m.table.previewTokens(text, spans)
+			var segs []segment
+			previewOut, segs, _ = buildWithTokens(text, spans, tokens)
+			extra := m.exposed(previewOut, segs, secIdx, predicted)
+			if len(extra) == 0 {
+				break
+			}
+			spans = applyExposed(text, spans, extra, round)
+		}
 		var segs []segment
 		out, segs, found = m.build(text, spans)
-		extra := m.exposed(out, segs)
-		if len(extra) == 0 {
-			break
-		}
-		switch {
-		case round == maxExposedRounds:
-			start := len(text)
-			for _, e := range extra {
-				start = min(start, e.Start)
+		// If a concurrent Token call shifted a predicted placeholder number,
+		// re-verify the committed output so no edge secret escapes.
+		if out != previewOut {
+			for round := 0; ; round++ {
+				extra := m.exposed(out, segs, m.table.secrets(), nil)
+				if len(extra) == 0 {
+					break
+				}
+				spans = applyExposed(text, spans, extra, round)
+				out, segs, found = m.build(text, spans)
 			}
-			extra = []Span{{Start: start, End: len(text), Type: Secret, Priority: 11}}
-		case round > maxExposedRounds:
-			extra = []Span{{Start: 0, End: len(text), Type: Secret, Priority: 11}}
 		}
-		spans = withSecrets(spans, extra)
 	}
 	// Store under the generation after our own additions: re-masking the
 	// same text later gives the same bytes.
@@ -132,21 +140,43 @@ func (m *Masker) Mask(text string) (string, Stats) {
 // placeholder edges one by one before it masks the rest of the text.
 const maxExposedRounds = 3
 
+func applyExposed(text string, spans, extra []Span, round int) []Span {
+	switch {
+	case round == maxExposedRounds:
+		start := len(text)
+		for _, e := range extra {
+			start = min(start, e.Start)
+		}
+		extra = []Span{{Start: start, End: len(text), Type: Secret, Priority: 11}}
+	case round > maxExposedRounds:
+		extra = []Span{{Start: 0, End: len(text), Type: Secret, Priority: 11}}
+	}
+	return withSecrets(spans, extra)
+}
+
 // segment maps a placeholder in masked output to the source text it
 // replaced.
 type segment struct{ outStart, outEnd, srcStart, srcEnd int }
 
-// build replaces spans in text with placeholders.
+// build replaces spans in text with placeholders committed to the table.
 func (m *Masker) build(text string, spans []Span) (string, []segment, map[Type]int) {
+	tokens := make([]string, len(spans))
+	for i, s := range spans {
+		tokens[i] = m.table.Token(s.Type, text[s.Start:s.End])
+	}
+	return buildWithTokens(text, spans, tokens)
+}
+
+func buildWithTokens(text string, spans []Span, tokens []string) (string, []segment, map[Type]int) {
 	var b strings.Builder
 	b.Grow(len(text))
 	found := map[Type]int{}
 	segs := make([]segment, 0, len(spans))
 	last := 0
-	for _, s := range spans {
+	for i, s := range spans {
 		b.WriteString(text[last:s.Start])
 		start := b.Len()
-		b.WriteString(m.table.Token(s.Type, text[s.Start:s.End]))
+		b.WriteString(tokens[i])
 		segs = append(segs, segment{start, b.Len(), s.Start, s.End})
 		found[s.Type]++
 		last = s.End
@@ -158,19 +188,9 @@ func (m *Masker) build(text string, spans []Span) (string, []segment, map[Type]i
 // exposed returns source spans behind secrets that show in masked output
 // outside a placeholder the table issued, such as one spelled by the tail
 // of a placeholder and the text after it.
-func (m *Masker) exposed(out string, segs []segment) []Span {
-	if !m.enabled(Secret) {
+func (m *Masker) exposed(out string, segs []segment, secIdx *secretIndex, predicted map[string]bool) []Span {
+	if !m.enabled(Secret) || secIdx == nil || secIdx.ac == nil {
 		return nil
-	}
-	ks := m.table.known()
-	if ks.secretsOverlap == nil {
-		return nil
-	}
-	var issued []Span
-	for _, loc := range tokenRe.FindAllStringIndex(out, -1) {
-		if _, ok := m.table.Lookup(out[loc[0]:loc[1]]); ok {
-			issued = append(issued, Span{Start: loc[0], End: loc[1]})
-		}
 	}
 	// src maps a byte offset in out to the source range it stands for.
 	src := func(p int) (int, int) {
@@ -184,9 +204,24 @@ func (m *Masker) exposed(out string, segs []segment) []Span {
 		}
 		return p - delta, p - delta + 1
 	}
+	var issued []Span
+	issuedReady := false
 	var extra []Span
-	it := ks.secretsOverlap.IterOverlapping(out)
+	it := secIdx.ac.IterOverlapping(out)
 	for mt := it.Next(); mt != nil; mt = it.Next() {
+		if !issuedReady {
+			issuedReady = true
+			for _, loc := range tokenRe.FindAllStringIndex(out, -1) {
+				tok := out[loc[0]:loc[1]]
+				if predicted[tok] {
+					issued = append(issued, Span{Start: loc[0], End: loc[1]})
+					continue
+				}
+				if _, ok := m.table.Lookup(tok); ok {
+					issued = append(issued, Span{Start: loc[0], End: loc[1]})
+				}
+			}
+		}
 		s := Span{Start: mt.Start(), End: mt.End()}
 		if within(s, issued) {
 			continue
@@ -223,7 +258,7 @@ func withSecrets(spans, extra []Span) []Span {
 // mergeSecrets sorts secret spans and merges those that overlap.
 func mergeSecrets(secrets []Span) []Span {
 	sortSpans(secrets)
-	merged := secrets[:0:0]
+	merged := secrets[:0]
 	for _, s := range secrets {
 		if n := len(merged); n > 0 && s.Start < merged[n-1].End {
 			if s.End > merged[n-1].End {
@@ -259,21 +294,51 @@ func (m *Masker) store(h [32]byte, gen uint64, masked string, found map[Type]int
 // secret spans merge into one. A secret gives way only to a placeholder the
 // table issued that holds it whole: text that only looks like a placeholder,
 // or a placeholder the secret runs past, never keeps a secret open.
-func (m *Masker) spans(text string) []Span {
+func (m *Masker) spans(text string) ([]Span, *secretIndex) {
 	var all []Span
 	sc := newScan(text)
 	for _, d := range m.detectors {
 		all = d.Detect(sc, all)
 	}
-	ks := m.table.known()
-	if ks.secrets != nil && m.enabled(Secret) {
-		for _, mt := range ks.secrets.FindAll(text) {
-			all = append(all, Span{Start: mt.Start(), End: mt.End(), Type: Secret, Priority: 11})
+	var secIdx *secretIndex
+	if m.enabled(Secret) {
+		secIdx = m.table.secrets()
+		// A context-detected secret not yet in the table must also mask
+		// later bare occurrences of the same value in this text.
+		var seenNew map[string]bool
+		for i, n := 0, len(all); i < n; i++ {
+			s := all[i]
+			if s.Type != Secret {
+				continue
+			}
+			val := text[s.Start:s.End]
+			if secIdx.set[val] || seenNew[val] || utf8.RuneCountInString(val) < minKnownLen {
+				continue
+			}
+			if seenNew == nil {
+				seenNew = map[string]bool{}
+			}
+			seenNew[val] = true
+			for off := 0; off+len(val) <= len(text); {
+				idx := strings.Index(text[off:], val)
+				if idx < 0 {
+					break
+				}
+				pos := off + idx
+				all = append(all, Span{Start: pos, End: pos + len(val), Type: Secret, Priority: 11})
+				off = pos + 1
+			}
+		}
+		if secIdx.ac != nil {
+			it := secIdx.ac.IterOverlapping(text)
+			for mt := it.Next(); mt != nil; mt = it.Next() {
+				all = append(all, Span{Start: mt.Start(), End: mt.End(), Type: Secret, Priority: 11})
+			}
 		}
 	}
-	if ks.others != nil {
-		for _, mt := range ks.others.FindAll(text) {
-			for _, e := range ks.otherValues[mt.Pattern()] {
+	if othIdx := m.table.others(); othIdx.ac != nil {
+		for _, mt := range othIdx.ac.FindAll(text) {
+			for _, e := range othIdx.values[mt.Pattern()] {
 				if m.enabled(e.Type) {
 					all = append(all, Span{Start: mt.Start(), End: mt.End(), Type: e.Type, Priority: 11})
 					break
@@ -282,7 +347,7 @@ func (m *Masker) spans(text string) []Span {
 		}
 	}
 	if len(all) == 0 {
-		return nil
+		return nil, secIdx
 	}
 	// Both lists are sorted and free of overlaps, as FindAllStringIndex
 	// returns them.
@@ -309,14 +374,14 @@ func (m *Masker) spans(text string) []Span {
 	merged := mergeSecrets(secrets)
 	// Other types give way to every secret and placeholder they touch:
 	// a span cut through a placeholder would break it on the next pass.
-	others := rest[:0:0]
+	others := rest[:0]
 	for _, s := range rest {
 		if !overlaps(s, merged) && !overlaps(s, placeholders) {
 			others = append(others, s)
 		}
 	}
 	sortSpans(others)
-	out := others[:0:0]
+	out := others[:0]
 	end := -1
 	for _, s := range others {
 		if s.Start < end {
@@ -334,7 +399,7 @@ func (m *Masker) spans(text string) []Span {
 	}
 	res := append(merged, out...)
 	sortSpans(res)
-	return res
+	return res, secIdx
 }
 
 // overlapAt returns the index of the first span in sorted, non-overlapping
