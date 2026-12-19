@@ -52,8 +52,9 @@ Secret values are read from stdin or a hidden prompt, never from argv.
 
 Approve calls and answer your agents from Telegram while you are away from the Mac.
 
-1. Create a bot with [@BotFather](https://t.me/BotFather), add it to a group with you (or write to it directly), and store its token: `ithil secret set telegram/bot`.
-2. Turn the chat on with its ID and your Telegram user ID (a group ID is negative): `ithil telegram setup CHAT_ID OWNER_ID`. `--no-approvals` keeps approvals in the app only; `ithil telegram status` and `ithil telegram off` show and turn it off.
+1. Create a bot with [@BotFather](https://t.me/BotFather) and add it to a group with you (or write to it directly).
+2. In the app, open **Settings → Telegram control chat**, save the bot token (`telegram/bot`), send `/start` to the bot, click **Detect chat** to pick your chat and user ID, choose whether approvals go to Telegram, and click **Save** (or **Turn off** to disable it).
+3. Or from the CLI: store the token with `ithil secret set telegram/bot` and run `ithil telegram setup CHAT_ID OWNER_ID` (a group ID is negative; `--no-approvals` keeps approvals in the app only; `ithil telegram status` and `ithil telegram off` show and turn it off).
 
 Then:
 - a call that waits for approval appears in the chat with **Allow** and **Deny** buttons; the first decision wins, in the chat, the app or the CLI, and the message shows the outcome;

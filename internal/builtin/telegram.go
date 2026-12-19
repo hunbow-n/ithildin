@@ -165,6 +165,17 @@ func (t *Telegram) redactError(err error) string {
 	return msg
 }
 
+func safeRequestError(err error, token string) string {
+	if err == nil {
+		return ""
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		err = ue.Err
+	}
+	return redactToken(err.Error(), token)
+}
+
 // call is api with its own timeout, for long polling.
 func (t *Telegram) call(ctx context.Context, method string, params url.Values, timeout time.Duration) (json.RawMessage, error) {
 	token, name, base, err := t.resolveBot()
@@ -183,7 +194,10 @@ func (t *Telegram) call(ctx context.Context, method string, params url.Values, t
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := c.Do(req)
 	if err != nil {
-		// The URL holds the token: never return the raw error.
+		// Strip the URL (which holds the token) and keep only the underlying transport reason.
+		if reason := safeRequestError(err, token); reason != "" {
+			return nil, fmt.Errorf("telegram %s: request failed: %s", method, reason)
+		}
 		return nil, fmt.Errorf("telegram %s: request failed", method)
 	}
 	defer resp.Body.Close()
@@ -207,6 +221,7 @@ type tgChat struct {
 
 type tgUser struct {
 	ID        int64  `json:"id"`
+	IsBot     bool   `json:"is_bot"`
 	FirstName string `json:"first_name"`
 	LastName  string `json:"last_name"`
 	Username  string `json:"username"`
@@ -749,7 +764,9 @@ func (t *Telegram) downloadFile(ctx context.Context, filePath, fileName string, 
 	}
 	resp, err := c.Do(req)
 	if err != nil {
-		// The URL holds the token: never return the raw error.
+		if reason := safeRequestError(err, token); reason != "" {
+			return "", 0, fmt.Errorf("telegram download: request failed: %s", reason)
+		}
 		return "", 0, fmt.Errorf("telegram download: request failed")
 	}
 	defer resp.Body.Close()
@@ -815,6 +832,12 @@ func (t *Telegram) downloadFile(ctx context.Context, filePath, fileName string, 
 	cleanup = false
 	t.pruneOldFiles(filesRoot)
 	return filepath.Join(dir, fileName), n, nil
+}
+
+func (t *Telegram) resetOffset() {
+	t.mu.Lock()
+	t.offset = 0
+	t.mu.Unlock()
 }
 
 func (t *Telegram) Call(ctx context.Context, agent vault.Agent, tool string, args json.RawMessage) (*mcp.CallToolResult, error) {

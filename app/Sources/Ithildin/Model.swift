@@ -16,6 +16,7 @@ final class Store: ObservableObject {
     @Published var activity: [Event] = []
     @Published var sessions: [LiveSession] = []
     @Published var settings: Settings?
+    @Published var telegram: TelegramSettings?
     @Published var integrations: [IntegrationInfo] = []
     @Published var lastError: String?
     @Published var busy = false
@@ -110,6 +111,7 @@ final class Store: ObservableObject {
         async let p: [Pending] = API.shared.call("GET", "/api/approvals")
         async let e: [Event] = API.shared.call("GET", "/api/activity?n=200")
         async let set: Settings = API.shared.call("GET", "/api/settings")
+        async let tg: TelegramSettings = API.shared.call("GET", "/api/telegram")
         async let ints: [IntegrationInfo] = API.shared.call("GET", "/api/integrations")
         async let live: [LiveSession] = API.shared.call("GET", "/api/sessions")
         guard var st = try? await stReq else {
@@ -125,6 +127,7 @@ final class Store: ObservableObject {
         if let list = try? await p { apply(pending: list) }
         assign(\.activity, (try? await e) ?? activity)
         assign(\.settings, (try? await set) ?? settings)
+        assign(\.telegram, (try? await tg) ?? telegram)
         assign(\.integrations, (try? await ints) ?? integrations)
         // shortcut: a failed call keeps the last list, so a daemon restarted with the archive off shows stale rows until the app restarts.
         assign(\.sessions, (try? await live) ?? sessions)

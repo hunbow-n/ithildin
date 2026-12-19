@@ -32,17 +32,47 @@ type Control struct {
 	// Now is for tests.
 	Now func() time.Time
 
-	mu         sync.Mutex
-	offset     int64
-	cards      map[string]*card     // approval ID -> its message
-	decided    map[string]bool      // approval ID -> allowed, decided from Telegram
-	questions  map[string]*question // question ID -> question
-	inbox      []Message
-	seen       map[int64]struct{} // recently processed update_ids for deduplication
-	seenOrder  []int64
-	dlSem      chan struct{}
-	dlInFlight int
-	dlWG       sync.WaitGroup
+	pollMu        sync.Mutex // serializes getUpdates between poll and Detect when control is off
+	mu            sync.Mutex
+	offset        int64
+	cards         map[string]*card     // approval ID -> its message
+	decided       map[string]bool      // approval ID -> allowed, decided from Telegram
+	questions     map[string]*question // question ID -> question
+	inbox         []Message
+	recent        []DetectedChat     // newest first, kept for setup detection even if inbox is read
+	seen          map[int64]struct{} // recently processed update_ids for deduplication
+	seenOrder     []int64
+	dlSem         chan struct{}
+	dlInFlight    int
+	dlWG          sync.WaitGroup
+	pollCancel    context.CancelFunc
+	wakeRun       chan struct{}
+	wakeApprovals chan struct{}
+}
+
+// BotInfo is the bot's own identity returned by Telegram's getMe.
+type BotInfo struct {
+	ID        int64  `json:"id"`
+	Username  string `json:"username,omitempty"`
+	FirstName string `json:"first_name,omitempty"`
+}
+
+// DetectedChat is a recent chat and sender pair observed from a message to the bot.
+type DetectedChat struct {
+	ChatID       int64  `json:"chat_id"`
+	ChatType     string `json:"chat_type"`
+	ChatTitle    string `json:"chat_title,omitempty"`
+	OwnerID      int64  `json:"owner_id"`
+	From         string `json:"from,omitempty"`
+	FromUsername string `json:"from_username,omitempty"`
+	Text         string `json:"text,omitempty"`
+	Date         string `json:"date"`
+}
+
+// DetectResult is returned by Detect so the user can confirm chat_id and owner_id.
+type DetectResult struct {
+	Bot        BotInfo        `json:"bot"`
+	Candidates []DetectedChat `json:"candidates"`
 }
 
 type card struct {
@@ -65,6 +95,7 @@ type question struct {
 
 const (
 	inboxCap               = 200
+	recentCap              = 20
 	seenCap                = 1000
 	maxConcurrentDownloads = 2
 )
@@ -90,6 +121,62 @@ func (c *Control) init() {
 		c.seen = map[int64]struct{}{}
 		c.dlSem = make(chan struct{}, maxConcurrentDownloads)
 	}
+	if c.wakeRun == nil {
+		c.wakeRun = make(chan struct{}, 1)
+	}
+	if c.wakeApprovals == nil {
+		c.wakeApprovals = make(chan struct{}, 1)
+	}
+}
+
+func signalChan(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// NotifySettingsChanged wakes the polling and approval loops and cancels an
+// in-flight long poll so setting changes take effect immediately.
+func (c *Control) NotifySettingsChanged() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.init()
+	cancel := c.pollCancel
+	wakeRun, wakeApp := c.wakeRun, c.wakeApprovals
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	signalChan(wakeRun)
+	signalChan(wakeApp)
+}
+
+// ResetBot drops per-bot update cursors and recent chats when telegram/bot is
+// updated or removed, and cancels any in-flight poll so the new token is used.
+func (c *Control) ResetBot() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.init()
+	c.offset = 0
+	c.seen = map[int64]struct{}{}
+	c.seenOrder = nil
+	c.recent = nil
+	cancel := c.pollCancel
+	wakeRun, wakeApp := c.wakeRun, c.wakeApprovals
+	c.mu.Unlock()
+	if c.T != nil {
+		c.T.resetOffset()
+	}
+	if cancel != nil {
+		cancel()
+	}
+	signalChan(wakeRun)
+	signalChan(wakeApp)
 }
 
 // Run polls the bot and mirrors the approval queue until ctx ends.
@@ -97,18 +184,28 @@ func (c *Control) Run(ctx context.Context) {
 	defer c.dlWG.Wait()
 	c.mu.Lock()
 	c.init()
+	wake := c.wakeRun
 	c.mu.Unlock()
 	go c.watchApprovals(ctx)
 	go c.pruneFiles(ctx)
 	for ctx.Err() == nil {
 		s := c.Settings()
 		if s.ChatID == 0 { // off: only watch for it to be turned on
-			sleepCtx(ctx, 2*time.Second)
+			sleepCtxOrWake(ctx, 2*time.Second, wake)
 			continue
 		}
-		if err := c.poll(ctx); err != nil && ctx.Err() == nil {
+		pollCtx, cancel := context.WithCancel(ctx)
+		c.mu.Lock()
+		c.pollCancel = cancel
+		c.mu.Unlock()
+		err := c.poll(pollCtx)
+		c.mu.Lock()
+		c.pollCancel = nil
+		c.mu.Unlock()
+		cancel()
+		if err != nil && ctx.Err() == nil && pollCtx.Err() == nil {
 			slog.Warn("telegram control", "err", err)
-			sleepCtx(ctx, 5*time.Second)
+			sleepCtxOrWake(ctx, 5*time.Second, wake)
 		}
 	}
 }
@@ -133,6 +230,16 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 	}
 }
 
+func sleepCtxOrWake(ctx context.Context, d time.Duration, wake <-chan struct{}) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-wake:
+	case <-ctx.Done():
+	}
+}
+
 type ctlUpdate struct {
 	UpdateID int64      `json:"update_id"`
 	Message  *tgMessage `json:"message"`
@@ -145,6 +252,8 @@ type ctlUpdate struct {
 }
 
 func (c *Control) poll(ctx context.Context) error {
+	c.pollMu.Lock()
+	defer c.pollMu.Unlock()
 	wait := c.PollWait
 	if wait <= 0 {
 		wait = 20 * time.Second
@@ -269,6 +378,7 @@ func (c *Control) pushInbox(msg Message) {
 func (c *Control) waitDownloads() { c.dlWG.Wait() }
 
 func (c *Control) onMessage(ctx context.Context, s vault.TelegramSettings, updateID int64, m *tgMessage) {
+	c.recordRecent(m)
 	body := m.Text
 	if body == "" {
 		body = m.Caption
@@ -507,15 +617,118 @@ func (c *Control) gc() {
 	}
 }
 
+func detectedChatFromMessage(m *tgMessage) (DetectedChat, bool) {
+	if m == nil || m.Chat.ID == 0 || m.From == nil || m.From.ID <= 0 || m.From.IsBot {
+		return DetectedChat{}, false
+	}
+	body := m.Text
+	if body == "" {
+		body = m.Caption
+	}
+	return DetectedChat{
+		ChatID:       m.Chat.ID,
+		ChatType:     m.Chat.Type,
+		ChatTitle:    m.Chat.Title,
+		OwnerID:      m.From.ID,
+		From:         strings.TrimSpace(m.From.FirstName + " " + m.From.LastName),
+		FromUsername: m.From.Username,
+		Text:         truncRunes(strings.TrimSpace(body), 120),
+		Date:         time.Unix(m.Date, 0).UTC().Format(time.RFC3339),
+	}, true
+}
+
+func prependDetected(list []DetectedChat, dc DetectedChat, limit int) []DetectedChat {
+	out := make([]DetectedChat, 0, min(len(list)+1, limit))
+	out = append(out, dc)
+	for _, existing := range list {
+		if existing.ChatID == dc.ChatID && existing.OwnerID == dc.OwnerID {
+			continue
+		}
+		if len(out) >= limit {
+			break
+		}
+		out = append(out, existing)
+	}
+	return out
+}
+
+func (c *Control) recordRecent(m *tgMessage) {
+	dc, ok := detectedChatFromMessage(m)
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	c.recent = prependDetected(c.recent, dc, recentCap)
+	c.mu.Unlock()
+}
+
+func (c *Control) recentCandidates() []DetectedChat {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.recent) == 0 {
+		return []DetectedChat{}
+	}
+	out := make([]DetectedChat, len(c.recent))
+	copy(out, c.recent)
+	return out
+}
+
+// Detect validates the bot token via getMe and returns recent chat+sender pairs
+// so the owner can confirm chat_id and owner_id without auto-saving. When the
+// control chat is already polling, it reads from the in-memory recent buffer to
+// avoid colliding with the active getUpdates long-poll.
+func (c *Control) Detect(ctx context.Context) (DetectResult, error) {
+	if c == nil || c.T == nil {
+		return DetectResult{}, fmt.Errorf("telegram control is not available")
+	}
+	rawMe, err := c.T.call(ctx, "getMe", url.Values{}, 10*time.Second)
+	if err != nil {
+		return DetectResult{}, err
+	}
+	var bot BotInfo
+	if err := json.Unmarshal(rawMe, &bot); err != nil {
+		return DetectResult{}, fmt.Errorf("telegram getMe: invalid response")
+	}
+	if c.On() {
+		return DetectResult{Bot: bot, Candidates: c.recentCandidates()}, nil
+	}
+	c.pollMu.Lock()
+	defer c.pollMu.Unlock()
+	if c.On() {
+		return DetectResult{Bot: bot, Candidates: c.recentCandidates()}, nil
+	}
+	p := url.Values{"limit": {"50"}, "timeout": {"0"}, "allowed_updates": {`["message"]`}}
+	rawUps, err := c.T.call(ctx, "getUpdates", p, 10*time.Second)
+	if err != nil {
+		return DetectResult{}, err
+	}
+	var ups []tgUpdate
+	if err := json.Unmarshal(rawUps, &ups); err != nil {
+		return DetectResult{}, fmt.Errorf("telegram getUpdates: invalid response")
+	}
+	candidates := []DetectedChat{}
+	for _, u := range ups {
+		if dc, ok := detectedChatFromMessage(u.Message); ok {
+			candidates = prependDetected(candidates, dc, recentCap)
+		}
+	}
+	return DetectResult{Bot: bot, Candidates: candidates}, nil
+}
+
 func (c *Control) watchApprovals(ctx context.Context) {
 	ch, cancel := c.Approvals.Subscribe()
 	defer cancel()
+	c.mu.Lock()
+	c.init()
+	wake := c.wakeApprovals
+	c.mu.Unlock()
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
 	for {
 		c.syncCards(ctx)
 		select {
 		case <-ch:
+		case <-wake:
 		case <-tick.C:
 		case <-ctx.Done():
 			return

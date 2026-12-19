@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hunbow-n/ithildin/internal/builtin"
 	"github.com/hunbow-n/ithildin/internal/hub"
 	"github.com/hunbow-n/ithildin/internal/vault"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -861,5 +862,47 @@ func TestTelegramControlAPIAndSettingsPreservation(t *testing.T) {
 	}
 	if code := e.api(t, "GET", "/api/telegram", nil, &got); code != 200 || got != (vault.TelegramSettings{}) {
 		t.Fatalf("GET /api/telegram after off = %d %+v, want zero", code, got)
+	}
+}
+
+func TestTelegramDetectAPI(t *testing.T) {
+	e := setup(t)
+
+	// Missing telegram/bot secret returns 400 with a clear error.
+	var errResp map[string]string
+	if code := e.api(t, "POST", "/api/telegram/detect", nil, &errResp); code != 400 {
+		t.Fatalf("POST /api/telegram/detect without secret: got %d, want 400", code)
+	}
+	if !strings.Contains(errResp["error"], "telegram/bot") {
+		t.Fatalf("unexpected error: %q", errResp["error"])
+	}
+
+	tgAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		switch method {
+		case "getMe":
+			fmt.Fprint(w, `{"ok":true,"result":{"id":42,"is_bot":true,"first_name":"OpsBot","username":"ops_bot"}}`)
+		case "getUpdates":
+			fmt.Fprint(w, `{"ok":true,"result":[{"update_id":1,"message":{"message_id":7,"date":1700000100,"text":"/start","chat":{"id":-100500,"type":"supergroup","title":"Alerts"},"from":{"id":77,"is_bot":false,"first_name":"Ruslan","username":"trueruslan"}}}]}`)
+		default:
+			http.Error(w, "unknown method", 404)
+		}
+	}))
+	defer tgAPI.Close()
+	e.d.Control.T.BaseURL = tgAPI.URL
+
+	if code := e.api(t, "PUT", "/api/secrets/telegram/bot", map[string]string{"value": "123:test-token", "note": "bot"}, nil); code != 200 {
+		t.Fatalf("PUT /api/secrets/telegram/bot: %d", code)
+	}
+
+	var res builtin.DetectResult
+	if code := e.api(t, "POST", "/api/telegram/detect", nil, &res); code != 200 {
+		t.Fatalf("POST /api/telegram/detect: %d", code)
+	}
+	if res.Bot.Username != "ops_bot" || len(res.Candidates) != 1 {
+		t.Fatalf("detect result = %+v", res)
+	}
+	if res.Candidates[0].ChatID != -100500 || res.Candidates[0].OwnerID != 77 || res.Candidates[0].ChatTitle != "Alerts" {
+		t.Fatalf("candidate = %+v", res.Candidates[0])
 	}
 }

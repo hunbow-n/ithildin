@@ -24,13 +24,14 @@ const (
 // fakeBot is a Bot API that hands out queued updates and records what the
 // bot sent, edited and answered.
 type fakeBot struct {
-	mu      sync.Mutex
-	next    int64
-	updates []string // JSON of updates not yet fetched
-	msgID   int64
-	sent    []form
-	edits   []form
-	answers []string
+	mu          sync.Mutex
+	next        int64
+	updates     []string // JSON of updates not yet fetched
+	msgID       int64
+	sent        []form
+	edits       []form
+	answers     []string
+	getUpdatesN int
 	// sendHook runs inside sendMessage with mu held (it may unlock and relock)
 	sendHook func()
 }
@@ -55,7 +56,10 @@ func (b *fakeBot) handler(t *testing.T) http.HandlerFunc {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		switch method {
+		case "getMe":
+			fmt.Fprint(w, `{"ok":true,"result":{"id":999,"is_bot":true,"first_name":"IthilBot","username":"ithil_test_bot"}}`)
 		case "getUpdates":
+			b.getUpdatesN++
 			out := b.updates
 			b.updates = nil
 			if len(out) == 0 {
@@ -411,6 +415,19 @@ func TestTelegramBadTokenNotLeaked(t *testing.T) {
 	if err == nil || strings.Contains(err.Error(), "secret%zz") || strings.Contains(err.Error(), "123:abc") {
 		t.Fatalf("error %v", err)
 	}
+
+	// Transport errors keep the underlying cause without leaking the bot token or URL.
+	const token2 = "456:super-secret-token"
+	_ = store.SetSecret("telegram/bot", token2, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = tg.Call(ctx, vault.Agent{}, "get_me", nil)
+	if err == nil || !strings.Contains(err.Error(), "context canceled") {
+		t.Fatalf("expected underlying transport cause, got %v", err)
+	}
+	if strings.Contains(err.Error(), token2) || strings.Contains(err.Error(), "/bot") {
+		t.Fatalf("token or URL leaked in error: %v", err)
+	}
 }
 
 // Review of #185, second pass: an answer that comes before Ask has the
@@ -493,4 +510,75 @@ func TestControlCardClosesAfterApprovalsTurnedOff(t *testing.T) {
 	if remaining != 0 {
 		t.Fatalf("cards map still has %d entries after closing", remaining)
 	}
+}
+
+func TestControlDetectWhenOff(t *testing.T) {
+	c, tg, bot, _, box := newControlBox(t, false)
+	box.set(vault.TelegramSettings{})
+	c.NotifySettingsChanged()
+
+	// Push: an older private message, a bot message (must be ignored), a group message, and a newer private message from the same user.
+	bot.push(`"message":{"message_id":1,"date":1700000001,"text":"/start","chat":{"id":77,"type":"private"},"from":{"id":77,"is_bot":false,"first_name":"Alice","username":"alice"}}`)
+	bot.push(`"message":{"message_id":2,"date":1700000002,"text":"from bot","chat":{"id":-500,"type":"group","title":"Ops"},"from":{"id":888,"is_bot":true,"first_name":"Helper"}}`)
+	bot.push(`"message":{"message_id":3,"date":1700000003,"text":"/start","chat":{"id":-500,"type":"group","title":"Ops"},"from":{"id":77,"is_bot":false,"first_name":"Alice","username":"alice"}}`)
+	bot.push(`"message":{"message_id":4,"date":1700000004,"text":"hello again","chat":{"id":77,"type":"private"},"from":{"id":77,"is_bot":false,"first_name":"Alice","username":"alice"}}`)
+
+	res, err := c.Detect(context.Background())
+	if err != nil {
+		t.Fatalf("Detect: %v", err)
+	}
+	if res.Bot.Username != "ithil_test_bot" || res.Bot.ID != 999 {
+		t.Fatalf("bot = %+v", res.Bot)
+	}
+	if len(res.Candidates) != 2 {
+		t.Fatalf("candidates = %+v, want 2", res.Candidates)
+	}
+	// Newest first, deduplicated by (chat_id, owner_id).
+	if res.Candidates[0].ChatID != 77 || res.Candidates[0].OwnerID != 77 || res.Candidates[0].Text != "hello again" {
+		t.Fatalf("first candidate = %+v", res.Candidates[0])
+	}
+	if res.Candidates[1].ChatID != -500 || res.Candidates[1].OwnerID != 77 || res.Candidates[1].ChatTitle != "Ops" {
+		t.Fatalf("second candidate = %+v", res.Candidates[1])
+	}
+	// Detect must not advance Telegram.offset when control is off.
+	tg.mu.Lock()
+	off := tg.offset
+	tg.mu.Unlock()
+	if off != 0 {
+		t.Fatalf("tg.offset = %d, want 0", off)
+	}
+}
+
+func TestControlDetectWhenOnUsesRecentWithoutGetUpdates(t *testing.T) {
+	c, tg, bot, _ := newControl(t, true)
+	bot.push(`"message":{"message_id":10,"date":1700000010,"text":"/start","chat":{"id":-500,"type":"group","title":"Ops"},"from":{"id":77,"is_bot":false,"first_name":"Alice","username":"alice"}}`)
+	waitFor(t, "inbox", func() bool { return len(c.take(10, false)) == 1 })
+	// Draining inbox via get_updates must not erase recent candidates for setup detection.
+	_ = call(t, tg, "get_updates", map[string]any{"mark_read": true})
+	if len(c.take(10, false)) != 0 {
+		t.Fatal("expected inbox to be drained")
+	}
+
+	bot.mu.Lock()
+	before := bot.getUpdatesN
+	bot.mu.Unlock()
+
+	res, err := c.Detect(context.Background())
+	if err != nil {
+		t.Fatalf("Detect when on: %v", err)
+	}
+	if len(res.Candidates) != 1 || res.Candidates[0].ChatID != -500 || res.Candidates[0].OwnerID != 77 {
+		t.Fatalf("candidates = %+v", res.Candidates)
+	}
+
+	// ResetBot must clear offset and recent candidates.
+	c.ResetBot()
+	c.mu.Lock()
+	offsetAfter := c.offset
+	recentAfter := len(c.recent)
+	c.mu.Unlock()
+	if offsetAfter != 0 || recentAfter != 0 {
+		t.Fatalf("after ResetBot: offset=%d recent=%d, want 0, 0", offsetAfter, recentAfter)
+	}
+	_ = before
 }

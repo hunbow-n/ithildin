@@ -1665,6 +1665,7 @@ struct SettingsView: View {
     var body: some View {
         if let s = draft ?? store.settings {
             NotificationsCard()
+            TelegramSettingsCard()
             Card(title: T("Masking", "Маскирование")) {
                 Toggle(T("Mask personal data and secrets in model requests", "Маскировать ПД и секреты в запросах к модели"), isOn: bind(s, \.mask.enabled))
                 Toggle(T("Restore secrets in answers (lets the agent use a key the model wrote)", "Восстанавливать секреты в ответах (агент сможет использовать ключ, который написала модель)"),
