@@ -375,19 +375,38 @@ func ValidName(n string) bool {
 	return true
 }
 
+// SecretFingerprint returns a short SHA-256 hex prefix (8 chars) for
+// verifying a stored secret without exposing its value.
+func SecretFingerprint(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return fmt.Sprintf("%x", sum[:4])
+}
+
 func (s *Store) SetSecret(name, value, note string) error {
+	var np *string
+	if note != "" {
+		np = &note
+	}
+	return s.SetSecretWithNote(name, value, np)
+}
+
+// SetSecretWithNote saves a secret value. When note is nil and the secret
+// already exists, its previous note is preserved; a non-nil note replaces it
+// (including clearing it when *note == "").
+func (s *Store) SetSecretWithNote(name, value string, note *string) error {
 	if !ValidName(name) {
 		return fmt.Errorf("invalid secret name %q", name)
 	}
 	return s.Update(func(st *State) error {
 		now := time.Now().UTC()
 		old, ok := st.Secrets[name]
-		sec := Secret{Value: value, Note: note, Created: now, Updated: now}
+		sec := Secret{Value: value, Created: now, Updated: now}
 		if ok {
 			sec.Created = old.Created
-			if note == "" {
-				sec.Note = old.Note
-			}
+			sec.Note = old.Note
+		}
+		if note != nil {
+			sec.Note = *note
 		}
 		st.Secrets[name] = sec
 		return nil

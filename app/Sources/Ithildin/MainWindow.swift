@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import SwiftUI
 import UserNotifications
 
@@ -613,9 +614,26 @@ struct AddServerSheet: View {
 
 // MARK: - Secrets
 
+private func secretFingerprint(of value: String) -> String {
+    let digest = SHA256.hash(data: Data(value.utf8))
+    return digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+}
+
+private func secretLengthText(_ n: Int) -> String {
+    "\(n) \(plural(n, "char", "chars", "символ", "символа", "символов"))"
+}
+
+private func secretCheckSummary(_ fingerprint: String?, _ length: Int?) -> String? {
+    var parts: [String] = []
+    if let fp = fingerprint, !fp.isEmpty { parts.append("sha256:\(fp)") }
+    if let n = length { parts.append(secretLengthText(n)) }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
+}
+
 struct SecretsView: View {
     @EnvironmentObject var store: Store
     @State private var adding = false
+    @State private var editing: SecretInfo?
     @State private var deleting: SecretInfo?
 
     var body: some View {
@@ -634,12 +652,30 @@ struct SecretsView: View {
                 HStack {
                     Image(systemName: "key.fill").foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(s.name).font(.system(.body, design: .monospaced))
-                        Text([s.usedBy.map { T("used by ", "используют: ") + $0.joined(separator: ", ") }, s.note].compactMap { $0 }.joined(separator: " · "))
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(s.name).font(.system(.body, design: .monospaced))
+                            if let check = secretCheckSummary(s.fingerprint, s.length) {
+                                Text(check)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .help(T("SHA-256 fingerprint and length for verifying the saved value without revealing it.",
+                                            "Отпечаток SHA-256 и длина для сверки сохранённого значения без его показа."))
+                            }
+                        }
+                        let meta = [s.usedBy.map { T("used by ", "используют: ") + $0.joined(separator: ", ") }, s.note].compactMap { $0 }.joined(separator: " · ")
+                        if !meta.isEmpty {
+                            Text(meta)
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
                     }
                     Spacer()
                     if let u = s.updated { Text(u.short).font(.caption).foregroundStyle(.tertiary) }
+                    Button { editing = s } label: {
+                        Label(T("Update value", "Заменить значение"), systemImage: "arrow.triangle.2.circlepath").labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(T("Update value", "Заменить значение"))
                     Button(role: .destructive) { deleting = s } label: {
                         Label(T("Delete key", "Удалить ключ"), systemImage: "trash").labelStyle(.iconOnly)
                     }
@@ -649,7 +685,8 @@ struct SecretsView: View {
                 if s.id != store.secrets.last?.id { Divider() }
             }
         }
-        .sheet(isPresented: $adding) { AddSecretSheet().environmentObject(store) }
+        .sheet(isPresented: $adding) { SecretSheet().environmentObject(store) }
+        .sheet(item: $editing) { s in SecretSheet(editing: s).environmentObject(store) }
         .confirmationDialog(T("Delete key \(deleting?.name ?? "")?", "Удалить ключ \(deleting?.name ?? "")?"),
                             isPresented: isSet($deleting), presenting: deleting) { s in
             Button(T("Delete", "Удалить"), role: .destructive) {
@@ -663,31 +700,71 @@ struct SecretsView: View {
     }
 }
 
-struct AddSecretSheet: View {
+struct SecretSheet: View {
     @EnvironmentObject var store: Store
     @Environment(\.dismiss) private var dismiss
-    @State private var name = ""
+    let editing: SecretInfo?
+    @State private var name: String
     @State private var value = ""
-    @State private var note = ""
+    @State private var note: String
+
+    init(editing: SecretInfo? = nil) {
+        self.editing = editing
+        _name = State(initialValue: editing?.name ?? "")
+        _note = State(initialValue: editing?.note ?? "")
+    }
+
+    private var effectiveName: String {
+        editing?.name ?? name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(T("Add key", "Добавить ключ")).font(.title3.bold())
-            TextField(T("Name, e.g. telegram/bot", "Имя, например telegram/bot"), text: $name)
-            SecureField(T("Value", "Значение"), text: $value)
+            Text(editing == nil ? T("Add key", "Добавить ключ") : T("Update value", "Заменить значение"))
+                .font(.title3.bold())
+            if let s = editing {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(s.name).font(.system(.body, design: .monospaced))
+                    if let check = secretCheckSummary(s.fingerprint, s.length) {
+                        Text(T("Current: ", "Сейчас: ") + check)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                TextField(T("Name, e.g. telegram/bot", "Имя, например telegram/bot"), text: $name)
+            }
+            SecureField(editing == nil ? T("Value", "Значение") : T("New value", "Новое значение"), text: $value)
+            if let s = editing, !value.isEmpty, let currentFP = s.fingerprint {
+                let enteredFP = secretFingerprint(of: value)
+                let enteredLen = value.unicodeScalars.count
+                let matches = enteredFP == currentFP && (s.length == nil || enteredLen == s.length)
+                HStack(spacing: 6) {
+                    Image(systemName: matches ? "checkmark.circle.fill" : "arrow.triangle.2.circlepath.circle")
+                        .foregroundStyle(matches ? .green : .secondary)
+                    Text(matches
+                         ? T("Matches the current value.", "Совпадает с текущим значением.")
+                         : T("Differs from current: sha256:\(enteredFP) · \(secretLengthText(enteredLen))",
+                             "Отличается от текущего: sha256:\(enteredFP) · \(secretLengthText(enteredLen))"))
+                        .font(.caption)
+                        .foregroundStyle(matches ? .primary : .secondary)
+                }
+            }
             TextField(T("Note (optional)", "Заметка (необязательно)"), text: $note)
-            Text(T("For the Telegram connector use the name telegram/bot.", "Для коннектора Telegram используйте имя telegram/bot."))
-                .font(.caption).foregroundStyle(.secondary)
+            if editing == nil {
+                Text(T("For the Telegram connector use the name telegram/bot.", "Для коннектора Telegram используйте имя telegram/bot."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             HStack {
                 Spacer()
                 Button(T("Cancel", "Отмена")) { dismiss() }
-                Button(T("Save", "Сохранить")) {
-                    let n = name, v = value, t = note
-                    store.act { try await API.shared.send("PUT", "/api/secrets/\(n)", body: ["value": v, "note": t]) }
+                Button(editing == nil ? T("Save", "Сохранить") : T("Update", "Заменить")) {
+                    let n = effectiveName, v = value, t = note
+                    store.act { try await API.shared.send("PUT", "/api/secrets/\(API.segment(n))", body: ["value": v, "note": t]) }
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(name.isEmpty || value.isEmpty)
+                .disabled(effectiveName.isEmpty || value.isEmpty)
             }
         }
         .padding(20)

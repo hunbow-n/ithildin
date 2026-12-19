@@ -172,7 +172,7 @@ func cmdSecret(args []string) error {
 	c := mustClient()
 	switch args[0] {
 	case "set":
-		note, rest := flagValue(args[1:], "--note", "")
+		notes, rest := flagValues(args[1:], "--note")
 		if len(rest) != 1 {
 			return errors.New("usage: ithil secret set NAME [--note N]  (value from stdin or prompt)")
 		}
@@ -183,24 +183,34 @@ func cmdSecret(args []string) error {
 		if v == "" {
 			return errors.New("empty value")
 		}
-		if err := c.do("PUT", "/api/secrets/"+rest[0], map[string]string{"value": v, "note": note}, nil); err != nil {
+		body := map[string]any{"value": v}
+		if len(notes) > 0 {
+			body["note"] = notes[len(notes)-1]
+		}
+		if err := c.do("PUT", "/api/secrets/"+rest[0], body, nil); err != nil {
 			return err
 		}
 		fmt.Printf("Saved %s. Use it as ref:%s\n", rest[0], rest[0])
 		return nil
 	case "ls":
 		var list []struct {
-			Name, Note string
-			Updated    time.Time
-			UsedBy     []string `json:"used_by"`
+			Name, Note  string
+			Updated     time.Time
+			UsedBy      []string `json:"used_by"`
+			Fingerprint string   `json:"fingerprint"`
+			Length      int      `json:"length"`
 		}
 		if err := c.do("GET", "/api/secrets", nil, &list); err != nil {
 			return err
 		}
 		w := table()
-		fmt.Fprintln(w, "NAME\tUSED BY\tUPDATED\tNOTE")
+		fmt.Fprintln(w, "NAME\tFINGERPRINT\tLEN\tUSED BY\tUPDATED\tNOTE")
 		for _, s := range list {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", s.Name, strings.Join(s.UsedBy, ","), s.Updated.Local().Format("2006-01-02 15:04"), s.Note)
+			fp := ""
+			if s.Fingerprint != "" {
+				fp = "sha256:" + s.Fingerprint
+			}
+			fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\t%s\n", s.Name, fp, s.Length, strings.Join(s.UsedBy, ","), s.Updated.Local().Format("2006-01-02 15:04"), s.Note)
 		}
 		return w.Flush()
 	case "rm":

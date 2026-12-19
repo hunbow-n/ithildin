@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hunbow-n/ithildin/internal/chats"
 	"github.com/hunbow-n/ithildin/internal/hub"
@@ -76,46 +77,46 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 		writeJSON(w, 200, map[string]any{"box": d.boxStatus(), "servers": d.Hub.Status()})
 	})
 
-	// Secrets: names and notes only; values never leave the daemon.
+	// Secrets: metadata and verification fingerprint only; values never leave the daemon.
 	h("GET /api/secrets", func(w http.ResponseWriter, r *http.Request) {
 		type item struct {
-			Name    string    `json:"name"`
-			Note    string    `json:"note,omitempty"`
-			Updated time.Time `json:"updated"`
-			UsedBy  []string  `json:"used_by,omitempty"`
+			Name        string    `json:"name"`
+			Note        string    `json:"note,omitempty"`
+			Updated     time.Time `json:"updated"`
+			UsedBy      []string  `json:"used_by,omitempty"`
+			Fingerprint string    `json:"fingerprint"`
+			Length      int       `json:"length"`
 		}
 		st := d.Store.Snapshot()
 		var out []item
 		for n, s := range st.Secrets {
-			it := item{Name: n, Note: s.Note, Updated: s.Updated}
-			for _, sv := range st.Servers {
-				for _, v := range append(mapValues(sv.Env), append(mapValues(sv.Headers), sv.Args...)...) {
-					if v == "ref:"+n {
-						it.UsedBy = append(it.UsedBy, sv.Name)
-						break
-					}
-				}
-			}
-			out = append(out, it)
+			out = append(out, item{
+				Name:        n,
+				Note:        s.Note,
+				Updated:     s.Updated,
+				UsedBy:      secretUsedBy(st.Servers, n),
+				Fingerprint: vault.SecretFingerprint(s.Value),
+				Length:      utf8.RuneCountInString(s.Value),
+			})
 		}
 		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 		writeJSON(w, 200, out)
 	})
 	h("PUT /api/secrets/{name...}", func(w http.ResponseWriter, r *http.Request) {
-		var in struct{ Value, Note string }
+		var in struct {
+			Value string  `json:"value"`
+			Note  *string `json:"note"`
+		}
 		if err := readJSON(r, &in); err != nil || in.Value == "" {
 			fail(w, 400, fmt.Errorf("value is required"))
 			return
 		}
 		name := r.PathValue("name")
-		if err := d.Store.SetSecret(name, in.Value, in.Note); err != nil {
+		if err := d.Store.SetSecretWithNote(name, in.Value, in.Note); err != nil {
 			fail(w, 400, err)
 			return
 		}
-		if name == "telegram/bot" && d.Control != nil {
-			d.Control.ResetBot()
-		}
-		changed()
+		d.secretChanged(name)
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
 	h("DELETE /api/secrets/{name...}", func(w http.ResponseWriter, r *http.Request) {
@@ -124,10 +125,7 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			fail(w, 404, err)
 			return
 		}
-		if name == "telegram/bot" && d.Control != nil {
-			d.Control.ResetBot()
-		}
-		changed()
+		d.secretChanged(name)
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
 
@@ -694,4 +692,46 @@ func mapValues(m map[string]string) []string {
 		out = append(out, v)
 	}
 	return out
+}
+
+func secretUsedBy(servers []vault.Server, name string) []string {
+	ref := "ref:" + name
+	var used []string
+	for _, sv := range servers {
+		for _, v := range append(mapValues(sv.Env), append(mapValues(sv.Headers), sv.Args...)...) {
+			if v == ref {
+				used = append(used, sv.Name)
+				break
+			}
+		}
+	}
+	return used
+}
+
+// secretChanged refreshes the masker, resets the Telegram control bot when its
+// token changed, and reconnects enabled MCP servers referencing the secret so
+// they pick up the updated value (or drop a deleted one) without a manual restart.
+func (d *Daemon) secretChanged(name string) {
+	if name == "telegram/bot" && d.Control != nil {
+		d.Control.ResetBot()
+	}
+	d.rebuildMasker()
+	st := d.Store.Snapshot()
+	ref := "ref:" + name
+	reconnected := false
+	for _, sv := range st.Servers {
+		if !sv.Enabled || sv.Draft {
+			continue
+		}
+		for _, v := range append(mapValues(sv.Env), append(mapValues(sv.Headers), sv.Args...)...) {
+			if v == ref {
+				d.Hub.Reconnect(sv.Name)
+				reconnected = true
+				break
+			}
+		}
+	}
+	if !reconnected {
+		go d.Hub.Sync(context.Background())
+	}
 }

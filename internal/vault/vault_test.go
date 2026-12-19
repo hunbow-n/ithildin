@@ -164,6 +164,39 @@ func TestUpdateRollsBackOnError(t *testing.T) {
 	}
 }
 
+func TestSecretFingerprintAndNoteUpdates(t *testing.T) {
+	if got := SecretFingerprint("abc"); got != "ba7816bf" {
+		t.Fatalf("SecretFingerprint(abc) = %q, want ba7816bf", got)
+	}
+	s, _ := open(t)
+	if err := s.SetSecret("api/key", "v1", "initial note"); err != nil {
+		t.Fatal(err)
+	}
+	// Nil note preserves existing note.
+	if err := s.SetSecretWithNote("api/key", "v2", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Snapshot().Secrets["api/key"].Note; got != "initial note" {
+		t.Fatalf("nil note overwrote existing note: %q", got)
+	}
+	// Explicit empty note clears it.
+	empty := ""
+	if err := s.SetSecretWithNote("api/key", "v3", &empty); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Snapshot().Secrets["api/key"].Note; got != "" {
+		t.Fatalf("empty note did not clear existing note: %q", got)
+	}
+	// Non-empty note sets it again.
+	updated := "rotated"
+	if err := s.SetSecretWithNote("api/key", "v4", &updated); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Snapshot().Secrets["api/key"].Note; got != "rotated" {
+		t.Fatalf("updated note = %q, want rotated", got)
+	}
+}
+
 func TestDenyScopes(t *testing.T) {
 	a := Agent{Scopes: []string{"*", "-gitlab"}}
 	if a.Allows("gitlab", "get_issue") || a.Allows("gitlab", "create_issue") {
