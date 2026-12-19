@@ -331,6 +331,70 @@ func TestSecretsNeverReturned(t *testing.T) {
 	if !strings.Contains(e2, `"used_by":["fake"]`) {
 		t.Fatalf("used_by missing: %s", e2)
 	}
+	var list []struct {
+		Name        string   `json:"name"`
+		Note        string   `json:"note"`
+		UsedBy      []string `json:"used_by"`
+		Fingerprint string   `json:"fingerprint"`
+		Length      int      `json:"length"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].Name != "fake/key" {
+		t.Fatalf("unexpected secrets list: %+v", list)
+	}
+	wantFP := vault.SecretFingerprint("upstream-secret-123")
+	if list[0].Fingerprint != wantFP || list[0].Length != len("upstream-secret-123") {
+		t.Fatalf("got fingerprint=%q length=%d, want %q and %d", list[0].Fingerprint, list[0].Length, wantFP, len("upstream-secret-123"))
+	}
+
+	// Update via URL-encoded name with slash: fingerprint/length change, note is updated,
+	// and the server using ref:fake/key reconnects and fails with the wrong key.
+	path := "/api/secrets/" + url.PathEscape("fake/key")
+	if code := e.api(t, "PUT", path, map[string]any{"value": "wrong-key-😀", "note": "debug"}, nil); code != 200 {
+		t.Fatalf("PUT %s: HTTP %d", path, code)
+	}
+	list = nil
+	e.api(t, "GET", "/api/secrets", nil, &list)
+	if len(list) != 1 || list[0].Fingerprint != vault.SecretFingerprint("wrong-key-😀") || list[0].Length != 11 || list[0].Note != "debug" {
+		t.Fatalf("after update: %+v", list)
+	}
+	waitServerState := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, u := range e.d.Hub.Status() {
+				if u.Name == "fake" && u.State == want {
+					return
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("fake server did not reach state %q: %+v", want, e.d.Hub.Status())
+	}
+	waitServerState("error")
+
+	// Omitting note preserves existing note; restoring valid secret reconnects server back to ready.
+	if code := e.api(t, "PUT", path, map[string]any{"value": "upstream-secret-123"}, nil); code != 200 {
+		t.Fatalf("PUT restore: HTTP %d", code)
+	}
+	list = nil
+	e.api(t, "GET", "/api/secrets", nil, &list)
+	if list[0].Note != "debug" || list[0].Fingerprint != wantFP {
+		t.Fatalf("note should be preserved and fingerprint restored: %+v", list)
+	}
+	waitServerState("ready")
+
+	// Explicit empty note clears it.
+	if code := e.api(t, "PUT", path, map[string]any{"value": "upstream-secret-123", "note": ""}, nil); code != 200 {
+		t.Fatalf("PUT clear note: HTTP %d", code)
+	}
+	list = nil
+	e.api(t, "GET", "/api/secrets", nil, &list)
+	if list[0].Note != "" {
+		t.Fatalf("note should be cleared: %+v", list)
+	}
 }
 
 func TestProposeServerIsDraft(t *testing.T) {

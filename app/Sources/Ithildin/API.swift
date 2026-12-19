@@ -122,6 +122,8 @@ struct SecretInfo: Codable, Identifiable, Hashable {
     var note: String?
     var updated: Date?
     var usedBy: [String]?
+    var fingerprint: String?
+    var length: Int?
 }
 
 struct AgentInfo: Codable, Identifiable, Hashable {
