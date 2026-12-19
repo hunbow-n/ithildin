@@ -308,3 +308,33 @@ for ru in [false, true] {
     let uRes = unifiedAccessSummary(for: gProfile, in: groupedList, activeServers: sampleServers, ru: ru)
     precondition(uRes.isRestricted && !uRes.isConflict && uRes.text.contains("1/2"))
 }
+
+// MARK: - TelegramValidation checks (issue #195)
+
+precondition(validateTelegramBotToken("") == .failure(.emptyToken))
+precondition(validateTelegramBotToken("   \n\t ") == .failure(.emptyToken))
+precondition(validateTelegramBotToken("123:abc def") == .failure(.tokenHasWhitespace))
+precondition(validateTelegramBotToken("123:abc\ndef") == .failure(.tokenHasWhitespace))
+precondition(validateTelegramBotToken("  123:AAH_valid-token  ") == .success("123:AAH_valid-token"))
+
+precondition(validateTelegramForm(chatIdText: "-500", ownerIdText: "77", approvals: true, hasBotToken: false, pendingBotToken: "") == .failure(.missingBotToken))
+precondition(validateTelegramForm(chatIdText: "", ownerIdText: "", approvals: true, hasBotToken: true, pendingBotToken: "") == .failure(.emptyIDs))
+precondition(validateTelegramForm(chatIdText: "-500", ownerIdText: "", approvals: true, hasBotToken: true, pendingBotToken: "") == .failure(.incompleteIDs))
+precondition(validateTelegramForm(chatIdText: "", ownerIdText: "77", approvals: true, hasBotToken: true, pendingBotToken: "") == .failure(.incompleteIDs))
+precondition(validateTelegramForm(chatIdText: "@mygroup", ownerIdText: "77", approvals: true, hasBotToken: true, pendingBotToken: "") == .failure(.invalidChatID))
+precondition(validateTelegramForm(chatIdText: "0", ownerIdText: "77", approvals: true, hasBotToken: true, pendingBotToken: "") == .failure(.zeroChatID))
+precondition(validateTelegramForm(chatIdText: "-500", ownerIdText: "alice", approvals: true, hasBotToken: true, pendingBotToken: "") == .failure(.invalidOwnerID))
+precondition(validateTelegramForm(chatIdText: "-500", ownerIdText: "-77", approvals: true, hasBotToken: true, pendingBotToken: "") == .failure(.nonPositiveOwnerID))
+precondition(validateTelegramForm(chatIdText: "-500", ownerIdText: "0", approvals: true, hasBotToken: true, pendingBotToken: "") == .failure(.nonPositiveOwnerID))
+
+precondition(
+    validateTelegramForm(chatIdText: " -100500 ", ownerIdText: " 77 ", approvals: true, hasBotToken: true, pendingBotToken: "")
+    == .success(ValidatedTelegramForm(chatId: -100500, ownerId: 77, approvals: true, tokenToSave: nil))
+)
+precondition(
+    validateTelegramForm(chatIdText: "77", ownerIdText: "77", approvals: false, hasBotToken: false, pendingBotToken: " 123:AAH ")
+    == .success(ValidatedTelegramForm(chatId: 77, ownerId: 77, approvals: false, tokenToSave: "123:AAH"))
+)
+for err in [TelegramValidationError.emptyToken, .tokenHasWhitespace, .missingBotToken, .emptyIDs, .incompleteIDs, .invalidChatID, .zeroChatID, .invalidOwnerID, .nonPositiveOwnerID] {
+    precondition(!err.message(ru: false).isEmpty && !err.message(ru: true).isEmpty)
+}

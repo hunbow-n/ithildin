@@ -107,17 +107,25 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			fail(w, 400, fmt.Errorf("value is required"))
 			return
 		}
-		if err := d.Store.SetSecret(r.PathValue("name"), in.Value, in.Note); err != nil {
+		name := r.PathValue("name")
+		if err := d.Store.SetSecret(name, in.Value, in.Note); err != nil {
 			fail(w, 400, err)
 			return
+		}
+		if name == "telegram/bot" && d.Control != nil {
+			d.Control.ResetBot()
 		}
 		changed()
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
 	h("DELETE /api/secrets/{name...}", func(w http.ResponseWriter, r *http.Request) {
-		if err := d.Store.DeleteSecret(r.PathValue("name")); err != nil {
+		name := r.PathValue("name")
+		if err := d.Store.DeleteSecret(name); err != nil {
 			fail(w, 404, err)
 			return
+		}
+		if name == "telegram/bot" && d.Control != nil {
+			d.Control.ResetBot()
 		}
 		changed()
 		writeJSON(w, 200, map[string]bool{"ok": true})
@@ -514,7 +522,22 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			fail(w, 400, err)
 			return
 		}
+		if d.Control != nil {
+			d.Control.NotifySettingsChanged()
+		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+	h("POST /api/telegram/detect", func(w http.ResponseWriter, r *http.Request) {
+		if d.Control == nil {
+			fail(w, 503, fmt.Errorf("telegram control is not available"))
+			return
+		}
+		res, err := d.Control.Detect(r.Context())
+		if err != nil {
+			fail(w, 400, err)
+			return
+		}
+		writeJSON(w, 200, res)
 	})
 
 	// Agent integrations.

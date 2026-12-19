@@ -199,6 +199,37 @@ struct Settings: Codable, Equatable {
     var fallback: String?
 }
 
+struct TelegramSettings: Codable, Equatable {
+    var chatId: Int64
+    var ownerId: Int64
+    var approvals: Bool
+
+    var enabled: Bool { chatId != 0 && ownerId > 0 }
+}
+
+struct TelegramBotInfo: Codable, Equatable {
+    var id: Int64
+    var username: String?
+    var firstName: String?
+}
+
+struct TelegramDetectedChat: Codable, Equatable, Identifiable {
+    var id: String { "\(chatId):\(ownerId)" }
+    var chatId: Int64
+    var chatType: String
+    var chatTitle: String?
+    var ownerId: Int64
+    var from: String?
+    var fromUsername: String?
+    var text: String?
+    var date: String?
+}
+
+struct TelegramDetectResponse: Codable, Equatable {
+    var bot: TelegramBotInfo
+    var candidates: [TelegramDetectedChat]
+}
+
 struct IntegrationInfo: Codable, Identifiable, Hashable {
     var id: String { name }
     var name: String
