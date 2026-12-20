@@ -1,0 +1,48 @@
+name: Go PR preflight
+
+# Lightweight Linux preflight for pull requests: gofmt, go vet, and portable Go
+# tests across all packages. Runs with read-only permissions and no release
+# secrets (safe for fork PRs), avoiding macOS runner minutes on every PR.
+# macOS-specific tests (internal/chats/live_darwin_test.go), Keychain/launchctl
+# integrations, and the universal Swift/DMG build stay on local macOS checks
+# and .github/workflows/release.yml.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Check gofmt
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [[ -n "$unformatted" ]]; then
+            echo "Unformatted Go files (run gofmt -w):"
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go tests
+        run: go test ./...

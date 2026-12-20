@@ -3,7 +3,12 @@
 `.github/workflows/release.yml` runs on every push to `main` that changes more
 than Markdown: Go tests, the universal app (`build-app.sh`) and the DMG
 (`tools/make-dmg.sh`). Pull requests do not run it, to save macOS minutes;
-the same checks run locally before a PR. To build a branch on CI, for example
+instead, `.github/workflows/go-preflight.yml` runs a read-only, secret-free Go
+check on `ubuntu-latest` (including fork PRs): `gofmt -l .`, `go vet ./...`,
+and portable `go test ./...`. macOS-only tests
+(`internal/chats/live_darwin_test.go` using `unix.SysctlKinfoProc`), Keychain /
+`launchctl` / `lsof` integrations, and the universal Swift/DMG build still run
+locally on macOS before merge. To build a branch on CI, for example
 a change to the build or the workflow, run it by hand:
 `gh workflow run release.yml --ref <branch>`. A run outside `main` never
 releases.
