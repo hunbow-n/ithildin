@@ -309,6 +309,46 @@ for ru in [false, true] {
     precondition(uRes.isRestricted && !uRes.isConflict && uRes.text.contains("1/2"))
 }
 
+// MARK: - AgentChatSources checks (issue #188)
+
+let csRootAll = AgentScopeSpec(id: "cs1", name: "claude", scopes: ["*"], parent: nil, projects: [], chatSources: [])
+let csRootDeny = AgentScopeSpec(id: "cs2", name: "claude-deny", scopes: ["*"], parent: nil, projects: [], chatSources: ["-codex"])
+let csChildInh = AgentScopeSpec(id: "cs3", name: "claude-deny/sub", scopes: ["*"], parent: "cs2", projects: [], chatSources: [])
+let csChildConflict = AgentScopeSpec(id: "cs4", name: "claude-deny/bad", scopes: ["*"], parent: "cs2", projects: [], chatSources: ["codex"])
+let csRootAllow = AgentScopeSpec(id: "cs5", name: "only-claude", scopes: ["*"], parent: nil, projects: [], chatSources: ["claude", "qwen"])
+let csChildAllow = AgentScopeSpec(id: "cs6", name: "only-claude/sub", scopes: ["*"], parent: "cs5", projects: [], chatSources: ["claude"])
+let csAgents = [csRootAll, csRootDeny, csChildInh, csChildConflict, csRootAllow, csChildAllow]
+
+precondition(effectiveChatSourceScope(for: csRootAll, in: csAgents) == .unrestricted)
+let effDeny = effectiveChatSourceScope(for: csRootDeny, in: csAgents)
+precondition(effDeny.restricted && !effDeny.allowOnly && !effDeny.allows("codex") && effDeny.allows("claude") && effDeny.allows("future"))
+
+let effInh = effectiveChatSourceScope(for: csChildInh, in: csAgents)
+precondition(effInh == effDeny)
+
+let effSrcConflict = effectiveChatSourceScope(for: csChildConflict, in: csAgents)
+precondition(effSrcConflict.isDenyAll && !effSrcConflict.allows("codex") && !effSrcConflict.allows("claude"))
+
+let effAllow = effectiveChatSourceScope(for: csChildAllow, in: csAgents)
+precondition(effAllow.restricted && effAllow.allowOnly && effAllow.allows("claude") && !effAllow.allows("qwen") && !effAllow.allows("future"))
+
+// Payload building
+let allKnownSet = Set(knownChatSources.map(\.id))
+precondition(buildChatSourceRules(mode: .denylist, enabled: allKnownSet, ancestor: .unrestricted).isEmpty)
+precondition(buildChatSourceRules(mode: .denylist, enabled: allKnownSet.subtracting(["codex"]), ancestor: .unrestricted) == ["-codex"])
+precondition(buildChatSourceRules(mode: .allowlist, enabled: ["claude", "qwen"], ancestor: .unrestricted) == ["claude", "qwen"])
+precondition(buildChatSourceRules(mode: .denylist, enabled: allKnownSet, ancestor: parseChatSourceRules(["claude"])) == ["claude"])
+
+for ru in [false, true] {
+    let sAll = agentChatSourcesSummary(for: csRootAll, in: csAgents, ru: ru)
+    precondition(!sAll.isRestricted && !sAll.isConflict)
+    let sDeny = agentChatSourcesSummary(for: csRootDeny, in: csAgents, ru: ru)
+    precondition(sDeny.isRestricted && !sDeny.isConflict && sDeny.text.contains("Codex"))
+    let sConf = agentChatSourcesSummary(for: csChildConflict, in: csAgents, ru: ru)
+    precondition(sConf.isRestricted && sConf.isConflict && sConf.text.contains("claude-deny"))
+    precondition(chatSourceToggleAccessibilityLabel(agent: "Claude Code", source: "Codex", ru: ru).contains("Codex"))
+}
+
 // MARK: - TelegramValidation checks (issue #195)
 
 precondition(validateTelegramBotToken("") == .failure(.emptyToken))

@@ -34,10 +34,11 @@ MCP servers
 
 Agents
   ithil agent ls
-  ithil agent add NAME [--scopes a,b] [--project PATH]... [--ttl 720h]   prints the token once
+  ithil agent add NAME [--scopes a,b] [--project PATH]... [--chat-source SRC]... [--ttl 720h]   prints the token once
   ithil agent add NAME --save PATH [--force]   saves it to a 600 file instead
   ithil agent scopes NAME|ID SCOPE...          replace token scopes (prefix '-' denies)
   ithil agent projects NAME|ID PATH... | --clear   restrict archive/sessions to project(s) or clear
+  ithil agent chat-sources NAME|ID SRC... | --clear  restrict visible chat sources (prefix '-' denies) or clear
   ithil agent deny|allow NAME|ID server[:tool] deny or un-deny a server or tool
   ithil agent revoke NAME|ID
   ithil agents                        which agents work through Ithildin

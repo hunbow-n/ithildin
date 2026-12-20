@@ -58,15 +58,16 @@ type Server struct {
 
 // Agent is a client allowed to use the MCP endpoint.
 type Agent struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	TokenHash string    `json:"token_hash"`
-	Scopes    []string  `json:"scopes"`             // "*", "server", "server:tool", "-server", "-server:tool"
-	Projects  []string  `json:"projects,omitempty"` // canonical project root paths; empty means unrestricted unless an ancestor restricts
-	Parent    string    `json:"parent,omitempty"`   // ID of the agent that issued this one
-	Created   time.Time `json:"created"`
-	Expires   time.Time `json:"expires,omitempty"`
-	LastUsed  time.Time `json:"last_used,omitempty"`
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	TokenHash   string    `json:"token_hash"`
+	Scopes      []string  `json:"scopes"`                 // "*", "server", "server:tool", "-server", "-server:tool"
+	Projects    []string  `json:"projects,omitempty"`     // canonical project root paths; empty means unrestricted unless an ancestor restricts
+	ChatSources []string  `json:"chat_sources,omitempty"` // allowed ("claude") or denied ("-codex") chat sources; empty means unrestricted unless an ancestor restricts
+	Parent      string    `json:"parent,omitempty"`       // ID of the agent that issued this one
+	Created     time.Time `json:"created"`
+	Expires     time.Time `json:"expires,omitempty"`
+	LastUsed    time.Time `json:"last_used,omitempty"`
 
 	// ancestors holds the scopes of each ancestor (parent up to root),
 	// populated by Authenticate and ActiveAgent for effective-scope checks.
@@ -74,6 +75,9 @@ type Agent struct {
 	// projectScope is the effective project restriction across this agent and
 	// its ancestors, populated by Authenticate and ActiveAgent.
 	projectScope ProjectScope
+	// sourceScope is the effective chat source restriction across this agent
+	// and its ancestors, populated by Authenticate and ActiveAgent.
+	sourceScope SourceScope
 }
 
 // Settings are box-wide options.
@@ -96,6 +100,9 @@ type Settings struct {
 	// IntegrationProjects remembers customised project restrictions for
 	// integration tokens so re-enabling an integration preserves them.
 	IntegrationProjects map[string][]string `json:"integration_projects,omitempty"`
+	// IntegrationChatSources remembers customised chat source restrictions for
+	// integration tokens so re-enabling an integration preserves them.
+	IntegrationChatSources map[string][]string `json:"integration_chat_sources,omitempty"`
 	// Instructions: agents that get the shared instructions (claude means
 	// every Claude account).
 	Instructions map[string]bool `json:"instructions,omitempty"`

@@ -34,7 +34,7 @@ func mcpURL() string { return "http://" + listenAddr() + "/mcp" }
 // replaceAgent revokes an agent with the same name, then creates it again.
 func replaceAgent(c *client, name string, scopes []string, ttl time.Duration) (agentResp, error) {
 	_ = c.do("DELETE", "/api/agents/"+name, nil, nil)
-	return addAgent(c, name, scopes, nil, ttl)
+	return addAgent(c, name, scopes, nil, nil, ttl)
 }
 
 func run(name string, args ...string) error {
@@ -128,7 +128,7 @@ func cmdRun(args []string) error {
 	}
 	c := mustClient()
 	name := fmt.Sprintf("run-%s-%d", filepath.Base(args[0]), os.Getpid())
-	r, err := addAgent(c, name, []string{"proxy"}, nil, 24*time.Hour)
+	r, err := addAgent(c, name, []string{"proxy"}, nil, nil, 24*time.Hour)
 	if err != nil {
 		return err
 	}

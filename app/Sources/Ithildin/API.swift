@@ -131,12 +131,20 @@ struct AgentInfo: Codable, Identifiable, Hashable {
     var name: String
     var scopes: [String]
     var projects: [String]?
+    var chatSources: [String]?
     var parent: String?
     var created: Date?
     var expires: Date?
 
     var scopeSpec: AgentScopeSpec {
-        AgentScopeSpec(id: id, name: name, scopes: scopes, parent: parent, projects: projects ?? [])
+        AgentScopeSpec(
+            id: id,
+            name: name,
+            scopes: scopes,
+            parent: parent,
+            projects: projects ?? [],
+            chatSources: chatSources ?? []
+        )
     }
 }
 

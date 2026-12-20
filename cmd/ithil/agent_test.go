@@ -281,3 +281,85 @@ func TestAgentProjectsCLI(t *testing.T) {
 		t.Fatal("projects with both --clear and path should fail")
 	}
 }
+
+func TestAgentChatSourcesCLI(t *testing.T) {
+	var createdSources []string
+	agents := []map[string]any{
+		{"id": "p1", "name": "claude", "scopes": []string{"*"}},
+		{"id": "c1", "name": "claude/w1", "parent": "p1", "scopes": []string{"*"}},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/api/agents":
+			var body struct {
+				Name        string   `json:"name"`
+				ChatSources []string `json:"chat_sources"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			createdSources = body.ChatSources
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"agent": map[string]any{"id": "new1", "name": body.Name, "chat_sources": body.ChatSources},
+				"token": "ith_src_tok",
+			})
+		case r.Method == "GET" && r.URL.Path == "/api/agents":
+			_ = json.NewEncoder(w).Encode(agents)
+		case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/api/agents/") && strings.HasSuffix(r.URL.Path, "/chat-sources"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/agents/"), "/chat-sources")
+			var body struct {
+				ChatSources []string `json:"chat_sources"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			for i := range agents {
+				if agents[i]["id"] == id {
+					agents[i]["chat_sources"] = body.ChatSources
+					_ = json.NewEncoder(w).Encode(agents[i])
+					return
+				}
+			}
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	home := t.TempDir()
+	t.Setenv("ITHIL_HOME", home)
+	info, _ := json.Marshal(server.Info{Listen: strings.TrimPrefix(srv.URL, "http://")})
+	for p, b := range map[string][]byte{server.AdminTokenPath(home): []byte("admin"), server.InfoPath(home): info} {
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	out, err := stdout(t, func() error {
+		return cmdAgent([]string{"add", "src-helper", "--scopes", "chats", "--chat-source", "-codex", "--chat-source", "-dsh"})
+	})
+	if err != nil || strings.TrimSpace(out) != "ith_src_tok" {
+		t.Fatalf("add --chat-source: out=%q err=%v", out, err)
+	}
+	if len(createdSources) != 2 || createdSources[0] != "-codex" || createdSources[1] != "-dsh" {
+		t.Fatalf("createdSources = %v", createdSources)
+	}
+
+	out, err = stdout(t, func() error { return cmdAgent([]string{"chat-sources", "claude", "-codex"}) })
+	if err != nil || strings.TrimSpace(out) != "claude: -codex" {
+		t.Fatalf("chat-sources set: out=%q err=%v", out, err)
+	}
+	out, err = stdout(t, func() error { return cmdAgent([]string{"ls"}) })
+	if err != nil || !strings.Contains(out, "-codex") || !strings.Contains(out, "inherited: -codex") {
+		t.Fatalf("ls with chat-sources: out=%q err=%v", out, err)
+	}
+
+	out, err = stdout(t, func() error { return cmdAgent([]string{"chat-sources", "claude", "--clear"}) })
+	if err != nil || strings.TrimSpace(out) != "claude: *" {
+		t.Fatalf("chat-sources clear: out=%q err=%v", out, err)
+	}
+
+	if _, err := stdout(t, func() error { return cmdAgent([]string{"chat-sources", "claude"}) }); err == nil {
+		t.Fatal("chat-sources without args or --clear should fail")
+	}
+	if _, err := stdout(t, func() error { return cmdAgent([]string{"chat-sources", "claude", "--clear", "-codex"}) }); err == nil {
+		t.Fatal("chat-sources with both --clear and source should fail")
+	}
+}

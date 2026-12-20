@@ -416,11 +416,14 @@ func resolveCLIProjects(paths []string) ([]string, error) {
 	return out, nil
 }
 
-func addAgent(c *client, name string, scopes, projects []string, ttl time.Duration) (agentResp, error) {
+func addAgent(c *client, name string, scopes, projects, chatSources []string, ttl time.Duration) (agentResp, error) {
 	var r agentResp
 	body := map[string]any{"name": name, "scopes": scopes, "ttl_hours": ttl.Hours()}
 	if len(projects) > 0 {
 		body["projects"] = projects
+	}
+	if len(chatSources) > 0 {
+		body["chat_sources"] = chatSources
 	}
 	err := c.do("POST", "/api/agents", body, &r)
 	return r, err
@@ -428,7 +431,7 @@ func addAgent(c *client, name string, scopes, projects []string, ttl time.Durati
 
 // addAgentToFile writes the new token to path with mode 0600 instead of
 // printing it, so an agent that runs the command never has it in its chat.
-func addAgentToFile(c *client, name string, scopes, projects []string, ttl time.Duration, path string, force bool) error {
+func addAgentToFile(c *client, name string, scopes, projects, chatSources []string, ttl time.Duration, path string, force bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -455,7 +458,7 @@ func addAgentToFile(c *client, name string, scopes, projects []string, ttl time.
 			os.Remove(f.Name())
 		}
 	}()
-	r, err := addAgent(c, name, scopes, projects, ttl)
+	r, err := addAgent(c, name, scopes, projects, chatSources, ttl)
 	if err != nil {
 		return err
 	}
@@ -496,6 +499,7 @@ type agentItem struct {
 	ID, Name, Parent string
 	Scopes           []string
 	Projects         []string
+	ChatSources      []string `json:"chat_sources"`
 	Created, Expires time.Time
 }
 
@@ -588,9 +592,35 @@ func formatAgentProjects(list []agentItem, a agentItem) string {
 	return "*"
 }
 
+func formatAgentChatSources(list []agentItem, a agentItem) string {
+	if len(a.ChatSources) > 0 {
+		return strings.Join(a.ChatSources, ",")
+	}
+	if a.Parent == "" {
+		return "*"
+	}
+	byID := make(map[string]agentItem, len(list))
+	for _, item := range list {
+		byID[item.ID] = item
+	}
+	visited := map[string]bool{a.ID: true}
+	for pid := a.Parent; pid != "" && !visited[pid]; {
+		visited[pid] = true
+		p, ok := byID[pid]
+		if !ok {
+			break
+		}
+		if len(p.ChatSources) > 0 {
+			return "inherited: " + strings.Join(p.ChatSources, ",")
+		}
+		pid = p.Parent
+	}
+	return "*"
+}
+
 func cmdAgent(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: ithil agent ls|add|scopes|projects|deny|allow|revoke")
+		return errors.New("usage: ithil agent ls|add|scopes|projects|chat-sources|deny|allow|revoke")
 	}
 	c := mustClient()
 	switch args[0] {
@@ -600,7 +630,7 @@ func cmdAgent(args []string) error {
 			return err
 		}
 		w := table()
-		fmt.Fprintln(w, "NAME\tID\tSCOPES\tPROJECTS\tEXPIRES")
+		fmt.Fprintln(w, "NAME\tID\tSCOPES\tPROJECTS\tCHAT SOURCES\tEXPIRES")
 		for _, a := range list {
 			exp := "never"
 			if !a.Expires.IsZero() {
@@ -613,7 +643,7 @@ func cmdAgent(args []string) error {
 			if inh := inheritedDenies(list, a); len(inh) > 0 {
 				sc += " (inherited: " + strings.Join(inh, ",") + ")"
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", a.Name, a.ID, sc, formatAgentProjects(list, a), exp)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", a.Name, a.ID, sc, formatAgentProjects(list, a), formatAgentChatSources(list, a), exp)
 		}
 		return w.Flush()
 	case "add":
@@ -622,21 +652,23 @@ func cmdAgent(args []string) error {
 			return err
 		}
 		rawProjects, rest := flagValues(rest, "--project")
+		rawChatSources, rest := flagValues(rest, "--chat-source")
 		saves, rest := flagValues(rest, "--save")
 		force := slices.Contains(rest, "--force")
 		rest = slices.DeleteFunc(rest, func(a string) bool { return a == "--force" })
 		// An empty --save= must not fall back to printing the token.
-		if len(rest) != 1 || (force && len(saves) == 0) || slices.Contains(saves, "") || slices.Contains(rawProjects, "") {
-			return errors.New("usage: ithil agent add NAME [--scopes a,b] [--project PATH]... [--ttl 720h] [--save PATH [--force]]")
+		if len(rest) != 1 || (force && len(saves) == 0) || slices.Contains(saves, "") || slices.Contains(rawProjects, "") || slices.Contains(rawChatSources, "") {
+			return errors.New("usage: ithil agent add NAME [--scopes a,b] [--project PATH]... [--chat-source SRC]... [--ttl 720h] [--save PATH [--force]]")
 		}
 		projects, err := resolveCLIProjects(rawProjects)
 		if err != nil {
 			return err
 		}
+		chatSources := splitScopeArgs(rawChatSources)
 		if len(saves) > 0 {
-			return addAgentToFile(c, rest[0], scopes, projects, ttl, saves[len(saves)-1], force)
+			return addAgentToFile(c, rest[0], scopes, projects, chatSources, ttl, saves[len(saves)-1], force)
 		}
-		r, err := addAgent(c, rest[0], scopes, projects, ttl)
+		r, err := addAgent(c, rest[0], scopes, projects, chatSources, ttl)
 		if err != nil {
 			return err
 		}
@@ -676,6 +708,34 @@ func cmdAgent(args []string) error {
 			fmt.Printf("%s: *\n", updated.Name)
 		} else {
 			fmt.Printf("%s: %s\n", updated.Name, strings.Join(updated.Projects, ","))
+		}
+		return nil
+	case "chat-sources":
+		const srcUsage = "usage: ithil agent chat-sources NAME|ID SRC... | --clear"
+		if len(args) < 3 {
+			return errors.New(srcUsage)
+		}
+		clearFlag := slices.Contains(args[2:], "--clear")
+		raw := slices.DeleteFunc(append([]string(nil), args[2:]...), func(s string) bool { return s == "--clear" })
+		rules := splitScopeArgs(raw)
+		if clearFlag && len(rules) > 0 || (!clearFlag && len(rules) == 0) {
+			return errors.New(srcUsage)
+		}
+		if clearFlag {
+			rules = []string{}
+		}
+		a, err := findAgent(c, args[1])
+		if err != nil {
+			return err
+		}
+		var updated agentItem
+		if err := c.do("PUT", "/api/agents/"+url.PathEscape(a.ID)+"/chat-sources", map[string]any{"chat_sources": rules}, &updated); err != nil {
+			return err
+		}
+		if len(updated.ChatSources) == 0 {
+			fmt.Printf("%s: *\n", updated.Name)
+		} else {
+			fmt.Printf("%s: %s\n", updated.Name, strings.Join(updated.ChatSources, ","))
 		}
 		return nil
 	case "scopes":

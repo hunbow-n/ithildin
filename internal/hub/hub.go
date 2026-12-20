@@ -821,6 +821,9 @@ func (h *Hub) EnforceScopes() {
 		if cur.ProjectScope().DenyAll() {
 			return ErrUnauthorized
 		}
+		if p.Server == "chats" && cur.SourceScope().DenyAll() {
+			return ErrUnauthorized
+		}
 		return nil
 	})
 }

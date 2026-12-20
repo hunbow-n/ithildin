@@ -306,7 +306,7 @@ func (s *Store) Put(ctx context.Context, t *Thread, projectKey, projectName stri
 		return err
 	}
 	defer insImage.Close()
-	seenText, err := tx.Prepare(`SELECT 1 FROM messages m JOIN threads t ON t.id=m.thread_id WHERE m.hash=? AND m.indexed=1 AND t.project_id=? LIMIT 1`)
+	seenText, err := tx.Prepare(`SELECT 1 FROM messages m JOIN threads t ON t.id=m.thread_id WHERE m.hash=? AND m.indexed=1 AND t.project_id=? AND t.source=? LIMIT 1`)
 	if err != nil {
 		return err
 	}
@@ -360,7 +360,7 @@ func (s *Store) Put(ctx context.Context, t *Thread, projectKey, projectName stri
 			dup := false
 			if len(m.Text) > 512 {
 				var one int
-				dup = seenText.QueryRow(h[:16], pid).Scan(&one) == nil
+				dup = seenText.QueryRow(h[:16], pid, t.Source).Scan(&one) == nil
 			}
 			if !dup {
 				indexed = 1

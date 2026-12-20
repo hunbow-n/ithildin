@@ -109,10 +109,11 @@ func (s *Ithil) Tools() []*mcp.Tool {
 				"and an expiry no later than yours. The result holds the token: pass it to the agent's process environment, " +
 				"never print it, write it to a log or show it to a model. Revoking your token revokes the tokens you issued.",
 			InputSchema: obj(map[string]*jsonschema.Schema{
-				"name":      str("Suffix of the agent's name: letters, digits, '-', '_', '.'"),
-				"scopes":    {Type: "array", Items: &jsonschema.Schema{Type: "string"}, Description: `"*", "server" or "server:tool", each covered by your scopes`},
-				"projects":  {Type: "array", Items: &jsonschema.Schema{Type: "string"}, Description: "Optional absolute project paths to restrict chat archive and live session access; inherits your projects when omitted and may only narrow them"},
-				"ttl_hours": {Type: "number", Description: "Lifetime in hours; omit to end with your token"},
+				"name":         str("Suffix of the agent's name: letters, digits, '-', '_', '.'"),
+				"scopes":       {Type: "array", Items: &jsonschema.Schema{Type: "string"}, Description: `"*", "server" or "server:tool", each covered by your scopes`},
+				"projects":     {Type: "array", Items: &jsonschema.Schema{Type: "string"}, Description: "Optional absolute project paths to restrict chat archive and live session access; inherits your projects when omitted and may only narrow them"},
+				"chat_sources": {Type: "array", Items: &jsonschema.Schema{Type: "string"}, Description: `Optional chat source rules ("claude", "-codex", ...) to restrict chat archive and live session access; inherits your rules when omitted and may only narrow them`},
+				"ttl_hours":    {Type: "number", Description: "Lifetime in hours; omit to end with your token"},
 			}, "name", "scopes")},
 		{Name: "revoke_agent",
 			Description: "Revoke a token you issued, directly or deeper, with every token it issued. Their calls waiting for approval are denied.",
@@ -195,10 +196,11 @@ func (s *Ithil) Call(ctx context.Context, agent vault.Agent, tool string, args j
 		return text(s.AgentApprovals(agent)), nil
 	case "issue_agent":
 		var in struct {
-			Name     string   `json:"name"`
-			Scopes   []string `json:"scopes"`
-			Projects []string `json:"projects"`
-			TTLHours float64  `json:"ttl_hours"`
+			Name        string   `json:"name"`
+			Scopes      []string `json:"scopes"`
+			Projects    []string `json:"projects"`
+			ChatSources []string `json:"chat_sources"`
+			TTLHours    float64  `json:"ttl_hours"`
 		}
 		if err := json.Unmarshal(args, &in); err != nil {
 			return nil, err
@@ -214,13 +216,16 @@ func (s *Ithil) Call(ctx context.Context, agent vault.Agent, tool string, args j
 				return nil, err
 			}
 		}
-		a, tok, err := s.Hub.Store.AddChildWithProjects(agent.ID, in.Name, in.Scopes, projects, time.Duration(in.TTLHours*float64(time.Hour)))
+		a, tok, err := s.Hub.Store.AddChildWithRestrictions(agent.ID, in.Name, in.Scopes, projects, in.ChatSources, time.Duration(in.TTLHours*float64(time.Hour)))
 		if err != nil {
 			return nil, err
 		}
 		out := map[string]any{"id": a.ID, "name": a.Name, "scopes": a.Scopes, "token": tok}
 		if len(a.Projects) > 0 {
 			out["projects"] = a.Projects
+		}
+		if len(a.ChatSources) > 0 {
+			out["chat_sources"] = a.ChatSources
 		}
 		if !a.Expires.IsZero() {
 			out["expires"] = a.Expires

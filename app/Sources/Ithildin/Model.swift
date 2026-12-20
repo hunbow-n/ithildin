@@ -176,6 +176,19 @@ final class Store: ObservableObject {
         return updated
     }
 
+    func updateAgentChatSources(_ id: String, _ chatSources: [String]) async throws -> AgentInfo {
+        let updated: AgentInfo = try await API.shared.call(
+            "PUT",
+            "/api/agents/\(API.segment(id))/chat-sources",
+            body: ["chat_sources": chatSources]
+        )
+        if let i = agents.firstIndex(where: { $0.id == updated.id }) {
+            agents[i] = updated
+        }
+        await refresh()
+        return updated
+    }
+
     func decide(_ id: String, allow: Bool) {
         act { try await API.shared.send("POST", "/api/approvals/\(id)", body: ["allow": allow]) }
         pending.removeAll { $0.id == id }

@@ -41,6 +41,29 @@ means unrestricted for backward compatibility):
 - Changing a token's (or any ancestor's) `projects` immediately closes its
   `GET /events` stream so the client reconnects with a clean snapshot.
 
+## Source-scoped tokens
+
+An agent token can also restrict which chat sources (`claude`, `codex`, `qwen`,
+`opencode`, `dsh`, `antigravity`) it sees (`chat_sources` on the token,
+orthogonal to tool `scopes` and `projects`; empty on a root token means all
+sources for backward compatibility):
+
+- Prefixing a source with `-` (e.g. `["-codex"]`) denies only those sources
+  while keeping future sources visible; positive names (e.g. `["claude",
+  "qwen"]`) form an allowlist. Denies always override allows.
+- Child tokens inherit their parent's source restrictions (including children
+  issued earlier) and can only narrow them; an empty intersection evaluates to
+  deny-all.
+- Filtering applies consistently across `chats__search`, `chats__list_threads`,
+  `chats__list_projects`, `chats__get_thread`, `chats__resume`, `chats__status`,
+  `ithil__status`, `chats__active`, and `GET /events`. Restricted status calls
+  omit global `last_sync` counters/errors, direct lookups by ID return `no
+  thread ...`, and changing a token's (or ancestor's) `chat_sources` closes
+  open `GET /events` streams immediately.
+- FTS long-message deduplication is scoped per `(project_id, source)` so an
+  identical pasted block in a denied source does not hide a matching thread in
+  an allowed source (applies to newly imported/updated threads).
+
 ## Storage
 
 - One SQLite file, `chats.ith`, encrypted page by page (Adiantum VFS, key

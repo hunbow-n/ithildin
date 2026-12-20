@@ -150,9 +150,9 @@ func (d *Daemon) proxyBase() string {
 }
 
 // issue revokes an agent token by name and creates a new one.
-func (d *Daemon) issue(name string, scopes, projects []string) (string, error) {
+func (d *Daemon) issue(name string, scopes, projects, chatSources []string) (string, error) {
 	_ = d.Hub.RevokeAgent(name, "")
-	_, tok, err := d.Store.AddAgentWithProjects(name, scopes, projects, 0)
+	_, tok, err := d.Store.AddAgentWithRestrictions(name, scopes, projects, chatSources, 0)
 	return tok, err
 }
 
@@ -186,6 +186,25 @@ func (d *Daemon) integrationProjects(name string) []string {
 		}
 	}
 	if saved := st.Settings.IntegrationProjects[name]; len(saved) > 0 {
+		return append([]string(nil), saved...)
+	}
+	return nil
+}
+
+// integrationChatSources returns the chat source restrictions to use when
+// (re-)issuing an integration token: the existing agent's chat sources if
+// present, otherwise remembered rules from Settings.IntegrationChatSources.
+func (d *Daemon) integrationChatSources(name string) []string {
+	st := d.Store.Snapshot()
+	for _, ag := range st.Agents {
+		if ag.Name == name {
+			if len(ag.ChatSources) > 0 {
+				return append([]string(nil), ag.ChatSources...)
+			}
+			return nil
+		}
+	}
+	if saved := st.Settings.IntegrationChatSources[name]; len(saved) > 0 {
 		return append([]string(nil), saved...)
 	}
 	return nil
@@ -229,6 +248,25 @@ func (d *Daemon) syncIntegrationProjects(name string, projects []string) {
 	})
 }
 
+// syncIntegrationChatSources updates Settings.IntegrationChatSources when an
+// integration token's chat sources are edited, so re-enabling preserves them.
+func (d *Daemon) syncIntegrationChatSources(name string, chatSources []string) {
+	if !d.isIntegrationTokenName(name) {
+		return
+	}
+	_ = d.Store.Update(func(st *vault.State) error {
+		if len(chatSources) == 0 {
+			delete(st.Settings.IntegrationChatSources, name)
+			return nil
+		}
+		if st.Settings.IntegrationChatSources == nil {
+			st.Settings.IntegrationChatSources = map[string][]string{}
+		}
+		st.Settings.IntegrationChatSources[name] = append([]string(nil), chatSources...)
+		return nil
+	})
+}
+
 func (d *Daemon) isIntegrationTokenName(name string) bool {
 	if strings.HasPrefix(name, "ccp-") && !strings.HasSuffix(name, "-proxy") {
 		return true
@@ -243,6 +281,7 @@ func (d *Daemon) rememberIntegrationScopes(name string) {
 		if ag.Name == name {
 			d.syncIntegrationScopes(name, ag.Scopes)
 			d.syncIntegrationProjects(name, ag.Projects)
+			d.syncIntegrationChatSources(name, ag.ChatSources)
 			return
 		}
 	}
@@ -331,7 +370,7 @@ func (d *Daemon) applyIntegration(a agents.Agent, force bool) error {
 	}
 	st := a.Status()
 	if force || !st.MCP || !d.validIntegrationToken(a.Name(), st.MCPToken) {
-		tok, err := d.issue(a.Name(), d.integrationScopes(a.Name()), d.integrationProjects(a.Name()))
+		tok, err := d.issue(a.Name(), d.integrationScopes(a.Name()), d.integrationProjects(a.Name()), d.integrationChatSources(a.Name()))
 		if err != nil {
 			return err
 		}
@@ -340,7 +379,7 @@ func (d *Daemon) applyIntegration(a agents.Agent, force bool) error {
 		}
 	}
 	if st.CanMask && (force || !st.Masking || !d.validIntegrationToken(a.Name()+"-proxy", st.MaskingToken)) {
-		tok, err := d.issue(a.Name()+"-proxy", []string{"proxy"}, nil)
+		tok, err := d.issue(a.Name()+"-proxy", []string{"proxy"}, nil, nil)
 		if err != nil {
 			return err
 		}

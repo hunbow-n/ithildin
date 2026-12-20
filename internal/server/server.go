@@ -333,14 +333,14 @@ func (d *Daemon) resolveProjects(paths []string) ([]string, error) {
 }
 
 func (d *Daemon) boxStatus() map[string]any {
-	return d.boxStatusScoped(vault.ProjectScope{})
+	return d.boxStatusScoped(vault.ProjectScope{}, vault.SourceScope{})
 }
 
 func (d *Daemon) boxStatusFor(agent vault.Agent) map[string]any {
-	return d.boxStatusScoped(agent.ProjectScope())
+	return d.boxStatusScoped(agent.ProjectScope(), agent.SourceScope())
 }
 
-func (d *Daemon) boxStatusScoped(scope vault.ProjectScope) map[string]any {
+func (d *Daemon) boxStatusScoped(scope vault.ProjectScope, sources vault.SourceScope) map[string]any {
 	st := d.Store.Snapshot()
 	ts := d.Tunlock.Status()
 	gate := ""
@@ -362,7 +362,7 @@ func (d *Daemon) boxStatusScoped(scope vault.ProjectScope) map[string]any {
 		"agents":       len(st.Agents),
 		"pending":      len(pending),
 		"vault":        d.Store.Path(),
-		"chats":        d.chatStatusScoped(scope),
+		"chats":        d.chatStatusScoped(scope, sources),
 		"audit":        d.Audit.Status(),
 	}
 }
@@ -563,10 +563,11 @@ func (d *Daemon) sessions(ctx context.Context) []chats.Session {
 func (d *Daemon) sessionsFor(ctx context.Context, agent vault.Agent) []chats.Session {
 	ss := d.markApprovals(d.Live.Sessions(ctx))
 	scope := agent.ProjectScope()
-	if scope.Restricted {
+	srcScope := agent.SourceScope()
+	if scope.Restricted || srcScope.Restricted {
 		filtered := make([]chats.Session, 0, len(ss))
 		for _, s := range ss {
-			if scope.Allows(s.ProjectKey) {
+			if scope.Allows(s.ProjectKey) && srcScope.Allows(s.Source) {
 				filtered = append(filtered, s)
 			}
 		}
@@ -643,11 +644,12 @@ func markApprovalsScoped(ss []chats.Session, pending []hub.Pending, timeout time
 			return -1
 		}
 		if len(candidates) > 1 {
-			// Do not guess-bind across different projects when multiple
-			// sessions run the same tool simultaneously.
+			// Do not guess-bind across different projects or sources when
+			// multiple sessions run the same tool simultaneously.
 			firstKey := ss[candidates[0]].ProjectKey
+			firstSrc := ss[candidates[0]].Source
 			for _, idx := range candidates[1:] {
-				if ss[idx].ProjectKey != firstKey {
+				if ss[idx].ProjectKey != firstKey || ss[idx].Source != firstSrc {
 					return -1
 				}
 			}
@@ -684,6 +686,7 @@ const argsPreview = 500 // runes of arguments in a session's approval request
 func (d *Daemon) agentApprovals(a vault.Agent) any {
 	out := []chats.PendingApproval{}
 	scope := a.ProjectScope()
+	srcScope := a.SourceScope()
 	for _, p := range d.Hub.Approvals.List() {
 		if !d.Store.Descends(p.AgentID(), a.ID) {
 			continue
@@ -700,6 +703,11 @@ func (d *Daemon) agentApprovals(a vault.Agent) any {
 				if pk, known := d.sessionProjectKey(p.Session); known && !scope.Allows(pk) {
 					continue
 				}
+			}
+		}
+		if srcScope.Restricted && p.Session != "" {
+			if src, _, ok := strings.Cut(p.Session, ":"); ok && !srcScope.Allows(src) {
+				continue
 			}
 		}
 		// Full masking: the list can reach a model, as chats__active does.
@@ -731,14 +739,14 @@ func shorten(s string, n int) string {
 }
 
 func (d *Daemon) chatStatus() map[string]any {
-	return d.chatStatusScoped(vault.ProjectScope{})
+	return d.chatStatusScoped(vault.ProjectScope{}, vault.SourceScope{})
 }
 
-func (d *Daemon) chatStatusScoped(scope vault.ProjectScope) map[string]any {
+func (d *Daemon) chatStatusScoped(scope vault.ProjectScope, sources vault.SourceScope) map[string]any {
 	if d.Chats == nil {
 		return map[string]any{"enabled": false}
 	}
-	st, _ := d.Chats.Scoped(scope).Stats()
+	st, _ := d.Chats.ScopedFor(scope, sources).Stats()
 	out := map[string]any{
 		"enabled":      true,
 		"threads":      st.Threads,
@@ -746,7 +754,7 @@ func (d *Daemon) chatStatusScoped(scope vault.ProjectScope) map[string]any {
 		"by_source":    st.BySource,
 		"stored_bytes": st.ZBytes,
 	}
-	if !scope.Restricted {
+	if !scope.Restricted && !sources.Restricted {
 		out["last_sync"] = d.Sync.Last()
 	}
 	return out

@@ -7,6 +7,7 @@ struct AgentScopeSpec: Equatable, Hashable {
     var scopes: [String]
     var parent: String?
     var projects: [String] = []
+    var chatSources: [String] = []
 }
 
 /// Built-in tools reachable only by exact scope, never by "*" or server name (matches vault.explicitTools).

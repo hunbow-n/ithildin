@@ -333,6 +333,7 @@ func unifiedAccessSummary(
     ru: Bool
 ) -> UnifiedAccessSummary {
     let proj = agentProjectSummary(for: agent, in: agents, ru: ru)
+    let src = agentChatSourcesSummary(for: agent, in: agents, ru: ru)
     var parts: [String] = []
     var serversRestricted = false
 
@@ -352,15 +353,21 @@ func unifiedAccessSummary(
     }
 
     parts.append(proj.text)
+    if src.isRestricted {
+        parts.append(src.text)
+    }
 
     var tipParts: [String] = [agentEffectiveScopesSummary(agent, in: agents, ru: ru)]
     if !proj.fullPaths.isEmpty {
         tipParts.append(proj.fullPaths.joined(separator: "\n"))
     }
+    if src.isRestricted {
+        tipParts.append(src.text)
+    }
     return UnifiedAccessSummary(
         text: parts.joined(separator: " · "),
-        isRestricted: serversRestricted || proj.isRestricted,
-        isConflict: proj.isConflict,
+        isRestricted: serversRestricted || proj.isRestricted || src.isRestricted,
+        isConflict: proj.isConflict || src.isConflict,
         tooltip: tipParts.joined(separator: "\n")
     )
 }

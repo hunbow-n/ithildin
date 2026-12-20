@@ -127,7 +127,8 @@ func (c *Chats) Call(ctx context.Context, agent vault.Agent, tool string, args j
 		}
 	}
 	scope := agent.ProjectScope()
-	st := c.Store.Scoped(scope)
+	sourceScope := agent.SourceScope()
+	st := c.Store.ScopedFor(scope, sourceScope)
 	switch tool {
 	case "search":
 		if in.Limit <= 0 || in.Limit > 30 {
@@ -244,7 +245,7 @@ func (c *Chats) Call(ctx context.Context, agent vault.Agent, tool string, args j
 			return nil, err
 		}
 		out := map[string]any{"archive": stats}
-		if c.Sync != nil && !scope.Restricted {
+		if c.Sync != nil && !scope.Restricted && !sourceScope.Restricted {
 			out["last_sync"] = c.Sync.Last()
 		}
 		return text(out), nil
