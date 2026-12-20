@@ -833,8 +833,8 @@ struct AgentsView: View {
         let profiles = claudeProfileAgents(from: specs).compactMap { byID[$0.id] }
 
         Card(title: T("Connected agents", "Подключённые агенты")) {
-            Text(T("Turn an agent on to connect its MCP servers, model masking and chat archive through Ithildin. Use Access to limit which servers or projects it can reach.",
-                   "Включите агента, чтобы подключить его к MCP-серверам, маскированию и архиву чатов через Ithildin. Кнопкой «Доступ» можно ограничить его серверы и проекты."))
+            Text(T("Turn an agent on to connect its MCP servers, model masking and chat archive through Ithildin. Use Access to limit which servers, projects or chat sources it can reach.",
+                   "Включите агента, чтобы подключить его к MCP-серверам, маскированию и архиву чатов через Ithildin. Кнопкой «Доступ» можно ограничить его серверы, проекты и источники чатов."))
                 .font(.caption).foregroundStyle(.secondary)
             ForEach(store.integrations) { it in
                 let ag = it.enabled ? byName[it.name] : nil
@@ -1335,9 +1335,108 @@ struct ProjectPickerSection: View {
     }
 }
 
+struct ChatSourcesPickerSection: View {
+    var agentTitle: String
+    @Binding var mode: ChatSourceEditMode
+    @Binding var enabled: Set<String>
+    var canUseDenylist: Bool
+    var restrictingAncestor: String?
+    var ancestorScope: AgentChatSourceScope
+    var ancestorDenyAll: Bool
+    var chatsServerDisabled: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(T("Visible chat sources", "Видимые источники чатов"))
+                .font(.headline)
+
+            if chatsServerDisabled {
+                Text(T("The chats MCP server is currently turned off for this agent in the MCP servers tab.",
+                       "MCP-сервер chats сейчас отключён для этого агента во вкладке «MCP-серверы»."))
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            if let anc = restrictingAncestor {
+                Text(T("Limited by parent token \(anc): you can only narrow the visible sources further.",
+                       "Ограничено родительским токеном \(anc): можно только дополнительно сузить видимые источники."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Picker("", selection: $mode) {
+                if canUseDenylist {
+                    Text(T("All except turned off", "Все, кроме выключенных")).tag(ChatSourceEditMode.denylist)
+                }
+                Text(T("Only selected", "Только выбранные")).tag(ChatSourceEditMode.allowlist)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .disabled(!canUseDenylist || ancestorDenyAll)
+
+            if ancestorDenyAll {
+                Text(T("Parent has no allowed chat sources. Update the parent token first.",
+                       "У родительского токена нет разрешённых источников чатов. Сначала обновите родителя."))
+                    .font(.callout)
+                    .foregroundStyle(.red)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(knownChatSources) { src in
+                        let allowedByParent = ancestorScope.allows(src.id)
+                        let binding = Binding<Bool>(
+                            get: { allowedByParent && enabled.contains(src.id) },
+                            set: { on in
+                                if on {
+                                    enabled.insert(src.id)
+                                } else {
+                                    enabled.remove(src.id)
+                                }
+                            }
+                        )
+                        HStack {
+                            Toggle(isOn: binding) {
+                                HStack(spacing: 6) {
+                                    Text(src.title)
+                                    Text(src.id)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .disabled(!allowedByParent)
+                            .accessibilityLabel(chatSourceToggleAccessibilityLabel(agent: agentTitle, source: src.title, ru: Lang.ru))
+                            Spacer()
+                            if !allowedByParent, let anc = restrictingAncestor {
+                                Text(T("blocked by \(anc)", "запрещено в \(anc)"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.03)))
+
+                if enabled.isEmpty {
+                    Text(T("Keep at least one source enabled, or disable the chats server in the MCP servers tab to hide all chats.",
+                           "Оставьте хотя бы один источник включённым, или отключите сервер chats во вкладке «MCP-серверы», чтобы скрыть все чаты."))
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            Text(T("Restriction applies to the token — for example, to all sessions and profiles of Claude Code. In \"All except turned off\" mode, future chat sources stay visible.",
+                   "Ограничение действует на токен — например, на все сессии и профили Claude Code. В режиме «Все, кроме выключенных» новые источники чатов будут видны автоматически."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct AgentAccessSheet: View {
     private enum AccessTab: String, CaseIterable {
-        case servers, projects
+        case servers, projects, chatSources
     }
 
     @EnvironmentObject var store: Store
@@ -1350,6 +1449,8 @@ struct AgentAccessSheet: View {
     @State private var archiveUnavailable = false
     @State private var restricted = false
     @State private var selected: [String] = []
+    @State private var sourceMode: ChatSourceEditMode = .denylist
+    @State private var enabledSources: Set<String> = Set(knownChatSources.map(\.id))
     @State private var initialized = false
     @State private var saving = false
     @State private var error: String?
@@ -1362,13 +1463,24 @@ struct AgentAccessSheet: View {
     private var editorState: ProjectEditorState {
         buildProjectEditorState(for: currentAgent.scopeSpec, in: allSpecs, archiveProjects: archiveProjects)
     }
+    private var sourceEditorState: ChatSourceEditorState {
+        buildChatSourceEditorState(for: currentAgent.scopeSpec, in: allSpecs)
+    }
+    private var chatsServerDisabled: Bool {
+        !effectiveServerAccess(scopes: currentAgent.scopes, server: "chats", toolNames: ["search", "list_threads", "get_thread", "list_projects", "resume", "status", "active"]).isAllowed
+    }
     private var canSaveProjects: Bool {
         if saving || editorState.ancestorDenyAll { return false }
         return restricted ? !selected.isEmpty : editorState.canClear
     }
+    private var canSaveChatSources: Bool {
+        if saving || sourceEditorState.ancestorDenyAll { return false }
+        return !enabledSources.isEmpty
+    }
 
     var body: some View {
         let state = editorState
+        let srcState = sourceEditorState
         VStack(alignment: .leading, spacing: 12) {
             Text(T("Access for \(displayTitle)", "Доступ для \(displayTitle)"))
                 .font(.title3.bold())
@@ -1376,6 +1488,7 @@ struct AgentAccessSheet: View {
             Picker("", selection: $tab) {
                 Text(T("MCP servers", "MCP-серверы")).tag(AccessTab.servers)
                 Text(T("Projects", "Проекты")).tag(AccessTab.projects)
+                Text(T("Chat sources", "Источники чатов")).tag(AccessTab.chatSources)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -1405,7 +1518,7 @@ struct AgentAccessSheet: View {
                     Button(T("Done", "Готово")) { dismiss() }
                         .buttonStyle(.borderedProminent)
                 }
-            } else {
+            } else if tab == .projects {
                 ProjectPickerSection(
                     restricted: $restricted,
                     selected: $selected,
@@ -1435,6 +1548,30 @@ struct AgentAccessSheet: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(!canSaveProjects)
                 }
+            } else {
+                ChatSourcesPickerSection(
+                    agentTitle: displayTitle,
+                    mode: $sourceMode,
+                    enabled: $enabledSources,
+                    canUseDenylist: srcState.canUseDenylist,
+                    restrictingAncestor: srcState.restrictingAncestor,
+                    ancestorScope: srcState.ancestorScope,
+                    ancestorDenyAll: srcState.ancestorDenyAll,
+                    chatsServerDisabled: chatsServerDisabled
+                )
+
+                if let error {
+                    Text(error).foregroundStyle(.red).font(.caption)
+                }
+
+                HStack {
+                    Spacer()
+                    Button(T("Cancel", "Отмена")) { dismiss() }
+                        .disabled(saving)
+                    Button(T("Save", "Сохранить")) { saveChatSources() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!canSaveChatSources)
+                }
             }
         }
         .padding(20)
@@ -1446,6 +1583,9 @@ struct AgentAccessSheet: View {
             let st = editorState
             restricted = st.initialRestricted
             selected = st.initialSelected
+            let sst = sourceEditorState
+            sourceMode = sst.initialMode
+            enabledSources = sst.initialEnabled
         }
         .task {
             loadingArchive = true
@@ -1469,6 +1609,25 @@ struct AgentAccessSheet: View {
             defer { saving = false }
             do {
                 _ = try await store.updateAgentProjects(currentAgent.id, payload)
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func saveChatSources() {
+        saving = true
+        error = nil
+        let payload = buildChatSourceRules(
+            mode: sourceMode,
+            enabled: enabledSources,
+            ancestor: sourceEditorState.ancestorScope
+        )
+        Task {
+            defer { saving = false }
+            do {
+                _ = try await store.updateAgentChatSources(currentAgent.id, payload)
                 dismiss()
             } catch {
                 self.error = error.localizedDescription

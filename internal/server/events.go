@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,6 +39,7 @@ const eventBuffer = 256
 type watchedEvent struct {
 	ev         SessionEvent
 	projectKey string
+	source     string
 }
 
 // sessionWatch polls running sessions for GET /events subscribers: only while
@@ -165,6 +167,7 @@ func diffWatchedSessions(prev map[string]watchedEvent, ss []chats.Session) (map[
 				WaitingFor: s.WaitingFor, StateSince: s.StateSince, Approval: s.Approval,
 			},
 			projectKey: s.ProjectKey,
+			source:     s.Source,
 		}
 		next[cur.ev.Session] = cur
 		p, ok := prev[cur.ev.Session]
@@ -178,6 +181,7 @@ func diffWatchedSessions(prev map[string]watchedEvent, ss []chats.Session) (map[
 			out = append(out, watchedEvent{
 				ev:         SessionEvent{Session: cur.ev.Session, State: "ended"},
 				projectKey: p.projectKey,
+				source:     p.source,
 			})
 			out = append(out, cur)
 			continue
@@ -197,6 +201,7 @@ func diffWatchedSessions(prev map[string]watchedEvent, ss []chats.Session) (map[
 		out = append(out, watchedEvent{
 			ev:         SessionEvent{Session: k, State: "ended"},
 			projectKey: prev[k].projectKey,
+			source:     prev[k].source,
 		})
 	}
 	return next, out
@@ -208,7 +213,8 @@ func diffWatchedSessions(prev map[string]watchedEvent, ss []chats.Session) (map[
 func diffSessions(prev map[string]SessionEvent, ss []chats.Session) (map[string]SessionEvent, []SessionEvent) {
 	wprev := make(map[string]watchedEvent, len(prev))
 	for k, ev := range prev {
-		wprev[k] = watchedEvent{ev: ev}
+		src, _, _ := strings.Cut(ev.Session, ":")
+		wprev[k] = watchedEvent{ev: ev, source: src}
 	}
 	wnext, wevs := diffWatchedSessions(wprev, ss)
 	next := make(map[string]SessionEvent, len(wnext))
@@ -252,6 +258,7 @@ func (d *Daemon) events(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	initialScope := a.ProjectScope()
+	initialSourceScope := a.SourceScope()
 	scopesCh := d.scopesChangedCh()
 	ch, cancel := d.subscribe()
 	defer cancel()
@@ -293,7 +300,7 @@ func (d *Daemon) events(w http.ResponseWriter, r *http.Request) {
 	tok := bearer(r)
 	curAgent := func() (vault.Agent, bool) {
 		cur, err := d.Store.Authenticate(tok)
-		if err != nil || !canWatchSessions(cur) || !cur.ProjectScope().Equal(initialScope) {
+		if err != nil || !canWatchSessions(cur) || !cur.ProjectScope().Equal(initialScope) || !cur.SourceScope().Equal(initialSourceScope) {
 			return vault.Agent{}, false
 		}
 		return cur, true
@@ -323,7 +330,7 @@ func (d *Daemon) events(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			if !cur.AllowsProject(wev.projectKey) {
+			if !cur.AllowsProject(wev.projectKey) || !cur.AllowsSource(wev.source) {
 				continue
 			}
 			b, _ := json.Marshal(wev.ev)

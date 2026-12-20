@@ -288,10 +288,11 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 	})
 	h("POST /api/agents", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Name     string   `json:"name"`
-			Scopes   []string `json:"scopes"`
-			Projects []string `json:"projects"`
-			TTLHours float64  `json:"ttl_hours"`
+			Name        string   `json:"name"`
+			Scopes      []string `json:"scopes"`
+			Projects    []string `json:"projects"`
+			ChatSources []string `json:"chat_sources"`
+			TTLHours    float64  `json:"ttl_hours"`
 		}
 		if err := readJSON(r, &in); err != nil {
 			fail(w, 400, err)
@@ -302,7 +303,7 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			fail(w, 400, err)
 			return
 		}
-		a, tok, err := d.Store.AddAgentWithProjects(in.Name, in.Scopes, projects, time.Duration(in.TTLHours*float64(time.Hour)))
+		a, tok, err := d.Store.AddAgentWithRestrictions(in.Name, in.Scopes, projects, in.ChatSources, time.Duration(in.TTLHours*float64(time.Hour)))
 		if err != nil {
 			fail(w, 400, err)
 			return
@@ -375,6 +376,38 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			Actor:   "admin",
 			Before:  oldProjects,
 			After:   updated.Projects,
+		})
+		updated.TokenHash = ""
+		writeJSON(w, 200, updated)
+	})
+	h("PUT /api/agents/{id}/chat-sources", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ChatSources []string `json:"chat_sources"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		oldSources, updated, err := d.Store.SetAgentChatSources(r.PathValue("id"), in.ChatSources)
+		if err != nil {
+			code := 400
+			if errors.Is(err, vault.ErrNoAgent) {
+				code = 404
+			}
+			fail(w, code, err)
+			return
+		}
+		d.syncIntegrationChatSources(updated.Name, updated.ChatSources)
+		d.Hub.EnforceScopes()
+		d.notifyScopesChanged()
+		d.Audit.Add(hub.Event{
+			Kind:    "system",
+			Agent:   updated.Name,
+			Tool:    "agent.chat_sources",
+			Outcome: "ok",
+			Actor:   "admin",
+			Before:  oldSources,
+			After:   updated.ChatSources,
 		})
 		updated.TokenHash = ""
 		writeJSON(w, 200, updated)
@@ -461,6 +494,9 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			}
 			if s.IntegrationProjects == nil {
 				s.IntegrationProjects = st.Settings.IntegrationProjects
+			}
+			if s.IntegrationChatSources == nil {
+				s.IntegrationChatSources = st.Settings.IntegrationChatSources
 			}
 			if s.Instructions == nil {
 				s.Instructions = st.Settings.Instructions

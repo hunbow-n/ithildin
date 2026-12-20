@@ -211,6 +211,292 @@ func (a Agent) AllowsProject(projectKey string) bool {
 	return a.ProjectScope().Allows(projectKey)
 }
 
+// KnownChatSources lists every chat archive / live session source supported by
+// Ithildin. It is the single source of truth for validation and UI controls.
+var KnownChatSources = []string{"claude", "codex", "qwen", "opencode", "dsh", "antigravity"}
+
+// IsKnownChatSource reports whether src is a recognised chat source identifier.
+func IsKnownChatSource(src string) bool {
+	return slices.Contains(KnownChatSources, src)
+}
+
+// ValidateChatSource checks a single chat source rule ("claude" or "-codex")
+// and returns its canonical form.
+func ValidateChatSource(rule string) (string, error) {
+	if rule == "" {
+		return "", errors.New("empty chat source")
+	}
+	if strings.ContainsAny(rule, " \t\r\n") {
+		return "", fmt.Errorf("invalid chat source %q: contains whitespace", rule)
+	}
+	if name, isDeny := strings.CutPrefix(rule, "-"); isDeny {
+		if name == "" {
+			return "", fmt.Errorf("invalid chat source %q: empty source after '-'", rule)
+		}
+		if !IsKnownChatSource(name) {
+			return "", fmt.Errorf("unknown chat source %q (known: %s)", name, strings.Join(KnownChatSources, ", "))
+		}
+		return "-" + name, nil
+	}
+	if !IsKnownChatSource(rule) {
+		return "", fmt.Errorf("unknown chat source %q (known: %s)", rule, strings.Join(KnownChatSources, ", "))
+	}
+	return rule, nil
+}
+
+// NormalizeChatSources validates chat source rules and removes duplicates
+// while preserving order. An empty list means unrestricted.
+func NormalizeChatSources(rules []string) ([]string, error) {
+	if len(rules) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(rules))
+	for _, r := range rules {
+		norm, err := ValidateChatSource(r)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Contains(out, norm) {
+			out = append(out, norm)
+		}
+	}
+	return out, nil
+}
+
+// SourceScope is the effective chat source restriction computed across an agent
+// and every ancestor in its chain.
+// When Restricted is false, all sources are allowed.
+// When Restricted is true and AllowOnly is false, all sources except Denied are
+// allowed (future sources stay visible).
+// When Restricted is true and AllowOnly is true, only sources in Allowed are
+// allowed (Denied is already subtracted so the representation is canonical); an
+// empty Allowed map means deny-all.
+type SourceScope struct {
+	Restricted bool
+	AllowOnly  bool
+	Allowed    map[string]struct{}
+	Denied     map[string]struct{}
+}
+
+// Allows reports whether source is permitted under this scope.
+// Empty source is never allowed when Restricted is true.
+func (s SourceScope) Allows(source string) bool {
+	if !s.Restricted {
+		return true
+	}
+	if source == "" {
+		return false
+	}
+	if s.AllowOnly {
+		_, ok := s.Allowed[source]
+		return ok
+	}
+	_, denied := s.Denied[source]
+	return !denied
+}
+
+// DenyAll reports whether the scope is restricted to an empty allowlist.
+func (s SourceScope) DenyAll() bool {
+	return s.Restricted && s.AllowOnly && len(s.Allowed) == 0
+}
+
+// AllowedKeys returns the sorted allowed source names when AllowOnly is true,
+// or nil otherwise.
+func (s SourceScope) AllowedKeys() []string {
+	if !s.Restricted || !s.AllowOnly || len(s.Allowed) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.Allowed))
+	for k := range s.Allowed {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// DeniedKeys returns the sorted denied source names when AllowOnly is false,
+// or nil otherwise.
+func (s SourceScope) DeniedKeys() []string {
+	if !s.Restricted || s.AllowOnly || len(s.Denied) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.Denied))
+	for k := range s.Denied {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Rules returns the canonical rule list representing this scope ("claude" for
+// allowlist entries, "-codex" for denylist entries, or nil when unrestricted).
+func (s SourceScope) Rules() []string {
+	if !s.Restricted {
+		return nil
+	}
+	if s.AllowOnly {
+		return s.AllowedKeys()
+	}
+	denied := s.DeniedKeys()
+	out := make([]string, 0, len(denied))
+	for _, k := range denied {
+		out = append(out, "-"+k)
+	}
+	return out
+}
+
+// Equal reports whether two scopes grant the exact same chat source access.
+func (s SourceScope) Equal(other SourceScope) bool {
+	if s.Restricted != other.Restricted || s.AllowOnly != other.AllowOnly {
+		return false
+	}
+	if len(s.Allowed) != len(other.Allowed) || len(s.Denied) != len(other.Denied) {
+		return false
+	}
+	for k := range s.Allowed {
+		if _, ok := other.Allowed[k]; !ok {
+			return false
+		}
+	}
+	for k := range s.Denied {
+		if _, ok := other.Denied[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// Covers checks that child does not grant access beyond s.
+func (s SourceScope) Covers(child SourceScope) error {
+	if !s.Restricted {
+		return nil
+	}
+	if !child.Restricted {
+		return errors.New("cannot remove chat source restriction on a child of a restricted parent")
+	}
+	if s.AllowOnly {
+		if !child.AllowOnly {
+			return errors.New("chat source restriction is wider than parent's allowed sources")
+		}
+		for _, k := range child.AllowedKeys() {
+			if !s.Allows(k) {
+				return fmt.Errorf("chat source %q is not allowed by parent agent", k)
+			}
+		}
+		return nil
+	}
+	if child.AllowOnly {
+		for _, k := range child.AllowedKeys() {
+			if !s.Allows(k) {
+				return fmt.Errorf("chat source %q is denied by parent agent", k)
+			}
+		}
+		return nil
+	}
+	for _, k := range s.DeniedKeys() {
+		if _, ok := child.Denied[k]; !ok {
+			return fmt.Errorf("chat source %q is denied by parent agent", k)
+		}
+	}
+	return nil
+}
+
+func parseSourceRules(rules []string) SourceScope {
+	if len(rules) == 0 {
+		return SourceScope{}
+	}
+	var pos, neg map[string]struct{}
+	for _, r := range rules {
+		if name, isDeny := strings.CutPrefix(r, "-"); isDeny {
+			if name == "" {
+				continue
+			}
+			if neg == nil {
+				neg = map[string]struct{}{}
+			}
+			neg[name] = struct{}{}
+		} else if r != "" {
+			if pos == nil {
+				pos = map[string]struct{}{}
+			}
+			pos[r] = struct{}{}
+		}
+	}
+	if len(pos) > 0 {
+		allowed := make(map[string]struct{}, len(pos))
+		for k := range pos {
+			if _, denied := neg[k]; !denied {
+				allowed[k] = struct{}{}
+			}
+		}
+		return SourceScope{Restricted: true, AllowOnly: true, Allowed: allowed}
+	}
+	if len(neg) > 0 {
+		return SourceScope{Restricted: true, AllowOnly: false, Denied: neg}
+	}
+	return SourceScope{}
+}
+
+func intersectSourceScopes(a, b SourceScope) SourceScope {
+	if !a.Restricted {
+		return b
+	}
+	if !b.Restricted {
+		return a
+	}
+	if !a.AllowOnly && !b.AllowOnly {
+		denied := make(map[string]struct{}, len(a.Denied)+len(b.Denied))
+		for k := range a.Denied {
+			denied[k] = struct{}{}
+		}
+		for k := range b.Denied {
+			denied[k] = struct{}{}
+		}
+		return SourceScope{Restricted: true, AllowOnly: false, Denied: denied}
+	}
+	if a.AllowOnly && !b.AllowOnly {
+		allowed := make(map[string]struct{}, len(a.Allowed))
+		for k := range a.Allowed {
+			if _, denied := b.Denied[k]; !denied {
+				allowed[k] = struct{}{}
+			}
+		}
+		return SourceScope{Restricted: true, AllowOnly: true, Allowed: allowed}
+	}
+	if !a.AllowOnly && b.AllowOnly {
+		allowed := make(map[string]struct{}, len(b.Allowed))
+		for k := range b.Allowed {
+			if _, denied := a.Denied[k]; !denied {
+				allowed[k] = struct{}{}
+			}
+		}
+		return SourceScope{Restricted: true, AllowOnly: true, Allowed: allowed}
+	}
+	allowed := make(map[string]struct{}, len(a.Allowed))
+	for k := range a.Allowed {
+		if _, ok := b.Allowed[k]; ok {
+			allowed[k] = struct{}{}
+		}
+	}
+	return SourceScope{Restricted: true, AllowOnly: true, Allowed: allowed}
+}
+
+// SourceScope returns the agent's effective chat source restriction.
+func (a Agent) SourceScope() SourceScope {
+	if a.sourceScope.Restricted {
+		return a.sourceScope
+	}
+	if len(a.ChatSources) > 0 {
+		return parseSourceRules(a.ChatSources)
+	}
+	return SourceScope{}
+}
+
+// AllowsSource reports whether the agent may access chats and sessions from source.
+func (a Agent) AllowsSource(source string) bool {
+	return a.SourceScope().Allows(source)
+}
+
 // AddAgent creates an agent and returns its token. The token is shown
 // once; only its hash is stored.
 func (s *Store) AddAgent(name string, scopes []string, ttl time.Duration) (Agent, string, error) {
@@ -220,6 +506,12 @@ func (s *Store) AddAgent(name string, scopes []string, ttl time.Duration) (Agent
 // AddAgentWithProjects creates an agent with optional project restrictions and
 // returns its token.
 func (s *Store) AddAgentWithProjects(name string, scopes, projects []string, ttl time.Duration) (Agent, string, error) {
+	return s.AddAgentWithRestrictions(name, scopes, projects, nil, ttl)
+}
+
+// AddAgentWithRestrictions creates an agent with optional project and chat
+// source restrictions and returns its token.
+func (s *Store) AddAgentWithRestrictions(name string, scopes, projects, chatSources []string, ttl time.Duration) (Agent, string, error) {
 	if !ValidName(name) {
 		return Agent{}, "", fmt.Errorf("invalid agent name %q", name)
 	}
@@ -234,8 +526,12 @@ func (s *Store) AddAgentWithProjects(name string, scopes, projects []string, ttl
 	if err != nil {
 		return Agent{}, "", err
 	}
+	normSrc, err := NormalizeChatSources(chatSources)
+	if err != nil {
+		return Agent{}, "", err
+	}
 	token := TokenPrefix + randomHex(24)
-	a := Agent{ID: randomHex(6), Name: name, TokenHash: hashToken(token), Scopes: norm, Projects: normProj, Created: time.Now().UTC()}
+	a := Agent{ID: randomHex(6), Name: name, TokenHash: hashToken(token), Scopes: norm, Projects: normProj, ChatSources: normSrc, Created: time.Now().UTC()}
 	if ttl > 0 {
 		a.Expires = a.Created.Add(ttl)
 	}
@@ -251,13 +547,20 @@ func (s *Store) AddAgentWithProjects(name string, scopes, projects []string, ttl
 // log. Its scopes must be covered by the parent's (and every ancestor's) and
 // it cannot outlive the parent; ttl 0 takes the parent's expiry.
 func (s *Store) AddChild(parentID, suffix string, scopes []string, ttl time.Duration) (Agent, string, error) {
-	return s.AddChildWithProjects(parentID, suffix, scopes, nil, ttl)
+	return s.AddChildWithRestrictions(parentID, suffix, scopes, nil, nil, ttl)
 }
 
 // AddChildWithProjects issues a child token with optional project narrowing.
 // When the parent is project-restricted and projects is empty, the child
 // inherits the parent's effective allowed projects.
 func (s *Store) AddChildWithProjects(parentID, suffix string, scopes, projects []string, ttl time.Duration) (Agent, string, error) {
+	return s.AddChildWithRestrictions(parentID, suffix, scopes, projects, nil, ttl)
+}
+
+// AddChildWithRestrictions issues a child token with optional project and chat
+// source narrowing. When the parent is restricted and a list is empty, the
+// child inherits the parent's effective restriction.
+func (s *Store) AddChildWithRestrictions(parentID, suffix string, scopes, projects, chatSources []string, ttl time.Duration) (Agent, string, error) {
 	if strings.Contains(suffix, "/") || !ValidName(suffix) {
 		return Agent{}, "", fmt.Errorf("invalid agent name %q", suffix)
 	}
@@ -269,6 +572,10 @@ func (s *Store) AddChildWithProjects(parentID, suffix string, scopes, projects [
 		return Agent{}, "", err
 	}
 	normProj, err := NormalizeProjects(projects)
+	if err != nil {
+		return Agent{}, "", err
+	}
+	normSrc, err := NormalizeChatSources(chatSources)
 	if err != nil {
 		return Agent{}, "", err
 	}
@@ -310,7 +617,19 @@ func (s *Store) AddChildWithProjects(parentID, suffix string, scopes, projects [
 				}
 			}
 		}
-		a = Agent{ID: randomHex(6), Name: name, Parent: p.ID, TokenHash: hashToken(token), Scopes: norm, Projects: childProj, Created: now, Expires: p.Expires}
+		childSrc := normSrc
+		parentSrcScope := p.SourceScope()
+		if parentSrcScope.Restricted {
+			if parentSrcScope.DenyAll() {
+				return errors.New("parent agent has no allowed chat sources")
+			}
+			if len(childSrc) == 0 {
+				childSrc = parentSrcScope.Rules()
+			} else if err := parentSrcScope.Covers(parseSourceRules(childSrc)); err != nil {
+				return err
+			}
+		}
+		a = Agent{ID: randomHex(6), Name: name, Parent: p.ID, TokenHash: hashToken(token), Scopes: norm, Projects: childProj, ChatSources: childSrc, Created: now, Expires: p.Expires}
 		if ttl > 0 {
 			if a.Expires = now.Add(ttl); !p.Expires.IsZero() && a.Expires.After(p.Expires) {
 				return errors.New("the token would outlive its parent")
@@ -406,6 +725,42 @@ func (s *Store) SetAgentProjects(nameOrID string, projects []string) (old []stri
 	return old, updated, err
 }
 
+// SetAgentChatSources replaces an agent's chat source rules by ID or name.
+// An empty list clears the restriction on a root agent (or on a child whose
+// ancestors are all unrestricted). For a child under a restricted ancestor,
+// the new rules must stay covered by the ancestor's effective source scope.
+func (s *Store) SetAgentChatSources(nameOrID string, chatSources []string) (old []string, updated Agent, err error) {
+	norm, err := NormalizeChatSources(chatSources)
+	if err != nil {
+		return nil, Agent{}, err
+	}
+	err = s.Update(func(st *State) error {
+		i := slices.IndexFunc(st.Agents, func(a Agent) bool { return a.ID == nameOrID || a.Name == nameOrID })
+		if i < 0 {
+			return fmt.Errorf("%w: %q", ErrNoAgent, nameOrID)
+		}
+		if st.Agents[i].Parent != "" {
+			pi := slices.IndexFunc(st.Agents, func(a Agent) bool { return a.ID == st.Agents[i].Parent })
+			if pi < 0 {
+				return errors.New("parent agent no longer exists")
+			}
+			p, ok := agentWithAncestors(st.Agents, pi, time.Now().UTC())
+			if !ok {
+				return errors.New("parent agent has expired")
+			}
+			if err := p.SourceScope().Covers(parseSourceRules(norm)); err != nil {
+				return err
+			}
+		}
+		old = append([]string(nil), st.Agents[i].ChatSources...)
+		st.Agents[i].ChatSources = norm
+		updated = st.Agents[i]
+		updated.ChatSources = append([]string(nil), norm...)
+		return nil
+	})
+	return old, updated, err
+}
+
 // RevokeAgent removes an agent by name or ID with all its descendants and
 // returns their IDs. With under set, only a descendant of that agent can be
 // revoked.
@@ -474,9 +829,12 @@ func agentWithAncestors(agents []Agent, idx int, now time.Time) (Agent, bool) {
 	}
 	cur.Scopes = append([]string(nil), cur.Scopes...)
 	cur.Projects = append([]string(nil), cur.Projects...)
+	cur.ChatSources = append([]string(nil), cur.ChatSources...)
 	ps := intersectProjects(ProjectScope{}, cur.Projects)
+	ss := parseSourceRules(cur.ChatSources)
 	if cur.Parent == "" {
 		cur.projectScope = ps
+		cur.sourceScope = ss
 		return cur, true
 	}
 	visited := map[string]bool{cur.ID: true}
@@ -492,9 +850,11 @@ func agentWithAncestors(agents []Agent, idx int, now time.Time) (Agent, bool) {
 		}
 		cur.ancestors = append(cur.ancestors, append([]string(nil), agents[pi].Scopes...))
 		ps = intersectProjects(ps, agents[pi].Projects)
+		ss = intersectSourceScopes(ss, parseSourceRules(agents[pi].ChatSources))
 		parentID = agents[pi].Parent
 	}
 	cur.projectScope = ps
+	cur.sourceScope = ss
 	return cur, true
 }
 
