@@ -63,19 +63,43 @@ func StageConfig(config string) (string, error) {
 
 type EffectiveConfig string
 
-// SameProfile ignores locally edited route exceptions, but still matches the
-// exit, firewall, AI ranges and DNS. The launch must pin the live config.
+// profileKeys are the settings that tie a Tunlock configuration to a Claude
+// account: the route to the exit, the exit itself, and the protection around
+// AI traffic. Anything else (LAN and AWDL exceptions, probes, locale, keys
+// added by newer Tunlock releases) is a local preference and must not make
+// the account look switched.
+var profileKeys = map[string]bool{
+	"UPSTREAM": true, "PROXY_HOST": true, "PROXY_PORT": true, "VPS_IP": true,
+	"SSH_HOST": true, "SSH_PORT": true, "SSH_USER": true,
+	"JUMP_HOST": true, "JUMP_PORT": true, "JUMP_USER": true,
+	"ENTRY_HOST": true, "ENTRY_PORT": true, "SINGBOX_OUTBOUND": true,
+	"EXPECTED_EGRESS": true, "EXPECTED_COUNTRY": true,
+	"PF_ANCHOR": true, "AI_NETS": true, "BYPASS_DNS": true,
+}
+
+// SameProfile compares only profileKeys. The launch still pins the live
+// config as a whole, so local settings take effect without a switch.
 func (cfg EffectiveConfig) SameProfile(other EffectiveConfig) bool {
-	withoutRoutes := func(config EffectiveConfig) string {
-		var kept []string
+	identity := func(config EffectiveConfig) map[string]string {
+		kept := map[string]string{}
 		for _, line := range strings.Split(string(config), "\n") {
-			if !strings.HasPrefix(line, "BYPASS_NETS=") {
-				kept = append(kept, line)
+			key, value, _ := strings.Cut(line, "=")
+			if profileKeys[key] {
+				kept[key] = value
 			}
 		}
-		return strings.Join(kept, "\n")
+		return kept
 	}
-	return withoutRoutes(cfg) == withoutRoutes(other)
+	a, b := identity(cfg), identity(other)
+	if len(a) != len(b) {
+		return false
+	}
+	for key, value := range a {
+		if other, ok := b[key]; !ok || other != value {
+			return false
+		}
+	}
+	return true
 }
 
 // Command runs the Tunlock CLI against its installed configuration. A

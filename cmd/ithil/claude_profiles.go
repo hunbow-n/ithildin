@@ -21,6 +21,7 @@ import (
 const tunlockCLI = tunlock.InstalledCLI
 const tunlockApp = "/Applications/Tunlock.app/Contents/MacOS/Tunlock"
 const tunlockApplyFlag = "--apply-ithildin-profile"
+const tunlockReviewFlag = "--review-profile"
 const installedTunlockConfig = tunlock.InstalledConfig
 
 func cmdClaude(args []string) error {
@@ -208,7 +209,11 @@ func switchTunlockFor(profile vault.ClaudeProfile) (*tunlock.EffectiveConfig, er
 	if selected.SameProfile(current) && tunlockProtected(context.Background()) {
 		return &current, nil
 	}
-	if tunlockCanApply() {
+	binary, err := os.ReadFile(tunlockApp)
+	if err != nil {
+		return nil, fmt.Errorf("read Tunlock app: %w", err)
+	}
+	if bytes.Contains(binary, []byte(tunlockApplyFlag)) {
 		fmt.Fprintln(os.Stderr, "Tunlock is switching to this profile. Enter your Mac password to confirm.")
 		if err := applyTunlockProfile(candidate); err != nil {
 			return nil, err
@@ -219,6 +224,9 @@ func switchTunlockFor(profile vault.ClaudeProfile) (*tunlock.EffectiveConfig, er
 		return &selected, nil
 	}
 	// An older Tunlock: the profile waits in its settings for Apply and turn on.
+	if !bytes.Contains(binary, []byte(tunlockReviewFlag)) {
+		return nil, errors.New("installed Tunlock cannot switch profiles from Ithildin; install a compatible Tunlock build or apply the matching profile in Tunlock first")
+	}
 	if err := reviewTunlockProfile(candidate); err != nil {
 		return nil, err
 	}
@@ -229,17 +237,13 @@ func switchTunlockFor(profile vault.ClaudeProfile) (*tunlock.EffectiveConfig, er
 	return &selected, nil
 }
 
-// tunlockCanApply reports whether the installed Tunlock applies a profile
-// itself. An older one would start its menu bar app on the unknown flag.
-func tunlockCanApply() bool {
-	binary, err := os.ReadFile(tunlockApp)
-	return err == nil && bytes.Contains(binary, []byte(tunlockApplyFlag))
-}
-
 func reviewTunlockProfile(path string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := tunlock.Command(ctx, tunlockApp, "--review-profile", path).Run(); err != nil {
+	if err := tunlock.Command(ctx, tunlockApp, tunlockReviewFlag, path).Run(); err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return errors.New("Tunlock did not prepare the profile within 10 seconds; check Tunlock compatibility with Ithildin")
+		}
 		return fmt.Errorf("prepare Tunlock profile for review: %w", err)
 	}
 	if err := exec.CommandContext(ctx, "/usr/bin/open", "-a", "/Applications/Tunlock.app").Run(); err != nil {
