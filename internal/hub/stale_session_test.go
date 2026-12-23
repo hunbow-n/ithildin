@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -223,41 +222,36 @@ func TestSessionLostOnSSEResumeIsNotResent(t *testing.T) {
 	checkLastToolOutcome(t, audit, "unknown")
 }
 
-func TestCloseDuringBackgroundReconnectClosesLateSession(t *testing.T) {
+// Close cancels a background reconnect still waiting for initialize, so the
+// daemon does not exit with a connect in flight.
+func TestCloseDuringBackgroundReconnectCancelsIt(t *testing.T) {
 	var (
-		srv      atomic.Pointer[sessionServer]
-		inits    atomic.Int32
-		lateID   atomic.Value // string
-		deleted  sync.Map     // Mcp-Session-Id of every DELETE
-		arrived  = make(chan struct{})
-		release  = make(chan struct{})
-		initBody = []byte(`"method":"initialize"`)
+		inits     atomic.Int32
+		arrived   = make(chan struct{})
+		cancelled = make(chan struct{})
+		initBody  = []byte(`"method":"initialize"`)
 	)
-	s, url := newSessionServer(t, func(w http.ResponseWriter, r *http.Request, call bool) bool {
+	_, url := newSessionServer(t, func(w http.ResponseWriter, r *http.Request, call bool) bool {
 		switch {
 		case call:
 			http.NotFound(w, r) // every session is "gone": the second 404 starts reconnectAsync
 			return true
-		case r.Method == http.MethodDelete:
-			deleted.Store(r.Header.Get("Mcp-Session-Id"), true)
 		case r.Method == http.MethodPost:
 			body, _ := io.ReadAll(r.Body)
 			r.Body = io.NopCloser(bytes.NewReader(body))
-			// The third initialize is reconnectAsync's: hold it until Close.
+			// The third initialize is reconnectAsync's: hold it until the client gives up.
 			if bytes.Contains(body, initBody) && inits.Add(1) == 3 {
 				close(arrived)
 				select {
-				case <-release:
+				case <-r.Context().Done():
+					close(cancelled)
 				case <-time.After(10 * time.Second):
 				}
-				srv.Load().handler.Load().ServeHTTP(w, r)
-				lateID.Store(w.Header().Get("Mcp-Session-Id"))
 				return true
 			}
 		}
 		return false
 	})
-	srv.Store(s)
 	h, _, agent := newSessionHub(t, url)
 
 	res := callViaMCP(t, context.Background(), h, agent, ToolName("svc", "create_item"), map[string]any{})
@@ -270,16 +264,10 @@ func TestCloseDuringBackgroundReconnectClosesLateSession(t *testing.T) {
 		t.Fatal("background reconnect did not start")
 	}
 	h.Close()
-	close(release)
-
-	closed := func() bool {
-		id, _ := lateID.Load().(string)
-		_, ok := deleted.Load(id)
-		return id != "" && ok
-	}
-	waitWhile(context.Background(), time.Now().Add(5*time.Second), func() bool { return !closed() })
-	if !closed() {
-		t.Fatal("the session connected after Close was left open")
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not cancel the background reconnect")
 	}
 	if st := upstreamState(h, "svc"); st != "" {
 		t.Fatalf("upstream state after Close = %q, want none", st)

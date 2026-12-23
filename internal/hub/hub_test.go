@@ -79,6 +79,31 @@ func TestFailedStdioConnectKillsChildren(t *testing.T) {
 	waitGone(t, grandchild(t, pidFile))
 }
 
+// The daemon exits right after Close, so Close must cancel a connect still
+// in flight and return only once its stdio children are gone.
+func TestCloseCancelsConnectsInFlight(t *testing.T) {
+	h := newTestHub(t)
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	stuckServer(t, h.Store, pidFile)
+	synced := make(chan struct{})
+	go func() {
+		defer close(synced)
+		h.Sync(context.Background())
+	}()
+	pid := grandchild(t, pidFile)
+	start := time.Now()
+	h.Close()
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("Close took %s", d)
+	}
+	waitGone(t, pid)
+	select {
+	case <-synced:
+	case <-time.After(time.Second):
+		t.Fatal("the connect in flight outlived Close")
+	}
+}
+
 func TestReconnectDoesNotWaitForSlowServer(t *testing.T) {
 	h := newTestHub(t)
 	stuckServer(t, h.Store, filepath.Join(t.TempDir(), "pid"))
