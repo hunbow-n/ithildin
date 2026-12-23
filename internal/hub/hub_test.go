@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hunbow-n/ithildin/internal/vault"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // A stdio server that never answers and leaves a child behind, like
@@ -101,6 +102,82 @@ func TestCloseCancelsConnectsInFlight(t *testing.T) {
 	case <-synced:
 	case <-time.After(time.Second):
 		t.Fatal("the connect in flight outlived Close")
+	}
+}
+
+// Reconnect and a Sync that drops a removed server close the old session
+// outside Close. A server that outlives its stdin (go-sdk then waits 5s
+// before SIGTERM) keeps that close running past Close, so Close must kill
+// its processes itself, without waiting, before the daemon exits.
+func TestCloseKillsRetiredSessions(t *testing.T) {
+	for name, retire := range map[string]func(t *testing.T, h *Hub){
+		"reconnect": func(t *testing.T, h *Hub) {
+			h.Reconnect("lingering")
+			if st := upstreamState(h, "lingering"); st != "connecting" {
+				t.Fatalf("state after Reconnect = %q, want connecting", st)
+			}
+		},
+		// A session closes only after its calls in flight, so waiting for
+		// it in Close would hold the daemon as long as the call runs.
+		"reconnect during a call": func(t *testing.T, h *Hub) {
+			h.mu.RLock()
+			sess := h.ups["lingering"].session
+			h.mu.RUnlock()
+			called := make(chan struct{})
+			go func() {
+				defer close(called)
+				_, _ = sess.CallTool(context.Background(), &mcp.CallToolParams{Name: "wait"})
+			}()
+			time.Sleep(200 * time.Millisecond)
+			h.Reconnect("lingering")
+			t.Cleanup(func() {
+				select {
+				case <-called:
+				case <-time.After(5 * time.Second):
+					t.Error("the call on the killed server did not return")
+				}
+			})
+		},
+		// A removed server leaves Sync no new connect, which Close would wait
+		// for and so, by chance, for the close before it.
+		"removed": func(t *testing.T, h *Hub) {
+			if err := h.Store.Update(func(st *vault.State) error {
+				st.Servers = nil
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			go h.Sync(context.Background())
+			waitWhile(context.Background(), time.Now().Add(5*time.Second), func() bool { return upstreamState(h, "lingering") != "" })
+			if st := upstreamState(h, "lingering"); st != "" {
+				t.Fatalf("state after removal = %q, want none", st)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newTestHub(t)
+			pidFile := filepath.Join(t.TempDir(), "pid")
+			script := "sleep 300 </dev/null >/dev/null 2>&1 & echo $! > " + pidFile + `; "$0"; wait`
+			if err := h.Store.Update(func(st *vault.State) error {
+				st.Servers = append(st.Servers, vault.Server{Name: "lingering", Kind: "stdio", Command: "/bin/sh",
+					Args: []string{"-c", script, os.Args[0]}, Env: map[string]string{"ITHIL_TEST_STDIO_SERVER": "slow"}, Enabled: true})
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			h.Sync(context.Background())
+			if st := upstreamState(h, "lingering"); st != "ready" {
+				t.Fatalf("state = %q, want ready", st)
+			}
+			pid := grandchild(t, pidFile)
+			retire(t, h)
+			start := time.Now()
+			h.Close()
+			if d := time.Since(start); d > 2*time.Second {
+				t.Fatalf("Close took %s", d)
+			}
+			waitGone(t, pid)
+		})
 	}
 }
 
