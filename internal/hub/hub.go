@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -486,7 +487,32 @@ func (h headerRT) RoundTrip(r *http.Request) (*http.Response, error) {
 	for k, v := range h.headers {
 		r.Header.Set(k, v)
 	}
-	return h.base.RoundTrip(r)
+	resp, err := h.base.RoundTrip(r)
+	if p, ok := r.Context().Value(sendStatusKey{}).(*atomic.Int32); ok && r.Method == http.MethodPost && r.Header.Get("Mcp-Session-Id") != "" {
+		status := int32(-1)
+		if err == nil {
+			status = int32(resp.StatusCode)
+		}
+		// Only the first POST is the call itself; later ones (cancellation) must not overwrite it.
+		p.CompareAndSwap(0, status)
+	}
+	return resp, err
+}
+
+// sendStatusKey marks a call's context with an *atomic.Int32 that headerRT
+// fills with the HTTP status of the call's own POST.
+type sendStatusKey struct{}
+
+// sendWithProbe calls the tool and reports whether the server refused this
+// call's own POST because its session is gone. Per MCP §2.5.3 that 404 comes
+// before the server handles the request, so the call was never delivered.
+// The error type alone cannot tell: go-sdk returns the same ErrSessionMissing,
+// possibly wrapped in ErrConnectionClosed, when an SSE resume GET of an already
+// delivered call gets 404, and a 404 with a JSON-RPC body is not a lost session.
+func sendWithProbe(ctx context.Context, sess *mcp.ClientSession, params *mcp.CallToolParams) (*mcp.CallToolResult, bool, error) {
+	status := new(atomic.Int32)
+	res, err := sess.CallTool(context.WithValue(ctx, sendStatusKey{}, status), params)
+	return res, err != nil && status.Load() == http.StatusNotFound && errors.Is(err, mcp.ErrSessionMissing), err
 }
 
 var unsafeChars = regexp.MustCompile(`[^A-Za-z0-9_\-]`)
@@ -1085,8 +1111,24 @@ func (h *Hub) callUpstream(ctx context.Context, agent vault.Agent, cfg vault.Ser
 	if len(args) > 0 {
 		params.Arguments = args
 	}
-	res, err := sess.CallTool(ctx, params)
-	if err != nil && errors.Is(err, mcp.ErrConnectionClosed) {
+	res, staleSession, err := sendWithProbe(ctx, sess, params)
+	if staleSession {
+		// Confirmed non-delivery: reconnect and send once more, whatever the
+		// tool does. prepareUpstreamSend rechecks auth, config, policy and gate.
+		h.reconnectUpstream(ctx, cfg.Name, u)
+		u2, sess2, out2, err2 := h.prepareUpstreamSend(ctx, agent, baseline, t, approved, sess)
+		if err2 != nil {
+			if out2 == "denied" || out2 == "blocked" {
+				return reject(out2, err2)
+			}
+			return reject("error", fmt.Errorf("%s__%s was not sent: the server dropped the session and reconnecting failed (%w)", cfg.Name, t.Name, err2))
+		}
+		res, staleSession, err = sendWithProbe(ctx, sess2, params)
+		if staleSession {
+			h.reconnectAsync(cfg.Name, u2)
+			return reject("error", fmt.Errorf("%s__%s was not sent: the server dropped the new session too (%w)", cfg.Name, t.Name, err))
+		}
+	} else if err != nil && errors.Is(err, mcp.ErrConnectionClosed) {
 		h.mu.RLock()
 		liveU := h.ups[cfg.Name]
 		retryAllowed := liveU != nil && sameConfig(baseline, liveU.cfg) && canRetryAfterSend(liveU.cfg, t)
