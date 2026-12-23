@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -81,16 +82,6 @@ func upstreamSession(h *Hub, name string) *mcp.ClientSession {
 	return h.ups[name].session
 }
 
-// waitBackgroundReconnect lets a reconnectAsync started by the call finish:
-// Hub.Close does not wait for a Sync in flight.
-func waitBackgroundReconnect(t *testing.T, h *Hub) {
-	t.Helper()
-	waitWhile(context.Background(), time.Now().Add(5*time.Second), func() bool { return upstreamState(h, "svc") == "connecting" })
-	if st := upstreamState(h, "svc"); st == "connecting" {
-		t.Fatal("background reconnect did not finish")
-	}
-}
-
 func checkLastToolOutcome(t *testing.T, audit *Audit, want string) {
 	t.Helper()
 	events := audit.Recent(10)
@@ -143,7 +134,6 @@ func TestStaleHTTPSessionAgainIsNotSentAndNotLooped(t *testing.T) {
 	if got := s.calls.Load(); got != 2 {
 		t.Fatalf("tools/call POSTs = %d, want 2 (one resend, no loop)", got)
 	}
-	waitBackgroundReconnect(t, h)
 	checkLastToolOutcome(t, audit, "error")
 }
 
@@ -230,6 +220,78 @@ func TestSessionLostOnSSEResumeIsNotResent(t *testing.T) {
 	if got := s.calls.Load(); got != 1 {
 		t.Fatalf("tools/call POSTs = %d, want 1 (a delivered write must not be resent)", got)
 	}
-	waitBackgroundReconnect(t, h)
 	checkLastToolOutcome(t, audit, "unknown")
+}
+
+func TestCloseDuringBackgroundReconnectClosesLateSession(t *testing.T) {
+	var (
+		srv      atomic.Pointer[sessionServer]
+		inits    atomic.Int32
+		lateID   atomic.Value // string
+		deleted  sync.Map     // Mcp-Session-Id of every DELETE
+		arrived  = make(chan struct{})
+		release  = make(chan struct{})
+		initBody = []byte(`"method":"initialize"`)
+	)
+	s, url := newSessionServer(t, func(w http.ResponseWriter, r *http.Request, call bool) bool {
+		switch {
+		case call:
+			http.NotFound(w, r) // every session is "gone": the second 404 starts reconnectAsync
+			return true
+		case r.Method == http.MethodDelete:
+			deleted.Store(r.Header.Get("Mcp-Session-Id"), true)
+		case r.Method == http.MethodPost:
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			// The third initialize is reconnectAsync's: hold it until Close.
+			if bytes.Contains(body, initBody) && inits.Add(1) == 3 {
+				close(arrived)
+				select {
+				case <-release:
+				case <-time.After(10 * time.Second):
+				}
+				srv.Load().handler.Load().ServeHTTP(w, r)
+				lateID.Store(w.Header().Get("Mcp-Session-Id"))
+				return true
+			}
+		}
+		return false
+	})
+	srv.Store(s)
+	h, _, agent := newSessionHub(t, url)
+
+	res := callViaMCP(t, context.Background(), h, agent, ToolName("svc", "create_item"), map[string]any{})
+	if !res.IsError || !strings.Contains(resultText(res), "was not sent") {
+		t.Fatalf("result: isError=%v text=%q, want a not-sent error", res.IsError, resultText(res))
+	}
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background reconnect did not start")
+	}
+	h.Close()
+	close(release)
+
+	closed := func() bool {
+		id, _ := lateID.Load().(string)
+		_, ok := deleted.Load(id)
+		return id != "" && ok
+	}
+	waitWhile(context.Background(), time.Now().Add(5*time.Second), func() bool { return !closed() })
+	if !closed() {
+		t.Fatal("the session connected after Close was left open")
+	}
+	if st := upstreamState(h, "svc"); st != "" {
+		t.Fatalf("upstream state after Close = %q, want none", st)
+	}
+}
+
+func TestSyncAfterCloseConnectsNothing(t *testing.T) {
+	_, url := newSessionServer(t, nil)
+	h, _, _ := newSessionHub(t, url)
+	h.Close()
+	h.Sync(context.Background())
+	if st := upstreamState(h, "svc"); st != "" {
+		t.Fatalf("upstream state after Close and Sync = %q, want none", st)
+	}
 }

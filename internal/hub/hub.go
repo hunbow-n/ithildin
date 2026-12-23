@@ -118,6 +118,7 @@ type Hub struct {
 	builtins map[string]Builtin
 	connMu   sync.Mutex // serialises Sync's diff of the config against ups
 	started  time.Time
+	closed   bool // set by Close: Sync connects nothing more
 }
 
 // connectTimeout bounds one connection attempt, so a server leaves
@@ -151,6 +152,11 @@ func (h *Hub) Sync(ctx context.Context) {
 		want[s.Name] = s
 	}
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		h.connMu.Unlock()
+		return
+	}
 	var stale []*Upstream
 	for name, u := range h.ups {
 		cfg, ok := want[name]
@@ -300,16 +306,20 @@ func (h *Hub) requeueIf(name string, want *Upstream) *Upstream {
 	return u
 }
 
-// Close ends all sessions and interrupts pending approvals.
+// Close ends all sessions and interrupts pending approvals. Emptying ups
+// hands the upstreams to Close alone: a connect still in flight finds its
+// entry gone and closes its own session, and a later Sync does nothing.
 func (h *Hub) Close() {
 	if h.Approvals != nil {
 		h.Approvals.InterruptAll()
 	}
 	h.mu.Lock()
+	h.closed = true
 	list := make([]*Upstream, 0, len(h.ups))
 	for _, u := range h.ups {
 		list = append(list, u)
 	}
+	h.ups = map[string]*Upstream{}
 	h.mu.Unlock()
 	closeAll(list)
 }
