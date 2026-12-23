@@ -119,6 +119,11 @@ type Hub struct {
 	connMu   sync.Mutex // serialises Sync's diff of the config against ups
 	started  time.Time
 	closed   bool // set by Close: Sync connects nothing more
+	// life ends at Close and cancels connects still in flight; Close
+	// waits for them on inflight, so their stdio children die first.
+	life     context.Context
+	endLife  context.CancelFunc
+	inflight sync.WaitGroup
 }
 
 // connectTimeout bounds one connection attempt, so a server leaves
@@ -126,7 +131,9 @@ type Hub struct {
 const connectTimeout = 45 * time.Second
 
 func New(store *vault.Store, audit *Audit, gate Gate, logDir string) *Hub {
+	life, endLife := context.WithCancel(context.Background())
 	return &Hub{
+		life: life, endLife: endLife,
 		Store: store, Audit: audit, Gate: gate, LogDir: logDir,
 		Approvals: NewApprovals(),
 		ups:       map[string]*Upstream{},
@@ -189,6 +196,7 @@ func (h *Hub) Sync(ctx context.Context) {
 		}
 		h.ups[cfg.Name] = u
 	}
+	h.inflight.Add(len(todo)) // under mu with the closed check, so Close waits for these
 	h.mu.Unlock()
 	h.connMu.Unlock()
 	closeAll(stale)
@@ -198,8 +206,10 @@ func (h *Hub) Sync(ctx context.Context) {
 		wg.Add(1)
 		go func(u *Upstream) {
 			defer wg.Done()
+			defer h.inflight.Done()
 			cctx, cancel := context.WithTimeout(ctx, connectTimeout)
 			defer cancel()
+			defer context.AfterFunc(h.life, cancel)()
 			sess, stop, tools, err := h.connect(cctx, u.cfg)
 			if err != nil && errors.Is(cctx.Err(), context.DeadlineExceeded) {
 				err = fmt.Errorf("no answer within %s (a sign-in not finished or the host is unreachable): %w", connectTimeout, err)
@@ -208,8 +218,13 @@ func (h *Hub) Sync(ctx context.Context) {
 			defer h.mu.Unlock()
 			if h.ups[u.Name] != u {
 				// Removed or reconnected while connecting: nobody owns this session.
+				// Kill the process now, as the daemon may exit right after Close;
+				// sess.Close stays in the background: its HTTP DELETE has no deadline.
 				if err == nil {
-					go (&Upstream{session: sess, stop: stop}).close()
+					if stop != nil {
+						stop()
+					}
+					go sess.Close()
 				}
 				return
 			}
@@ -307,8 +322,9 @@ func (h *Hub) requeueIf(name string, want *Upstream) *Upstream {
 }
 
 // Close ends all sessions and interrupts pending approvals. Emptying ups
-// hands the upstreams to Close alone: a connect still in flight finds its
-// entry gone and closes its own session, and a later Sync does nothing.
+// hands the upstreams to Close alone: a connect still in flight is
+// cancelled, finds its entry gone and kills its own process, and a later
+// Sync does nothing. Close returns after those connects finish.
 func (h *Hub) Close() {
 	if h.Approvals != nil {
 		h.Approvals.InterruptAll()
@@ -321,7 +337,9 @@ func (h *Hub) Close() {
 	}
 	h.ups = map[string]*Upstream{}
 	h.mu.Unlock()
+	h.endLife()
 	closeAll(list)
+	h.inflight.Wait()
 }
 
 // Status lists upstreams and builtins.
@@ -371,6 +389,7 @@ func childPath(command string) string {
 func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession, func(), []*mcp.Tool, error) {
 	var transport mcp.Transport
 	var stop func()
+	unhook := func() bool { return true }
 	switch cfg.Kind {
 	case "stdio":
 		args := make([]string, len(cfg.Args))
@@ -381,7 +400,6 @@ func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession
 			}
 			args[i] = v
 		}
-		cmd := exec.Command(cfg.Command, args...)
 		env := []string{"PATH=" + childPath(cfg.Command), "HOME=" + os.Getenv("HOME"), "LANG=en_US.UTF-8"}
 		if u := os.Getenv("USER"); u != "" {
 			env = append(env, "USER="+u)
@@ -393,6 +411,13 @@ func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession
 			}
 			env = append(env, k+"="+rv)
 		}
+		// The process has its own context, which ctx ending cancels until
+		// connect succeeds: go-sdk's Connect otherwise waits 5s for a stuck
+		// child after closing its stdin. exec runs Cancel after Start, so
+		// it does not race with go-sdk starting the command.
+		pctx, kill := context.WithCancel(context.Background())
+		cmd := exec.CommandContext(pctx, cfg.Command, args...)
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 		cmd.Env = env
 		if h.LogDir != "" {
 			if f, err := os.OpenFile(filepath.Join(h.LogDir, safeName(cfg.Name)+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
@@ -404,10 +429,12 @@ func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession
 		// its OAuth callback port.
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		stop = func() {
+			kill()
 			if cmd.Process != nil {
 				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			}
 		}
+		unhook = context.AfterFunc(ctx, kill)
 		transport = &mcp.CommandTransport{Command: cmd}
 	case "http":
 		headers := map[string]string{}
@@ -455,6 +482,12 @@ func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession
 			return nil, nil, nil, err
 		}
 		tools = append(tools, t)
+	}
+	if !unhook() {
+		// ctx ended just now and the process is already being killed.
+		stop()
+		go sess.Close()
+		return nil, nil, nil, ctx.Err()
 	}
 	return sess, stop, tools, nil
 }
