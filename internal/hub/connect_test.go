@@ -44,6 +44,14 @@ func TestMain(m *testing.M) {
 		}) (*mcp.CallToolResult, any, error) {
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: in.Text}}}, nil, nil
 		})
+	case "slow":
+		mcp.AddTool(srv, &mcp.Tool{Name: "wait"}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Minute):
+			}
+			return &mcp.CallToolResult{}, nil, nil
+		})
 	case "safety":
 		type arg struct {
 			Payload string `json:"payload,omitempty"`

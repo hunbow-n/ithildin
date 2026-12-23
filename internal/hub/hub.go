@@ -94,6 +94,24 @@ func (u *Upstream) close() {
 	u.session, u.stop = nil, nil
 }
 
+// retire closes u, which its caller removed from ups and passed to
+// markRetiring under the same h.mu section.
+func (h *Hub) retire(u *Upstream) {
+	u.close()
+	h.mu.Lock()
+	delete(h.retiring, u)
+	h.mu.Unlock()
+}
+
+// markRetiring lets Close kill u's processes while retire is still closing
+// it: a session waits for its calls in flight, and go-sdk gives a stdio
+// server up to 10s to exit. h.mu must be held.
+func (h *Hub) markRetiring(u *Upstream) {
+	if u.stop != nil {
+		h.retiring[u] = u.stop
+	}
+}
+
 func closeAll(list []*Upstream) {
 	for _, u := range list {
 		u.close()
@@ -124,6 +142,7 @@ type Hub struct {
 	life     context.Context
 	endLife  context.CancelFunc
 	inflight sync.WaitGroup
+	retiring map[*Upstream]func() // stop of each upstream removed from ups that retire has not closed yet
 }
 
 // connectTimeout bounds one connection attempt, so a server leaves
@@ -138,6 +157,7 @@ func New(store *vault.Store, audit *Audit, gate Gate, logDir string) *Hub {
 		Approvals: NewApprovals(),
 		ups:       map[string]*Upstream{},
 		builtins:  map[string]Builtin{},
+		retiring:  map[*Upstream]func(){},
 		started:   time.Now(),
 	}
 }
@@ -170,6 +190,7 @@ func (h *Hub) Sync(ctx context.Context) {
 		if !ok || !sameConfig(cfg, u.cfg) {
 			stale = append(stale, u)
 			delete(h.ups, name)
+			h.markRetiring(u)
 			continue
 		}
 		// Approval settings change without reconnecting the server.
@@ -199,7 +220,9 @@ func (h *Hub) Sync(ctx context.Context) {
 	h.inflight.Add(len(todo)) // under mu with the closed check, so Close waits for these
 	h.mu.Unlock()
 	h.connMu.Unlock()
-	closeAll(stale)
+	for _, u := range stale {
+		h.retire(u)
+	}
 
 	var wg sync.WaitGroup
 	for _, u := range todo {
@@ -265,7 +288,7 @@ func sameConfig(a, b vault.Server) bool {
 // Status shows the new attempt as "connecting".
 func (h *Hub) Reconnect(name string) {
 	if old := h.requeue(name); old != nil {
-		go old.close()
+		go h.retire(old)
 	}
 	go h.Sync(context.Background())
 }
@@ -274,7 +297,7 @@ func (h *Hub) Reconnect(name string) {
 // waits for the replacement connection, honouring ctx.
 func (h *Hub) reconnectUpstream(ctx context.Context, name string, want *Upstream) {
 	if old := h.requeueIf(name, want); old != nil {
-		old.close()
+		h.retire(old)
 	}
 	done := make(chan struct{})
 	go func() {
@@ -298,13 +321,13 @@ func (h *Hub) reconnectUpstream(ctx context.Context, name string, want *Upstream
 // reconnectAsync drops want in the background so later calls can recover.
 func (h *Hub) reconnectAsync(name string, want *Upstream) {
 	if old := h.requeueIf(name, want); old != nil {
-		go old.close()
+		go h.retire(old)
 		go h.Sync(context.Background())
 	}
 }
 
 // requeue swaps a server for a fresh entry that the next Sync connects,
-// and returns the old entry for the caller to close.
+// and returns the old entry, which the caller must pass to retire.
 func (h *Hub) requeue(name string) *Upstream { return h.requeueIf(name, nil) }
 
 func (h *Hub) requeueIf(name string, want *Upstream) *Upstream {
@@ -315,6 +338,7 @@ func (h *Hub) requeueIf(name string, want *Upstream) *Upstream {
 		return nil
 	}
 	delete(h.ups, name)
+	h.markRetiring(u)
 	if u.State != "disabled" && u.State != "draft" {
 		h.ups[name] = &Upstream{Name: u.Name, Kind: u.Kind, cfg: u.cfg, State: "connecting", Since: time.Now().UTC(), pending: true, retry: true}
 	}
@@ -324,7 +348,8 @@ func (h *Hub) requeueIf(name string, want *Upstream) *Upstream {
 // Close ends all sessions and interrupts pending approvals. Emptying ups
 // hands the upstreams to Close alone: a connect still in flight is
 // cancelled, finds its entry gone and kills its own process, and a later
-// Sync does nothing. Close returns after those connects finish.
+// Sync does nothing. Close returns after those connects finish and after
+// it kills the processes of sessions that retire is still closing.
 func (h *Hub) Close() {
 	if h.Approvals != nil {
 		h.Approvals.InterruptAll()
@@ -336,7 +361,14 @@ func (h *Hub) Close() {
 		list = append(list, u)
 	}
 	h.ups = map[string]*Upstream{}
+	kill := make([]func(), 0, len(h.retiring))
+	for _, stop := range h.retiring {
+		kill = append(kill, stop)
+	}
 	h.mu.Unlock()
+	for _, stop := range kill {
+		stop()
+	}
 	h.endLife()
 	closeAll(list)
 	h.inflight.Wait()
