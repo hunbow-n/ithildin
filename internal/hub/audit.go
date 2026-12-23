@@ -367,23 +367,18 @@ func (a *Audit) Close() error {
 
 func loadRecentEvents(curPath, prevPath string, maxEvents int) []Event {
 	decided := map[string]bool{}
-	cur, curInfo, err := readAuditTail(curPath, maxEvents, decided)
+	cur, curInfo, err := readAuditTail(curPath, maxEvents, decided, nil)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		slog.Warn("audit log read failed", "path", curPath, "err", err)
 	}
 
 	newestFirst := cur
 	if len(newestFirst) < maxEvents && prevPath != "" {
-		if prevInfo, serr := os.Stat(prevPath); serr == nil {
-			// Guard against concurrent rotation moving curPath to prevPath between reads.
-			if curInfo == nil || !os.SameFile(curInfo, prevInfo) {
-				prev, _, perr := readAuditTail(prevPath, maxEvents-len(newestFirst), decided)
-				if perr != nil && !errors.Is(perr, os.ErrNotExist) {
-					slog.Warn("audit previous log read failed", "path", prevPath, "err", perr)
-				}
-				newestFirst = append(newestFirst, prev...)
-			}
+		prev, _, perr := readAuditTail(prevPath, maxEvents-len(newestFirst), decided, curInfo)
+		if perr != nil && !errors.Is(perr, os.ErrNotExist) {
+			slog.Warn("audit previous log read failed", "path", prevPath, "err", perr)
 		}
+		newestFirst = append(newestFirst, prev...)
 	}
 
 	if len(newestFirst) == 0 {
@@ -397,7 +392,9 @@ func loadRecentEvents(curPath, prevPath string, maxEvents int) []Event {
 	return out
 }
 
-func readAuditTail(path string, limit int, decided map[string]bool) ([]Event, os.FileInfo, error) {
+// readAuditTail returns nothing when the opened file is skip, so the check
+// applies to the file actually read rather than to an earlier stat.
+func readAuditTail(path string, limit int, decided map[string]bool, skip os.FileInfo) ([]Event, os.FileInfo, error) {
 	if limit <= 0 {
 		return nil, nil, nil
 	}
@@ -410,6 +407,9 @@ func readAuditTail(path string, limit int, decided map[string]bool) ([]Event, os
 	info, err := f.Stat()
 	if err != nil {
 		return nil, nil, err
+	}
+	if skip != nil && os.SameFile(skip, info) {
+		return nil, info, nil
 	}
 	size := info.Size()
 	if size <= 0 {
