@@ -405,11 +405,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 	err = srv.Serve(ln)
 	d.onShutdown()
 	d.saveTable()
+	// Before Compact, whose VACUUM of a large archive could use up the time
+	// launchd gives the daemon to exit and leave stdio servers running.
+	d.Hub.Close()
 	if d.Chats != nil {
 		_ = d.Chats.Compact()
 		_ = d.Chats.Close()
 	}
-	d.Hub.Close()
 	_ = d.Audit.Close()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
