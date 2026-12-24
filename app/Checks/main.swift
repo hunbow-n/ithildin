@@ -378,3 +378,8 @@ precondition(
 for err in [TelegramValidationError.emptyToken, .tokenHasWhitespace, .missingBotToken, .emptyIDs, .incompleteIDs, .invalidChatID, .zeroChatID, .invalidOwnerID, .nonPositiveOwnerID] {
     precondition(!err.message(ru: false).isEmpty && !err.message(ru: true).isEmpty)
 }
+
+for (d, en, ru) in [(0.0, "1 min", "1 мин"), (59 * 60.0, "59 min", "59 мин"), (3600.0, "1 h", "1 ч"),
+                    (34 * 3600.0, "34 h", "34 ч"), (48 * 3600.0, "2 d", "2 дн."), (9 * 86400.0, "9 d", "9 дн.")] {
+    precondition(idleText(d, ru: false) == en && idleText(d, ru: true) == ru, "idleText(\(d))")
+}

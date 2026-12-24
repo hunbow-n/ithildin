@@ -120,6 +120,14 @@ struct MainWindow: View {
 struct OverviewView: View {
     @EnvironmentObject var store: Store
     @ObservedObject var selection = MainSelection.shared
+    @State private var showStale = false
+
+    @ViewBuilder private func sessionGroup(_ title: String, _ ss: [LiveSession]) -> some View {
+        if !ss.isEmpty {
+            Text(title).font(.caption.bold()).foregroundStyle(.secondary)
+            ForEach(ss) { SessionRow(s: $0) }
+        }
+    }
 
     var body: some View {
         let box = store.status?.box
@@ -134,15 +142,31 @@ struct OverviewView: View {
         }
         if !store.sessions.isEmpty {
             Card(title: T("Now", "Сейчас")) {
-                let active = store.sessions.filter { $0.state != "paused" }
-                let paused = store.sessions.filter { $0.state == "paused" }
-                if !active.isEmpty {
-                    Text(T("Active", "Активна")).font(.caption.bold()).foregroundStyle(.secondary)
-                    ForEach(active) { SessionRow(s: $0) }
-                }
-                if !paused.isEmpty {
-                    Text(T("Paused", "На паузе")).font(.caption.bold()).foregroundStyle(.secondary)
-                    ForEach(paused) { SessionRow(s: $0) }
+                let now = Date()
+                let asks = store.sessions.filter { $0.state == "waiting" || $0.approval != nil }
+                let paused = store.sessions.filter { $0.state == "paused" && $0.approval == nil }
+                    .sorted { $0.idleSince > $1.idleSince }
+                let working = store.sessions.filter { $0.state != "waiting" && $0.state != "paused" && $0.approval == nil }
+                let idle = paused.filter { now.timeIntervalSince($0.idleSince) < staleIdle }
+                let stale = paused.filter { now.timeIntervalSince($0.idleSince) >= staleIdle }
+                Text(([T("Open: \(store.sessions.count)", "Открыто: \(store.sessions.count)")]
+                      + [(working.count, T("working", "работают")), (asks.count, T("waiting for you", "ждут вас")),
+                         (paused.count, T("idle", "простаивают"))].filter { $0.0 > 0 }.map { "\($0.1): \($0.0)" })
+                    .joined(separator: " · "))
+                    .font(.callout).foregroundStyle(.secondary)
+                sessionGroup(T("Waiting for you", "Ждут вас"), asks)
+                sessionGroup(T("Working", "Работают"), working)
+                sessionGroup(T("Waiting for a task", "Ждут задачи"), idle)
+                if !stale.isEmpty {
+                    DisclosureGroup(isExpanded: $showStale) {
+                        Text(T("The session is open in a terminal or in the agent's app. Close it there if you no longer need it.",
+                               "Сессия открыта в терминале или приложении агента. Закройте её там, если она больше не нужна."))
+                            .font(.caption).foregroundStyle(.secondary)
+                        ForEach(stale) { SessionRow(s: $0) }
+                    } label: {
+                        Text(T("Idle for a long time (\(stale.count))", "Давно простаивают (\(stale.count))"))
+                            .font(.caption.bold()).foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -253,7 +277,8 @@ struct SessionRow: View {
                 Text(doing).foregroundStyle(.secondary).lineLimit(1)
             }
             // A session idle since an earlier day needs the date, not just the time.
-            Text(s.last, format: Calendar.current.isDateInToday(s.last) ? .dateTime.hour().minute() : .dateTime.day().month().hour().minute())
+            let at = s.state == "paused" ? s.idleSince : s.last
+            Text(at, format: Calendar.current.isDateInToday(at) ? .dateTime.hour().minute() : .dateTime.day().month().hour().minute())
                 .font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
             if let t = s.thread, t > 0 {
                 Button { selection.thread = t; selection.section = .chats } label: {
@@ -266,7 +291,10 @@ struct SessionRow: View {
     }
 
     private var doing: String {
-        if s.state == "paused" { return T("paused", "на паузе") }
+        if s.state == "paused" {
+            let d = idleText(Date().timeIntervalSince(s.idleSince), ru: Lang.ru)
+            return T("idle for \(d)", "простаивает \(d)")
+        }
         switch s.activity {
         case "model": return T("thinking", "думает")
         case "tool": return s.tool ?? T("running a tool", "выполняет инструмент")

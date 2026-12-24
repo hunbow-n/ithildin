@@ -54,8 +54,8 @@ for arch in arm64 amd64; do
   GOOS=darwin GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/hunbow-n/ithildin/internal/hub.Version=${VERSION} -X github.com/hunbow-n/ithildin/internal/hub.Build=${BUILD}" -o "$TMP/ithil-$arch" ./cmd/ithil
 done
 
-echo "Checking plural forms, links, approval policy, agent scopes, projects, chat sources and Telegram validation..."
-swiftc ${FLAGS[@]+"${FLAGS[@]}"} app/Sources/Ithildin/Plural.swift app/Sources/Ithildin/Links.swift app/Sources/Ithildin/ApprovalPolicy.swift app/Sources/Ithildin/AgentScopes.swift app/Sources/Ithildin/AgentProjects.swift app/Sources/Ithildin/AgentChatSources.swift app/Sources/Ithildin/TelegramValidation.swift app/Checks/main.swift -o "$TMP/checks"
+echo "Checking plural forms, links, approval policy, agent scopes, projects, chat sources, Telegram validation and session idle text..."
+swiftc ${FLAGS[@]+"${FLAGS[@]}"} app/Sources/Ithildin/Plural.swift app/Sources/Ithildin/Links.swift app/Sources/Ithildin/ApprovalPolicy.swift app/Sources/Ithildin/AgentScopes.swift app/Sources/Ithildin/AgentProjects.swift app/Sources/Ithildin/AgentChatSources.swift app/Sources/Ithildin/TelegramValidation.swift app/Sources/Ithildin/SessionIdle.swift app/Checks/main.swift -o "$TMP/checks"
 "$TMP/checks"
 
 # Sparkle updates the app from ithildin.ru (docs/RELEASES.md). The release archive
