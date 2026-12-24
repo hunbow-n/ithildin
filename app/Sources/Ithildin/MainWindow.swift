@@ -242,7 +242,7 @@ struct SessionRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 let head = s.title ?? s.project ?? agentLabel(s.source)
                 Text(head).lineLimit(1)
-                Text([agentLabel(s.source), s.profile, s.project].compactMap { $0 }.filter { !$0.isEmpty && $0 != head }.joined(separator: " · "))
+                Text([agentLabel(s.source), s.profile, s.host, s.project].compactMap { $0 }.filter { !$0.isEmpty && $0 != head }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()

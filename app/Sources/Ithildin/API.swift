@@ -170,6 +170,7 @@ struct LiveSession: Codable, Identifiable, Hashable {
     var sid: String
     var profile: String?
     var pid: Int?
+    var host: String?
     var project: String?
     var title: String?
     var thread: Int64?
@@ -180,7 +181,7 @@ struct LiveSession: Codable, Identifiable, Hashable {
     var last: Date
 
     enum CodingKeys: String, CodingKey {
-        case source, sid = "id", profile, pid, project, title, thread, state, activity, tool, approval, last
+        case source, sid = "id", profile, pid, host, project, title, thread, state, activity, tool, approval, last
     }
 }
 

@@ -34,7 +34,7 @@ func (l *Live) dsh(ctx context.Context, seen map[string]bool) []Session {
 		}
 	}
 	var out []Session
-	for _, lock := range l.dshOpen {
+	for lock, pid := range l.dshOpen {
 		path := filepath.Join(filepath.Dir(lock), "session.v4.jsonl.zstd")
 		h, ok := l.heads[path]
 		if !ok {
@@ -44,7 +44,7 @@ func (l *Live) dsh(ctx context.Context, seen map[string]bool) []Session {
 			l.heads[path] = h
 		}
 		seen[path] = true
-		s := Session{Source: "dsh", ID: h.id, Cwd: h.cwd, Started: h.started, State: "paused"}
+		s := Session{Source: "dsh", ID: h.id, PID: pid, Host: procHost(pid), Cwd: h.cwd, Started: h.started, State: "paused"}
 		if t, ok := l.tail(path, dshTailLines, dshTail); ok {
 			s.Last = t.mod
 			switch {
@@ -66,20 +66,12 @@ func (l *Live) dsh(ctx context.Context, seen map[string]bool) []Session {
 //
 // shortcut: passes every lock path as an argument; switch to a directory
 // scan if someone keeps tens of thousands of sessions.
-func dshOpenLocks(ctx context.Context, locks []string) []string {
+func dshOpenLocks(ctx context.Context, locks []string) map[string]int {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	// lsof exits 1 when some files are not open; the output is still right.
-	b, _ := exec.CommandContext(ctx, "/usr/sbin/lsof", append([]string{"-w", "-n", "-P", "-Fn", "--"}, locks...)...).Output()
-	var out []string
-	have := map[string]bool{}
-	for _, line := range strings.Split(string(b), "\n") {
-		if p, ok := strings.CutPrefix(line, "n"); ok && strings.HasSuffix(p, "/session.lock") && !have[p] {
-			have[p] = true
-			out = append(out, p)
-		}
-	}
-	return out
+	b, _ := exec.CommandContext(ctx, "/usr/sbin/lsof", append([]string{"-w", "-n", "-P", "-Fpn", "--"}, locks...)...).Output()
+	return parseLsof(b, func(p string) bool { return strings.HasSuffix(p, "/session.lock") })
 }
 
 // readDSHHead reads the session header, the first line of the log.
