@@ -112,9 +112,37 @@ func (h *Hub) markRetiring(u *Upstream) {
 	}
 }
 
-func closeAll(list []*Upstream) {
-	for _, u := range list {
-		u.close()
+// closeWithin closes the upstreams in parallel and, once grace runs out,
+// kills the processes of those still closing, so Close fits in the time
+// launchd gives the daemon to exit.
+func closeWithin(list []*Upstream, grace time.Duration) {
+	done := make([]chan struct{}, len(list))
+	stops := make([]func(), len(list)) // read before close clears u.stop
+	for i, u := range list {
+		done[i], stops[i] = make(chan struct{}), u.stop
+		go func() {
+			defer close(done[i])
+			u.close()
+		}()
+	}
+	deadline := time.After(grace)
+	expired := false
+	for i := range list {
+		if !expired {
+			select {
+			case <-done[i]:
+				continue
+			case <-deadline:
+				expired = true
+			}
+		}
+		select {
+		case <-done[i]:
+		default:
+			if stops[i] != nil {
+				stops[i]()
+			}
+		}
 	}
 }
 
@@ -148,6 +176,11 @@ type Hub struct {
 // connectTimeout bounds one connection attempt, so a server leaves
 // "connecting" for "error" after it.
 const connectTimeout = 45 * time.Second
+
+// closeGrace is how long Close lets sessions end on their own: a session
+// first waits for its calls in flight, and go-sdk gives a stdio server 5s
+// after closing its stdin and 5s more after SIGTERM.
+const closeGrace = 5 * time.Second
 
 func New(store *vault.Store, audit *Audit, gate Gate, logDir string) *Hub {
 	life, endLife := context.WithCancel(context.Background())
@@ -349,7 +382,8 @@ func (h *Hub) requeueIf(name string, want *Upstream) *Upstream {
 // hands the upstreams to Close alone: a connect still in flight is
 // cancelled, finds its entry gone and kills its own process, and a later
 // Sync does nothing. Close returns after those connects finish and after
-// it kills the processes of sessions that retire is still closing.
+// it kills the processes of sessions that retire is still closing. It
+// gives the sessions it closes itself closeGrace to end on their own.
 func (h *Hub) Close() {
 	if h.Approvals != nil {
 		h.Approvals.InterruptAll()
@@ -370,7 +404,7 @@ func (h *Hub) Close() {
 		stop()
 	}
 	h.endLife()
-	closeAll(list)
+	closeWithin(list, closeGrace)
 	h.inflight.Wait()
 }
 

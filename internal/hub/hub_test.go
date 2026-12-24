@@ -105,6 +105,99 @@ func TestCloseCancelsConnectsInFlight(t *testing.T) {
 	}
 }
 
+// lingeringServer adds a stdio server with a "wait" tool that stays up after
+// its stdin closes and leaves a child behind; it returns the child's pid file.
+func lingeringServer(t *testing.T, h *Hub, name string) string {
+	t.Helper()
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	script := "sleep 300 </dev/null >/dev/null 2>&1 & echo $! > " + pidFile + `; "$0"; wait`
+	if err := h.Store.Update(func(st *vault.State) error {
+		st.Servers = append(st.Servers, vault.Server{Name: name, Kind: "stdio", Command: "/bin/sh",
+			Args: []string{"-c", script, os.Args[0]}, Env: map[string]string{"ITHIL_TEST_STDIO_SERVER": "slow"}, Enabled: true})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return pidFile
+}
+
+// Close must fit in the time launchd gives the daemon: sessions close in
+// parallel, and after closeGrace the processes of those still closing are
+// killed, even if a call holds the session or the server ignores stdin.
+func TestCloseBoundsSessionsItCloses(t *testing.T) {
+	h := newTestHub(t)
+	names := []string{"busy-1", "busy-2", "deaf"}
+	pidFiles := map[string]string{}
+	for _, n := range names {
+		pidFiles[n] = lingeringServer(t, h, n)
+	}
+	h.Sync(context.Background())
+	var pids []int
+	for _, n := range names {
+		if st := upstreamState(h, n); st != "ready" {
+			t.Fatalf("%s state = %q, want ready", n, st)
+		}
+		pids = append(pids, grandchild(t, pidFiles[n]))
+	}
+	calls := make(chan error, 2)
+	for _, n := range names[:2] {
+		h.mu.RLock()
+		sess := h.ups[n].session
+		h.mu.RUnlock()
+		go func() {
+			_, err := sess.CallTool(context.Background(), &mcp.CallToolParams{Name: "wait"})
+			calls <- err
+		}()
+	}
+	time.Sleep(200 * time.Millisecond)
+	closed := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(closed)
+		h.Close()
+	}()
+	select {
+	case <-closed:
+	case <-time.After(closeGrace + 3*time.Second):
+		t.Fatalf("Close still running after %s", time.Since(start))
+	}
+	for _, pid := range pids {
+		waitGone(t, pid)
+	}
+	for range 2 {
+		select {
+		case err := <-calls:
+			if err == nil {
+				t.Error("a call on a killed server succeeded")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a call on a killed server did not return")
+		}
+	}
+}
+
+// A server that exits when its stdin closes does not make Close wait out
+// closeGrace.
+func TestCloseDoesNotWaitForPromptServers(t *testing.T) {
+	h := newTestHub(t)
+	if err := h.Store.Update(func(st *vault.State) error {
+		st.Servers = append(st.Servers, vault.Server{Name: "echo", Kind: "stdio", Command: os.Args[0],
+			Env: map[string]string{"ITHIL_TEST_STDIO_SERVER": "1"}, Enabled: true})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.Sync(context.Background())
+	if st := upstreamState(h, "echo"); st != "ready" {
+		t.Fatalf("state = %q, want ready", st)
+	}
+	start := time.Now()
+	h.Close()
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("Close took %s", d)
+	}
+}
+
 // Reconnect and a Sync that drops a removed server close the old session
 // outside Close. A server that outlives its stdin (go-sdk then waits 5s
 // before SIGTERM) keeps that close running past Close, so Close must kill
@@ -156,15 +249,7 @@ func TestCloseKillsRetiredSessions(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newTestHub(t)
-			pidFile := filepath.Join(t.TempDir(), "pid")
-			script := "sleep 300 </dev/null >/dev/null 2>&1 & echo $! > " + pidFile + `; "$0"; wait`
-			if err := h.Store.Update(func(st *vault.State) error {
-				st.Servers = append(st.Servers, vault.Server{Name: "lingering", Kind: "stdio", Command: "/bin/sh",
-					Args: []string{"-c", script, os.Args[0]}, Env: map[string]string{"ITHIL_TEST_STDIO_SERVER": "slow"}, Enabled: true})
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
+			pidFile := lingeringServer(t, h, "lingering")
 			h.Sync(context.Background())
 			if st := upstreamState(h, "lingering"); st != "ready" {
 				t.Fatalf("state = %q, want ready", st)
