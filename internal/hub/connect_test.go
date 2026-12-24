@@ -114,17 +114,30 @@ func TestStdioServerConnectsAndAnswers(t *testing.T) {
 
 // An HTTP server that goes silent at any step after it accepted the
 // connection, and on the DELETE that closes the session, must not hold
-// connect past its deadline.
+// connect past its deadline. The session left closing in the background
+// must still give up on that DELETE within go-sdk's 5s timeout.
 func TestConnectReturnsWhenServerGoesSilent(t *testing.T) {
 	for _, step := range []string{"notifications/initialized", "tools/list"} {
 		t.Run(step, func(t *testing.T) {
+			t.Parallel() // each subtest waits out the 5s DELETE timeout
 			srv := mcp.NewServer(&mcp.Implementation{Name: "silent", Version: "1"}, nil)
 			h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil)
 			block := make(chan struct{})
+			deleteDropped := make(chan struct{}, 1)
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				b, _ := io.ReadAll(r.Body)
 				r.Body = io.NopCloser(bytes.NewReader(b))
-				if r.Method == step || r.Method == http.MethodDelete || bytes.Contains(b, []byte(`"`+step+`"`)) {
+				if r.Method == http.MethodDelete {
+					select {
+					case <-r.Context().Done():
+						select {
+						case deleteDropped <- struct{}{}:
+						default:
+						}
+						return
+					case <-block:
+					}
+				} else if bytes.Contains(b, []byte(`"`+step+`"`)) {
 					<-block
 				}
 				h.ServeHTTP(w, r)
@@ -147,6 +160,11 @@ func TestConnectReturnsWhenServerGoesSilent(t *testing.T) {
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("connect hung past its deadline")
+			}
+			select {
+			case <-deleteDropped:
+			case <-time.After(8 * time.Second):
+				t.Fatal("the background Close kept its DELETE past go-sdk's 5s timeout")
 			}
 		})
 	}
