@@ -109,6 +109,17 @@ runs the next tool. One request marks one session, and a session shows one
 request at a time. `GET /api/approvals` shows the kept match as
 `session: "<source>:<id>"`; the field is absent until a session is found.
 
+`pid` is the agent process; for Codex and DeepSeek Harness, the process
+that holds the session file open. `host` names the app the session runs
+under, found by walking up from `pid` on macOS: the nearest ancestor inside
+an `.app` bundle, the outermost bundle when they nest (`IntelliJ IDEA`,
+`Terminal`, `Visual Studio Code`; Codex started by the ChatGPT app shows
+`ChatGPT`), else `tmux` or `screen` when the chain passes one, else the
+session's `TERM_PROGRAM` (iTerm2 runs shells under a server outside its
+bundle). The field is absent when nothing matches, for Qwen (no process)
+and outside macOS. Windows and tabs inside an app are not told apart: an
+IDE's terminals share one parent process.
+
 ### What a session waits for
 
 `waiting_for` tells what the agent needs from the user, when its source

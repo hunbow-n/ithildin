@@ -57,7 +57,7 @@ func TestLiveClaude(t *testing.T) {
 		`{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","name":"Bash"}]}}`,
 		`{"type":"api-request"}`))
 
-	l := &Live{Home: home, ClaudeProfilesDir: profiles, CodexOpen: func(context.Context) []string { return nil }}
+	l := &Live{Home: home, ClaudeProfilesDir: profiles, CodexOpen: func(context.Context) map[string]int { return nil }}
 	got := map[string]Session{}
 	for _, s := range l.Sessions(context.Background()) {
 		got[s.ID] = s

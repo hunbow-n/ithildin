@@ -71,7 +71,7 @@ func (c *Chats) Tools() []*mcp.Tool {
 				"paused (the process is open but idle). With activity approval, request shows what waits: server, tool, args (a shortened preview with secrets masked), " +
 				"created, expires (the call is denied as a timeout after it) and open_url (a link that opens the request in the Ithildin app, where the user decides; opening it decides nothing). " +
 				"waiting_for, when the source tells: permission (with activity user; ask shows tool and args, masked and shortened), question (with activity user), input (when paused: the turn is over). " +
-				"state_since is when the current state, activity and waiting_for began. thread is the archive id for get_thread; guessed means the process could not be checked.",
+				"state_since is when the current state, activity and waiting_for began. thread is the archive id for get_thread; guessed means the process could not be checked. host is the app the session runs in (for example IntelliJ IDEA, Terminal, tmux), when known.",
 			InputSchema: obj(nil)},
 	}
 }

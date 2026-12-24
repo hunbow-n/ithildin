@@ -272,7 +272,7 @@ func TestSourceScopedLiveSessionsSSEAndChildInheritance(t *testing.T) {
 	if err := os.WriteFile(codexRollout, append(codexLine, '\n'), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	e.d.Live.CodexOpen = func(context.Context) []string { return []string{codexRollout} }
+	e.d.Live.CodexOpen = func(context.Context) map[string]int { return map[string]int{codexRollout: 0} }
 
 	// Root token without source restriction, plus pre-existing child token.
 	parent, _, err := e.d.Store.AddAgent("parent-sse", []string{"chats"}, 0)

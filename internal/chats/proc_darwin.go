@@ -36,3 +36,17 @@ func exiting(flag int32, stat int8) bool {
 	const pWexit, sZomb = 0x2000, 5 // P_WEXIT and SZOMB from <sys/proc.h>
 	return flag&pWexit != 0 || stat == sZomb
 }
+
+// procHost names the app the session process pid runs under (see hostOf).
+func procHost(pid int) string {
+	return hostOf(pid, func(p int) []byte {
+		b, _ := unix.SysctlRaw("kern.procargs2", p)
+		return b
+	}, func(p int) int {
+		kp, err := unix.SysctlKinfoProc("kern.proc.pid", p)
+		if err != nil || int(kp.Proc.P_pid) != p {
+			return 0
+		}
+		return int(kp.Eproc.Ppid)
+	})
+}

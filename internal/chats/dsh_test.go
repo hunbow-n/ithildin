@@ -148,13 +148,13 @@ func TestLiveDSH(t *testing.T) {
 	writeDSHLog(t, filepath.Join(dir, "s-closed", "session.v4.jsonl.zstd"), head("s-closed"))
 
 	var asked []string
-	l := &Live{Home: home, CodexOpen: func(context.Context) []string { return nil },
-		DSHOpen: func(_ context.Context, locks []string) []string {
+	l := &Live{Home: home, CodexOpen: func(context.Context) map[string]int { return nil },
+		DSHOpen: func(_ context.Context, locks []string) map[string]int {
 			asked = locks
-			var open []string
+			open := map[string]int{}
 			for _, p := range locks {
 				if !strings.Contains(p, "s-closed") {
-					open = append(open, p)
+					open[p] = 0
 				}
 			}
 			return open

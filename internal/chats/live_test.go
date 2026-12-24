@@ -44,7 +44,7 @@ func TestLiveCodex(t *testing.T) {
 		`{"type":"response_item","payload":{"type":"message","role":"assistant"}}`,
 		`{"type":"event_msg","timestamp":"2026-12-10T10:05:00Z","payload":{"type":"task_complete"}}`))
 
-	l := &Live{Home: home, CodexOpen: func(context.Context) []string { return []string{running, done} }}
+	l := &Live{Home: home, CodexOpen: func(context.Context) map[string]int { return map[string]int{running: 0, done: 0} }}
 	ss := l.Sessions(context.Background())
 	if len(ss) != 2 || ss[0].ID != "c1" || ss[1].ID != "c2" {
 		t.Fatalf("sessions %+v", ss)
@@ -72,7 +72,8 @@ func TestTailWidensPastLongLines(t *testing.T) {
 func TestParseLsof(t *testing.T) {
 	dir := "/h/.codex/sessions"
 	out := "p42\nfcwd\nn/h\nf31\nn/h/.codex/sessions/a.jsonl\np43\nf9\nn/h/.codex/sessions/a.jsonl\nn/h/.codex/state.sqlite\n"
-	if got := parseLsof([]byte(out), dir); len(got) != 1 || got[0] != dir+"/a.jsonl" {
+	got := parseLsof([]byte(out), func(p string) bool { return strings.HasPrefix(p, dir+"/") && strings.HasSuffix(p, ".jsonl") })
+	if len(got) != 1 || got[dir+"/a.jsonl"] != 42 {
 		t.Fatalf("parseLsof = %v", got)
 	}
 }
@@ -108,7 +109,7 @@ func TestLiveClaudeWaitingFor(t *testing.T) {
 	regWaiting(t, cfg, "dialog", "waiting", "dialog open")
 	regWaiting(t, cfg, "done", "idle", "")
 
-	l := &Live{Home: home, CodexOpen: func(context.Context) []string { return nil }}
+	l := &Live{Home: home, CodexOpen: func(context.Context) map[string]int { return nil }}
 	got := map[string]Session{}
 	for _, s := range l.Sessions(context.Background()) {
 		got[s.ID] = s
@@ -139,7 +140,7 @@ func TestLiveStateSince(t *testing.T) {
 	path := filepath.Join(cfg, "projects", "-work-demo", "s.jsonl")
 	regWaiting(t, cfg, "s", "busy", "")
 	lines := []string{toolUse("Bash", `{}`)}
-	l := &Live{Home: home, CodexOpen: func(context.Context) []string { return nil }}
+	l := &Live{Home: home, CodexOpen: func(context.Context) map[string]int { return nil }}
 	poll := func(add string) time.Time {
 		if add != "" {
 			lines = append(lines, add)
@@ -176,7 +177,7 @@ func TestLiveClaudeAskIgnoresBackgroundSubagent(t *testing.T) {
 	if err := os.Chtimes(sub, later, later); err != nil {
 		t.Fatal(err)
 	}
-	l := &Live{Home: home, CodexOpen: func(context.Context) []string { return nil }}
+	l := &Live{Home: home, CodexOpen: func(context.Context) map[string]int { return nil }}
 	if ss := l.Sessions(context.Background()); len(ss) != 1 || ss[0].Ask == nil || ss[0].Ask.Tool != "Bash" {
 		t.Fatalf("sessions %+v", ss)
 	}

@@ -10,3 +10,6 @@ import "golang.org/x/sys/unix"
 func procAlive(pid int, _ string) bool {
 	return pid > 0 && unix.Kill(pid, 0) == nil
 }
+
+// procHost is darwin-only: elsewhere the host stays unknown.
+func procHost(int) string { return "" }

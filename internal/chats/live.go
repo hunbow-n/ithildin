@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,7 @@ type Session struct {
 	ID         string           `json:"id"`                // the agent's own session id
 	Profile    string           `json:"profile,omitempty"` // Ithildin Claude profile; empty for ~/.claude
 	PID        int              `json:"pid,omitempty"`
+	Host       string           `json:"host,omitempty"` // app the session runs under: "IntelliJ IDEA", "Terminal", "tmux"
 	Cwd        string           `json:"cwd,omitempty"`
 	Project    string           `json:"project,omitempty"`
 	ProjectKey string           `json:"-"`
@@ -93,19 +95,20 @@ type Live struct {
 	ClaudeProfilesDir string
 	Store             *Store           // titles and archive ids; may be nil
 	Resolver          *ProjectResolver // canonical project key resolver; nil creates one for Home
-	// CodexOpen lists Codex transcripts a codex process holds open; nil uses lsof.
-	CodexOpen func(ctx context.Context) []string
-	// DSHOpen lists the session.lock files of the given ones that a process
-	// holds open; nil uses lsof.
-	DSHOpen func(ctx context.Context, locks []string) []string
+	// CodexOpen maps Codex transcripts a codex process holds open to its
+	// pid; nil uses lsof.
+	CodexOpen func(ctx context.Context) map[string]int
+	// DSHOpen maps the session.lock files of the given ones that a process
+	// holds open to its pid; nil uses lsof.
+	DSHOpen func(ctx context.Context, locks []string) map[string]int
 
 	mu        sync.Mutex
 	tails     map[string]tailState
 	heads     map[string]codexHead
 	codexAt   time.Time
-	codexOpen []string
+	codexOpen map[string]int
 	dshAt     time.Time
-	dshOpen   []string
+	dshOpen   map[string]int
 	since     map[string]since
 }
 
@@ -271,7 +274,7 @@ func (l *Live) claude(profile, configDir string, seen map[string]bool) []Session
 		if json.Unmarshal(b, &r) != nil || r.SessionID == "" || !procAlive(r.PID, r.ProcStart) {
 			continue // a crashed process leaves its file behind
 		}
-		s := Session{Source: "claude", ID: r.SessionID, Profile: profile, PID: r.PID, Cwd: r.Cwd,
+		s := Session{Source: "claude", ID: r.SessionID, Profile: profile, PID: r.PID, Host: procHost(r.PID), Cwd: r.Cwd,
 			Started: msTime(r.StartedAt), Last: msTime(r.StatusUpdatedAt), StateSince: msTime(r.StatusUpdatedAt)}
 		switch r.Status {
 		case "busy":
@@ -446,7 +449,7 @@ func (l *Live) codex(ctx context.Context, seen map[string]bool) []Session {
 		l.codexOpen, l.codexAt = open(ctx), time.Now()
 	}
 	var out []Session
-	for _, path := range l.codexOpen {
+	for path, pid := range l.codexOpen {
 		h, ok := l.heads[path]
 		if !ok {
 			if h, ok = readCodexHead(path); !ok {
@@ -455,7 +458,7 @@ func (l *Live) codex(ctx context.Context, seen map[string]bool) []Session {
 			l.heads[path] = h
 		}
 		seen[path] = true
-		s := Session{Source: "codex", ID: h.id, Cwd: h.cwd, Started: h.started, State: "paused"}
+		s := Session{Source: "codex", ID: h.id, PID: pid, Host: procHost(pid), Cwd: h.cwd, Started: h.started, State: "paused"}
 		if t, ok := l.tail(path, tailLines, codexTail); ok {
 			s.Last, s.StateSince = t.mod, t.at
 			if t.working {
@@ -469,24 +472,28 @@ func (l *Live) codex(ctx context.Context, seen map[string]bool) []Session {
 
 // codexOpenFiles asks lsof which rollouts codex processes hold open: Codex
 // keeps a loaded thread's file open and has no session registry.
-func codexOpenFiles(dir string) func(ctx context.Context) []string {
-	return func(ctx context.Context) []string {
+func codexOpenFiles(dir string) func(ctx context.Context) map[string]int {
+	return func(ctx context.Context) map[string]int {
 		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 		// lsof exits 1 when no codex process runs; the output is still right.
-		b, _ := exec.CommandContext(ctx, "/usr/sbin/lsof", "-w", "-n", "-P", "-c", "codex", "-Fn").Output()
-		return parseLsof(b, dir)
+		b, _ := exec.CommandContext(ctx, "/usr/sbin/lsof", "-w", "-n", "-P", "-c", "codex", "-Fpn").Output()
+		return parseLsof(b, func(p string) bool { return strings.HasPrefix(p, dir+"/") && strings.HasSuffix(p, ".jsonl") })
 	}
 }
 
-func parseLsof(b []byte, dir string) []string {
-	var out []string
-	have := map[string]bool{}
+// parseLsof maps the files lsof -Fpn lists that keep match to the pid of
+// the first process holding each.
+func parseLsof(b []byte, keep func(string) bool) map[string]int {
+	out := map[string]int{}
+	pid := 0
 	for _, line := range strings.Split(string(b), "\n") {
-		p, ok := strings.CutPrefix(line, "n")
-		if ok && strings.HasPrefix(p, dir+"/") && strings.HasSuffix(p, ".jsonl") && !have[p] {
-			have[p] = true
-			out = append(out, p)
+		if v, ok := strings.CutPrefix(line, "p"); ok {
+			pid, _ = strconv.Atoi(v)
+		} else if p, ok := strings.CutPrefix(line, "n"); ok && keep(p) {
+			if _, have := out[p]; !have {
+				out[p] = pid
+			}
 		}
 	}
 	return out
