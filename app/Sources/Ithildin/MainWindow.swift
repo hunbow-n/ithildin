@@ -151,10 +151,13 @@ struct OverviewView: View {
                     let working = store.sessions.filter { $0.state != "waiting" && $0.state != "paused" && $0.approval == nil }
                     let idle = paused.filter { now.timeIntervalSince($0.idleSince) < staleIdle }
                     let stale = paused.filter { now.timeIntervalSince($0.idleSince) >= staleIdle }
-                    Text(([T("Open: \(store.sessions.count)", "Открыто: \(store.sessions.count)")]
-                          + [(working.count, T("working", "работают")), (asks.count, T("waiting for you", "ждут вас")),
-                             (paused.count, T("idle", "простаивают"))].filter { $0.0 > 0 }.map { "\($0.1): \($0.0)" })
-                        .joined(separator: " · "))
+                    // Typed steps: as one expression it times out the CI type checker.
+                    let counts: [(Int, String)] = [(working.count, T("working", "работают")),
+                                                   (asks.count, T("waiting for you", "ждут вас")),
+                                                   (paused.count, T("idle", "простаивают"))]
+                    let parts: [String] = counts.filter { $0.0 > 0 }.map { "\($0.1): \($0.0)" }
+                    let open: String = T("Open: \(store.sessions.count)", "Открыто: \(store.sessions.count)")
+                    Text(([open] + parts).joined(separator: " · "))
                         .font(.callout).foregroundStyle(.secondary)
                     sessionGroup(T("Waiting for you", "Ждут вас"), asks, now)
                     sessionGroup(T("Working", "Работают"), working, now)
