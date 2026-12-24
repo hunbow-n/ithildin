@@ -179,9 +179,12 @@ struct LiveSession: Codable, Identifiable, Hashable {
     var tool: String?
     var approval: String?
     var last: Date
+    // Claude rewrites its transcript while idle, so last is no sign of activity.
+    var stateSince: Date?
+    var idleSince: Date { stateSince ?? last }
 
     enum CodingKeys: String, CodingKey {
-        case source, sid = "id", profile, pid, host, project, title, thread, state, activity, tool, approval, last
+        case source, sid = "id", profile, pid, host, project, title, thread, state, activity, tool, approval, last, stateSince
     }
 }
 
