@@ -171,14 +171,40 @@ The decision depends on what the action grants, never on the tool name or on
 a "confirmed" argument from the model. Rules are checked deny → ask → allow;
 the first match decides. No decision before the approval timeout denies.
 
+The rules live in `internal/rules` as one ordered table with a name per
+rule; the name goes to the log and the approval prompt. An unknown action,
+engine or mode never falls through to allow.
+
 Capability of a session, the highest of its parameters:
 
 | Level | Parameters |
 | --- | --- |
-| 1 | No shell, or every command asks the owner |
+| 1 | No shell, or every command asks the owner (Claude `--restricted` with a token scoped to `chats` and `ithil` only: any other MCP server may run commands) |
 | 2 | Shell in a sandbox without loopback network |
-| 3 | Shell with network as the user (Claude `default`, `acceptEdits`, `auto`, `plan`; Codex with network) |
-| 4 | No checks: Claude `bypassPermissions`, Codex `danger-full-access` with `approval_policy=never`, ACP auto-approve |
+| 3 | Shell with network as the user (Claude `manual`/`default`, `acceptEdits`, `auto`, `plan`, `dontAsk`; Codex with network) |
+| 4 | No checks: Claude `bypassPermissions`, Codex `danger-full-access` with `approval_policy=never`, ACP auto-approve; any engine or mode the table does not know, and Claude without an explicit mode |
+
+Claude `dontAsk` is level 3: it still runs whatever the user's settings
+allow, Bash included. Only Claude has an adapter so far; other engines are
+level 4 until theirs is added with a checked mapping. Mode names follow
+Claude Code 2.1.352.
+
+A level is a promise the adapter keeps, not only a reading of the request.
+Settings outside Ithildin can raise it: a `defaultMode` of
+`bypassPermissions` in `~/.claude/settings.json`, allow rules, and hooks
+and allow rules in the folder's `.claude/settings.json`, which an agent
+with write access to that folder can plant. So the adapter:
+
+- takes a closed set of parameters (engine, mode, restricted, folder, extra
+  folders, scopes) and passes nothing else that changes what the session
+  may do (allowed tools, extra settings, agents, plugins, hooks);
+- always passes the mode, and below level 4 disables `bypassPermissions`
+  with `--settings` (`permissions.disableBypassPermissionsMode`);
+- passes `--strict-mcp-config`, so the session reaches MCP only through
+  its own Ithildin token;
+- for a session an agent initiated, loads user settings only
+  (`--setting-sources user`), never the folder's;
+- starts the session in the folder with symlinks resolved, as checked.
 
 Default table:
 
@@ -187,11 +213,25 @@ Default table:
 | Read sessions | allow | allow |
 | Issue a child token | allow (narrowed) | allow (narrowed) |
 | Send input, stop | allow | allow |
-| Resume with the same parameters | allow | allow |
+| Resume with the same or narrower parameters | allow | allow |
 | New session, level ≤ 3, folder inside roots | ask | ask |
-| Widen mode, folder, engine level or scopes on resume | ask | deny |
-| Level 4 | ask | deny |
+| Widen mode, folder, engine, level or scopes on resume | ask | deny |
+| Level 4, new or resumed | ask | deny |
+| Level above the agent's own session | — | deny |
 | Folder outside the allowed roots | deny | deny |
+| Resume of a session Ithildin has no record of | deny | deny |
+
+Rules are checked deny → ask → allow, so a resumed level 4 session asks
+even with the same parameters.
+
+Allowed roots are the initiator's project restriction (`ithil agent
+projects`, or the picker in the app): a session's folder and every extra
+folder must be a root or lie under one, with symlinks and `..` resolved; a
+folder that does not exist is outside. A token without a project
+restriction has no roots and cannot start sessions until the owner sets
+its projects. Listing what is allowed fails safe: a forgotten folder only
+refuses a start, while a list of what is forbidden misses places nobody
+thought of.
 
 Scopes wider than the initiator's are refused by issuing itself. An agent
 as the initiator gets no level above that of its own session; for a token
@@ -202,8 +242,11 @@ process that can read that token can make it. So new sessions ask even
 then, until #86 proves presence.
 
 Default limits: 5 new sessions per hour and 10 running sessions per
-top-level token, with its descendants counted. Going over rejects the action
-and logs it.
+top-level token, with its descendants counted. Start and resume requests
+waiting for approval count against both, so an agent cannot flood the queue
+until the owner approves without reading. The caller rechecks the limits
+after approval and takes the slot at once, so two approvals cannot pass
+one free slot. Going over rejects the action and logs it.
 
 ## Engine permission prompts
 
