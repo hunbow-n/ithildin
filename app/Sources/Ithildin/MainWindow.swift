@@ -122,10 +122,10 @@ struct OverviewView: View {
     @ObservedObject var selection = MainSelection.shared
     @State private var showStale = false
 
-    @ViewBuilder private func sessionGroup(_ title: String, _ ss: [LiveSession]) -> some View {
+    @ViewBuilder private func sessionGroup(_ title: String, _ ss: [LiveSession], _ now: Date) -> some View {
         if !ss.isEmpty {
             Text(title).font(.caption.bold()).foregroundStyle(.secondary)
-            ForEach(ss) { SessionRow(s: $0) }
+            ForEach(ss) { SessionRow(s: $0, now: now) }
         }
     }
 
@@ -141,31 +141,34 @@ struct OverviewView: View {
             }
         }
         if !store.sessions.isEmpty {
-            Card(title: T("Now", "Сейчас")) {
-                let now = Date()
-                let asks = store.sessions.filter { $0.state == "waiting" || $0.approval != nil }
-                let paused = store.sessions.filter { $0.state == "paused" && $0.approval == nil }
-                    .sorted { $0.idleSince > $1.idleSince }
-                let working = store.sessions.filter { $0.state != "waiting" && $0.state != "paused" && $0.approval == nil }
-                let idle = paused.filter { now.timeIntervalSince($0.idleSince) < staleIdle }
-                let stale = paused.filter { now.timeIntervalSince($0.idleSince) >= staleIdle }
-                Text(([T("Open: \(store.sessions.count)", "Открыто: \(store.sessions.count)")]
-                      + [(working.count, T("working", "работают")), (asks.count, T("waiting for you", "ждут вас")),
-                         (paused.count, T("idle", "простаивают"))].filter { $0.0 > 0 }.map { "\($0.1): \($0.0)" })
-                    .joined(separator: " · "))
-                    .font(.callout).foregroundStyle(.secondary)
-                sessionGroup(T("Waiting for you", "Ждут вас"), asks)
-                sessionGroup(T("Working", "Работают"), working)
-                sessionGroup(T("Waiting for a task", "Ждут задачи"), idle)
-                if !stale.isEmpty {
-                    DisclosureGroup(isExpanded: $showStale) {
-                        Text(T("The session is open in a terminal or in the agent's app. Close it there if you no longer need it.",
-                               "Сессия открыта в терминале или приложении агента. Закройте её там, если она больше не нужна."))
-                            .font(.caption).foregroundStyle(.secondary)
-                        ForEach(stale) { SessionRow(s: $0) }
-                    } label: {
-                        Text(T("Idle for a long time (\(stale.count))", "Давно простаивают (\(stale.count))"))
-                            .font(.caption.bold()).foregroundStyle(.secondary)
+            // Sessions may not change for hours: tick so idle times and groups move on.
+            TimelineView(.periodic(from: .now, by: 60)) { tl in
+                Card(title: T("Now", "Сейчас")) {
+                    let now = tl.date
+                    let asks = store.sessions.filter { $0.state == "waiting" || $0.approval != nil }
+                    let paused = store.sessions.filter { $0.state == "paused" && $0.approval == nil }
+                        .sorted { $0.idleSince > $1.idleSince }
+                    let working = store.sessions.filter { $0.state != "waiting" && $0.state != "paused" && $0.approval == nil }
+                    let idle = paused.filter { now.timeIntervalSince($0.idleSince) < staleIdle }
+                    let stale = paused.filter { now.timeIntervalSince($0.idleSince) >= staleIdle }
+                    Text(([T("Open: \(store.sessions.count)", "Открыто: \(store.sessions.count)")]
+                          + [(working.count, T("working", "работают")), (asks.count, T("waiting for you", "ждут вас")),
+                             (paused.count, T("idle", "простаивают"))].filter { $0.0 > 0 }.map { "\($0.1): \($0.0)" })
+                        .joined(separator: " · "))
+                        .font(.callout).foregroundStyle(.secondary)
+                    sessionGroup(T("Waiting for you", "Ждут вас"), asks, now)
+                    sessionGroup(T("Working", "Работают"), working, now)
+                    sessionGroup(T("Waiting for a task", "Ждут задачи"), idle, now)
+                    if !stale.isEmpty {
+                        DisclosureGroup(isExpanded: $showStale) {
+                            Text(T("The session is open in a terminal or in the agent's app. Close it there if you no longer need it.",
+                                   "Сессия открыта в терминале или приложении агента. Закройте её там, если она больше не нужна."))
+                                .font(.caption).foregroundStyle(.secondary)
+                            ForEach(stale) { SessionRow(s: $0, now: now) }
+                        } label: {
+                            Text(T("Idle for a long time (\(stale.count))", "Давно простаивают (\(stale.count))"))
+                                .font(.caption.bold()).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -252,6 +255,7 @@ struct ConnectButtons: View {
 
 struct SessionRow: View {
     let s: LiveSession
+    let now: Date
     @ObservedObject var selection = MainSelection.shared
 
     var body: some View {
@@ -292,7 +296,7 @@ struct SessionRow: View {
 
     private var doing: String {
         if s.state == "paused" {
-            let d = idleText(Date().timeIntervalSince(s.idleSince), ru: Lang.ru)
+            let d = idleText(now.timeIntervalSince(s.idleSince), ru: Lang.ru)
             return T("idle for \(d)", "простаивает \(d)")
         }
         switch s.activity {
