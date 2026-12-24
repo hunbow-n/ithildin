@@ -275,7 +275,8 @@ func (h *Hub) Sync(ctx context.Context) {
 			if h.ups[u.Name] != u {
 				// Removed or reconnected while connecting: nobody owns this session.
 				// Kill the process now, as the daemon may exit right after Close;
-				// sess.Close stays in the background: its HTTP DELETE has no deadline.
+				// sess.Close stays in the background: its HTTP DELETE may take up to
+				// go-sdk's 5s timeout, too long to hold h.mu.
 				if err == nil {
 					if stop != nil {
 						stop()
@@ -541,9 +542,9 @@ func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession
 			if stop != nil {
 				stop()
 			}
-			// Close sends an HTTP DELETE with no deadline; waiting for it
-			// would keep a server that went silent in "connecting" forever.
-			// shortcut: the goroutine lives until such a server drops the connection.
+			// Close waits for go-sdk's notifications/cancelled and session
+			// DELETE (5s timeout each); in the background, so a server that
+			// went silent does not hold connect past ctx's deadline.
 			go sess.Close()
 			return nil, nil, nil, err
 		}
@@ -559,10 +560,9 @@ func (h *Hub) connect(ctx context.Context, cfg vault.Server) (*mcp.ClientSession
 }
 
 // connectBy is client.Connect bounded by ctx. go-sdk's Close on a failed
-// handshake issues a session-termination DELETE with its own detached
-// timeout, so a server that goes silent there would otherwise hold Connect
-// past ctx's deadline.
-// shortcut: the abandoned Connect lives until such a server drops the connection.
+// handshake waits for notifications/cancelled and the session-termination
+// DELETE (5s timeout each), so a server that goes silent there would hold
+// Connect up to ~10s past ctx's deadline; the abandoned Connect ends then.
 func connectBy(ctx context.Context, client *mcp.Client, transport mcp.Transport) (*mcp.ClientSession, error) {
 	type result struct {
 		sess *mcp.ClientSession
