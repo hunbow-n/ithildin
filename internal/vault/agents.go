@@ -560,7 +560,20 @@ func (s *Store) AddChildWithProjects(parentID, suffix string, scopes, projects [
 // AddChildWithRestrictions issues a child token with optional project and chat
 // source narrowing. When the parent is restricted and a list is empty, the
 // child inherits the parent's effective restriction.
-func (s *Store) AddChildWithRestrictions(parentID, suffix string, scopes, projects, chatSources []string, ttl time.Duration) (Agent, string, error) {
+func (s *Store) AddChildWithRestrictions(parentID, suffix string, scopes, projects, chatSources []string, ttl time.Duration) (a Agent, token string, err error) {
+	err = s.Update(func(st *State) error {
+		a, token, err = st.AddChild(parentID, suffix, scopes, projects, chatSources, ttl)
+		return err
+	})
+	if err != nil {
+		return Agent{}, "", err
+	}
+	return a, token, nil
+}
+
+// AddChild is AddChildWithRestrictions inside an Update, so a caller can
+// issue a token and record what it is for in one save.
+func (st *State) AddChild(parentID, suffix string, scopes, projects, chatSources []string, ttl time.Duration) (Agent, string, error) {
 	if strings.Contains(suffix, "/") || !ValidName(suffix) {
 		return Agent{}, "", fmt.Errorf("invalid agent name %q", suffix)
 	}
@@ -581,7 +594,7 @@ func (s *Store) AddChildWithRestrictions(parentID, suffix string, scopes, projec
 	}
 	token := TokenPrefix + randomHex(24)
 	var a Agent
-	err = s.Update(func(st *State) error {
+	err = func() error {
 		i := slices.IndexFunc(st.Agents, func(a Agent) bool { return a.ID == parentID })
 		now := time.Now().UTC()
 		if i < 0 {
@@ -637,7 +650,7 @@ func (s *Store) AddChildWithRestrictions(parentID, suffix string, scopes, projec
 		}
 		st.Agents = append(st.Agents, a)
 		return nil
-	})
+	}()
 	if err != nil {
 		return Agent{}, "", err
 	}
@@ -912,8 +925,9 @@ func (s *Store) Authenticate(token string) (Agent, error) {
 
 // explicitTools are reached only by their exact scope, never by "*" or the
 // server's name: they are for agent system backends. Two return tokens,
-// which an agent session must not get; agent sessions need none of them.
-var explicitTools = map[string]bool{"ithil:issue_agent": true, "ithil:revoke_agent": true, "ithil:agent_approvals": true}
+// which an agent session must not get; the sessions tools start processes.
+var explicitTools = map[string]bool{"ithil:issue_agent": true, "ithil:revoke_agent": true, "ithil:agent_approvals": true,
+	"sessions:start": true, "sessions:resume": true, "sessions:stop": true}
 
 func scopesDeny(scopes []string, server, tool string) bool {
 	srv := "-" + server

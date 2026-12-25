@@ -173,6 +173,47 @@ type State struct {
 	Settings       Settings                 `json:"settings"`
 	Mask           json.RawMessage          `json:"mask,omitempty"`
 	ClaudeProfiles map[string]ClaudeProfile `json:"claude_profiles,omitempty"`
+	// shortcut: records are never pruned; drop old stopped and failed ones
+	// (revoking their tokens) once the list slows saves down.
+	Sessions []Session `json:"sessions,omitempty"`
+}
+
+// ErrUnknownOutcome, wrapped by an engine error, means the process may have
+// started: the session record says so and nothing retries it.
+var ErrUnknownOutcome = errors.New("the engine may have started the session")
+
+// Session is an agent session Ithildin started for an agent system. It keeps
+// the session's own child token so every resume can pass it again; the
+// caller never gets it. docs/OFFICE.md → Sessions.
+type Session struct {
+	ID     string `json:"id"`
+	Op     string `json:"op"`      // the caller's operation id: a repeated start returns this record
+	OpHash string `json:"op_hash"` // what the start asked for; the same op with other parameters conflicts
+	Owner  string `json:"owner"`   // agent that started it: the caller or the agent it acted for
+	// Owner's ancestors, parent first, top-level token last: they keep
+	// control of the session after Owner is revoked.
+	Tree     []string `json:"tree,omitempty"`
+	Agent    string   `json:"agent"` // the session's child token, issued under Owner
+	Token    string   `json:"token,omitempty"`
+	Engine   string   `json:"engine"`
+	EngineID string   `json:"engine_id,omitempty"` // the engine's handle, stable across /clear (Claude: the --bg short id)
+	Profile  string   `json:"profile,omitempty"`   // Claude profile it runs under; empty for ~/.claude
+	// Protected sessions run only through a confirmed Tunlock route, never
+	// directly, on start and on every resume (#151).
+	Protected bool `json:"protected,omitempty"`
+
+	Mode         string   `json:"mode"`
+	Restricted   bool     `json:"restricted,omitempty"`
+	Dir          string   `json:"dir"`
+	AddDirs      []string `json:"add_dirs,omitempty"`
+	Model        string   `json:"model,omitempty"`
+	Effort       string   `json:"effort,omitempty"`
+	Instructions string   `json:"instructions,omitempty"`
+
+	State   string    `json:"state"` // starting | running | stopped | failed | unknown
+	Error   string    `json:"error,omitempty"`
+	Created time.Time `json:"created"`
+	Updated time.Time `json:"updated"`
 }
 
 func defaultState() *State {

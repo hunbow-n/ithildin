@@ -60,7 +60,7 @@ func (d *Daemon) registerClaudeProfiles(handle func(string, func(http.ResponseWr
 				if p.Direct() {
 					continue
 				}
-				if cfg, err := configuredTunlock(r.Context(), p); err == nil && cfg.SameProfile(current) {
+				if cfg, err := tunlock.ProfileConfig(r.Context(), p.TunlockConfig, p.TunlockConfigText); err == nil && cfg.SameProfile(current) {
 					active = append(active, name)
 				}
 			}
@@ -341,18 +341,6 @@ func validateClaudeTitle(title string) error {
 		return fmt.Errorf("enter a name between 1 and 100 characters")
 	}
 	return nil
-}
-
-func configuredTunlock(ctx context.Context, p vault.ClaudeProfile) (tunlock.EffectiveConfig, error) {
-	if p.TunlockConfig != "" {
-		return tunlock.ConfigValues(ctx, tunlock.InstalledCLI, p.TunlockConfig)
-	}
-	path, err := tunlock.StageConfig(p.TunlockConfigText)
-	if err != nil {
-		return "", err
-	}
-	defer os.Remove(path)
-	return tunlock.ConfigValues(ctx, tunlock.InstalledCLI, path)
 }
 
 // syncClaudeStatusLine makes the account's settings.json match the user's

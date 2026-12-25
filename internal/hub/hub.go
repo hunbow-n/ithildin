@@ -978,6 +978,12 @@ func (h *Hub) needsGate(cfg vault.Server) bool {
 	return h.Gate != nil && !(cfg.Kind == "http" && localURL(cfg.URL))
 }
 
+// Approve queues a call a builtin decided to ask about from its arguments
+// and waits for the user; no decision before the timeout denies.
+func (h *Hub) Approve(ctx context.Context, agent vault.Agent, server, tool string, args json.RawMessage) error {
+	return h.approve(ctx, agent, server, tool, args, "")
+}
+
 func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool string, args json.RawMessage, toolUse string) error {
 	start := time.Now()
 	ctx, cancel := bindRequestDone(ctx)

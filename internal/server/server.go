@@ -25,11 +25,13 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/hunbow-n/ithildin/internal/agents"
 	"github.com/hunbow-n/ithildin/internal/builtin"
 	"github.com/hunbow-n/ithildin/internal/chats"
 	"github.com/hunbow-n/ithildin/internal/hub"
 	"github.com/hunbow-n/ithildin/internal/mask"
 	"github.com/hunbow-n/ithildin/internal/proxy"
+	"github.com/hunbow-n/ithildin/internal/rules"
 	"github.com/hunbow-n/ithildin/internal/tunlock"
 	"github.com/hunbow-n/ithildin/internal/vault"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -168,6 +170,23 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 	}}
 	tg.Control = d.Control
 	d.Hub.AddBuiltin(tg)
+	sessions := &builtin.Sessions{Hub: d.Hub, Limits: rules.DefaultLimits, Engines: map[string]builtin.Engine{
+		"claude": &agents.ClaudeEngine{Env: d.agentEnv(), Dir: dir, MCPURL: d.mcpURL,
+			Active: func() string {
+				if name, ok := d.activeClaudeProfile(); ok {
+					return name
+				}
+				return ""
+			},
+			Profile: func(name string) (vault.ClaudeProfile, bool) {
+				p, ok := d.Store.Snapshot().ClaudeProfiles[name]
+				return p, ok
+			}},
+	}}
+	if err := sessions.Recover(); err != nil {
+		return nil, fmt.Errorf("agent sessions: %w", err)
+	}
+	d.Hub.AddBuiltin(sessions)
 	if os.Getenv("ITHIL_CHATS") != "0" {
 		cs, err := chats.Open(filepath.Join(dir, "chats.ith"), store.DeriveKey("chats"))
 		if err != nil {
@@ -586,7 +605,34 @@ func (d *Daemon) sessionsFor(ctx context.Context, agent vault.Agent) []chats.Ses
 }
 
 func (d *Daemon) markApprovals(ss []chats.Session) []chats.Session {
-	return markApprovalsScoped(ss, d.Hub.Approvals.List(), d.Hub.Approvals.Timeout, d.Hub.Approvals.Bind, d.allowApprovalMatch)
+	return markApprovalsScoped(d.markAgents(ss), d.Hub.Approvals.List(), d.Hub.Approvals.Timeout, d.Hub.Approvals.Bind, d.allowApprovalMatch)
+}
+
+// markAgents names the Ithildin agent of each session started through the
+// sessions server. Claude sends no session id to MCP, so the session's name
+// in Claude's registry is the link.
+func (d *Daemon) markAgents(ss []chats.Session) []chats.Session {
+	if d.Store == nil {
+		return ss
+	}
+	byName := map[string]string{}
+	d.Store.View(func(st *vault.State) {
+		names := map[string]string{}
+		for _, a := range st.Agents {
+			names[a.ID] = a.Name
+		}
+		for _, r := range st.Sessions {
+			if r.Engine == "claude" && names[r.Agent] != "" {
+				byName[r.Profile+"\x00"+agents.ClaudeSessionName(r.ID)] = names[r.Agent]
+			}
+		}
+	})
+	for i, s := range ss {
+		if s.Source == "claude" && s.Name != "" {
+			ss[i].Agent = byName[s.Profile+"\x00"+s.Name]
+		}
+	}
+	return ss
 }
 
 func (d *Daemon) allowApprovalMatch(p hub.Pending, projectKey string) bool {

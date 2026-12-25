@@ -153,3 +153,17 @@ func (cfg EffectiveConfig) Anchor() string {
 	}
 	return ""
 }
+
+// ProfileConfig is the effective configuration a Claude profile names: a
+// config file path, or the config text kept in the vault.
+func ProfileConfig(ctx context.Context, path, text string) (EffectiveConfig, error) {
+	if path != "" {
+		return ConfigValues(ctx, InstalledCLI, path)
+	}
+	staged, err := StageConfig(text)
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(staged)
+	return ConfigValues(ctx, InstalledCLI, staged)
+}

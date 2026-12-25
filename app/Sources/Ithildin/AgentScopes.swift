@@ -15,6 +15,9 @@ let explicitMCPTools: Set<String> = [
     "ithil:issue_agent",
     "ithil:revoke_agent",
     "ithil:agent_approvals",
+    "sessions:start",
+    "sessions:resume",
+    "sessions:stop",
 ]
 
 /// Reports whether this token is an internal masking-only proxy token (not an MCP client).

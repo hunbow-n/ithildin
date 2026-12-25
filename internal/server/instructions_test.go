@@ -304,3 +304,32 @@ func TestAddRemembered(t *testing.T) {
 		t.Error("duplicate added")
 	}
 }
+
+func TestSessionAgentGetsRulesByItsEngine(t *testing.T) {
+	t.Setenv("ITHIL_AGENTS_HOME", t.TempDir())
+	env := setup(t)
+	env.api(t, http.MethodPut, "/api/instructions", map[string]string{"text": "Answer briefly."}, nil)
+	env.api(t, http.MethodPut, "/api/instructions/mcp", map[string]bool{"enabled": true}, nil)
+	env.api(t, http.MethodPost, "/api/instructions/claude", map[string]bool{"enabled": true}, nil)
+	office, _, err := env.d.Store.AddAgent("office", []string{"*"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, tok, err := env.d.Store.AddChild(office.ID, "s-1", []string{"*"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instr := func() string { return env.client(t, tok).InitializeResult().Instructions }
+	if !strings.Contains(instr(), "Answer briefly.") {
+		t.Fatal("a token without a session gets the rules over MCP")
+	}
+	if err := env.d.Store.Update(func(st *vault.State) error {
+		st.Sessions = append(st.Sessions, vault.Session{ID: "1", Owner: office.ID, Agent: session.ID, Engine: "claude"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(instr(), "Answer briefly.") {
+		t.Fatal("a Claude session already has the rules in its files; MCP must not repeat them")
+	}
+}

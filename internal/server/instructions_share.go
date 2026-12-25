@@ -208,15 +208,26 @@ func (d *Daemon) mcpInstructions(a vault.Agent) string {
 	return hint + d.sharedRulesForMCP(a)
 }
 
+// agentEngine is the agent engine a token runs in: the engine of the
+// session Ithildin started under it, else the integration it belongs to.
+func (d *Daemon) agentEngine(a vault.Agent) string {
+	engine := ""
+	d.Store.View(func(st *vault.State) {
+		if i := slices.IndexFunc(st.Sessions, func(r vault.Session) bool { return r.Agent == a.ID }); i >= 0 {
+			engine = st.Sessions[i].Engine
+		}
+	})
+	if engine != "" {
+		return engine
+	}
+	return integrationName(a.Name)
+}
+
 func (d *Daemon) sharedRulesForMCP(a vault.Agent) string {
 	if !d.instructionsMCPOn() {
 		return ""
 	}
-	name := a.Name
-	if strings.HasPrefix(name, "ccp-") {
-		name = "claude"
-	}
-	if d.Store.Snapshot().Settings.Instructions[name] {
+	if d.Store.Snapshot().Settings.Instructions[d.agentEngine(a)] {
 		return ""
 	}
 	text, err := d.sharedInstructions()
