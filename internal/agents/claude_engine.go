@@ -203,36 +203,47 @@ func (c *ClaudeEngine) writeMCP(s vault.Session) (string, error) {
 // when it has one, directly otherwise unless the session is protected.
 // tunlock run refuses when protection is off, so nothing starts directly.
 func (c *ClaudeEngine) launch(ctx context.Context, s vault.Session, args ...string) (string, error) {
+	cmd, done, err := c.command(ctx, s, args...)
+	if err != nil {
+		return "", err
+	}
+	defer done()
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// command is claude with args for the session, run in its folder: through
+// the Tunlock route of its profile, directly for a profile without one, and
+// never directly for a protected session. done removes the configuration
+// staged for the route.
+func (c *ClaudeEngine) command(ctx context.Context, s vault.Session, args ...string) (*exec.Cmd, func(), error) {
 	var p vault.ClaudeProfile
 	if s.Profile != "" {
 		var ok bool
 		if p, ok = c.Profile(s.Profile); !ok {
-			return "", fmt.Errorf("Claude profile %q no longer exists", s.Profile)
+			return nil, nil, fmt.Errorf("Claude profile %q no longer exists", s.Profile)
 		}
 	}
 	direct := s.Profile == "" || p.Direct()
 	if direct && s.Protected {
-		return "", errors.New("the session runs only through a confirmed Tunlock route, and its Claude profile has none")
+		return nil, nil, errors.New("the session runs only through a confirmed Tunlock route, and its Claude profile has none")
 	}
 	envArgs, err := c.envArgs(s.Profile, args)
 	if err != nil {
-		return "", err
+		return nil, nil, err
 	}
-	var cmd *exec.Cmd
-	if direct {
-		cmd = exec.CommandContext(ctx, "/usr/bin/env", envArgs...)
-	} else {
+	cmd, done := exec.CommandContext(ctx, "/usr/bin/env", envArgs...), func() {}
+	if !direct {
 		staged, err := c.route(ctx, p)
 		if err != nil {
-			return "", err
+			return nil, nil, err
 		}
-		defer os.Remove(staged)
 		cmd = exec.CommandContext(ctx, tunlock.InstalledCLI, append([]string{"run", "--", "/usr/bin/env"}, envArgs...)...)
 		cmd.Env = append(tunlock.InstalledEnv(), "TUNLOCK_CONF="+staged)
+		done = func() { os.Remove(staged) }
 	}
 	cmd.Dir = s.Dir
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	return cmd, done, nil
 }
 
 // route stages the installed Tunlock configuration after checking that it
