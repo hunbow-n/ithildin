@@ -1,0 +1,556 @@
+package builtin
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/hunbow-n/ithildin/internal/hub"
+	"github.com/hunbow-n/ithildin/internal/rules"
+	"github.com/hunbow-n/ithildin/internal/vault"
+)
+
+// Engine runs agent sessions of one kind. It gets the record with the
+// session's token and must pass it to the session the way the engine reads
+// it (docs/OFFICE.md → How a session gets its token). Resume continues the
+// session with the parameters it started with: changing them would make a
+// copy under another handle.
+type Engine interface {
+	Start(ctx context.Context, s vault.Session, prompt string) (engineID string, err error)
+	Resume(ctx context.Context, s vault.Session, prompt string) error
+	Stop(ctx context.Context, s vault.Session) error
+	Running(ctx context.Context, s vault.Session) (bool, error)
+}
+
+// ErrUnknownOutcome, wrapped by an engine error, means the process may have
+// started: the record says so and nothing retries it.
+var ErrUnknownOutcome = errors.New("the engine may have started the session")
+
+const (
+	stateStarting = "starting"
+	stateRunning  = "running"
+	stateStopped  = "stopped"
+	stateFailed   = "failed"
+	stateUnknown  = "unknown"
+
+	engineTimeout = 2 * time.Minute
+)
+
+// Sessions starts, resumes and stops agent sessions for agent systems.
+// Every action is decided by internal/rules; a caller reaches only sessions
+// it or its descendants started. docs/OFFICE.md → Sessions.
+type Sessions struct {
+	Hub     *hub.Hub
+	Engines map[string]Engine
+	Limits  rules.Limits
+
+	mu      sync.Mutex
+	busy    map[string]bool // start ops and sessions with an action in flight
+	pending map[string]int  // start and resume requests waiting for approval, per top-level token
+}
+
+func (s *Sessions) Name() string { return "sessions" }
+
+func (s *Sessions) Tools() []*mcp.Tool {
+	strs := func(desc string) *jsonschema.Schema {
+		return &jsonschema.Schema{Type: "array", Items: &jsonschema.Schema{Type: "string"}, Description: desc}
+	}
+	forAgent := str("Optional id of an agent you issued, directly or deeper, to act for: its rights and level are the ceiling")
+	session := str("Session id that start returned")
+	return []*mcp.Tool{
+		{Name: "start",
+			Description: "Start an agent session under a new child token of yours (or of for_agent). Returns the session id and the " +
+				"session's agent id, never its token. Repeating a start with the same op returns the same result instead of a " +
+				"second session. A new session waits for the user's approval in Ithildin; no decision before the timeout denies it.",
+			InputSchema: obj(map[string]*jsonschema.Schema{
+				"op":           str("Your operation id, unique per start: a retry after a lost answer passes the same one"),
+				"engine":       str(`Agent engine: "claude"`),
+				"dir":          str("Absolute working folder inside your projects"),
+				"add_dirs":     strs("Optional extra absolute folders inside your projects"),
+				"mode":         str(`The engine's permission mode, e.g. "default", "acceptEdits", "plan"`),
+				"restricted":   {Type: "boolean", Description: "No tools that run commands or code"},
+				"model":        str("Optional model"),
+				"effort":       str("Optional effort level"),
+				"instructions": str("Optional standing instructions; they apply from the start only"),
+				"prompt":       str("The first task: a session without one cannot be resumed"),
+				"scopes":       strs(`The session token's scopes, each covered by yours: "server" or "server:tool"`),
+				"for_agent":    forAgent,
+			}, "op", "engine", "dir", "mode", "prompt", "scopes")},
+		{Name: "resume",
+			Description: "Resume a stopped session you or your agents started, with the parameters it started with. A running session is returned as is.",
+			InputSchema: obj(map[string]*jsonschema.Schema{
+				"session":   session,
+				"prompt":    str("Optional message to continue with"),
+				"for_agent": forAgent,
+			}, "session")},
+		{Name: "stop",
+			Description: "Stop a session you or your agents started. Its conversation is kept; resume continues it.",
+			InputSchema: obj(map[string]*jsonschema.Schema{
+				"session":   session,
+				"for_agent": forAgent,
+			}, "session")},
+	}
+}
+
+func (s *Sessions) Call(ctx context.Context, agent vault.Agent, tool string, args json.RawMessage) (*mcp.CallToolResult, error) {
+	var out map[string]any
+	var err error
+	switch tool {
+	case "start":
+		out, err = s.start(ctx, agent, args)
+	case "resume", "stop":
+		out, err = s.control(ctx, agent, tool, args)
+	default:
+		return nil, fmt.Errorf("unknown tool %q", tool)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return text(out), nil
+}
+
+type startArgs struct {
+	Op           string   `json:"op"`
+	Engine       string   `json:"engine"`
+	Dir          string   `json:"dir"`
+	AddDirs      []string `json:"add_dirs"`
+	Mode         string   `json:"mode"`
+	Restricted   bool     `json:"restricted"`
+	Model        string   `json:"model"`
+	Effort       string   `json:"effort"`
+	Instructions string   `json:"instructions"`
+	Prompt       string   `json:"prompt"`
+	Scopes       []string `json:"scopes"`
+	ForAgent     string   `json:"for_agent"`
+}
+
+func (s *Sessions) start(ctx context.Context, caller vault.Agent, args json.RawMessage) (map[string]any, error) {
+	var in startArgs
+	if err := json.Unmarshal(args, &in); err != nil {
+		return nil, err
+	}
+	switch {
+	case in.Op == "" || len(in.Op) > 128:
+		return nil, errors.New("op must be 1 to 128 characters")
+	case in.Prompt == "":
+		return nil, errors.New("prompt is required: a session that never got one cannot be resumed")
+	case in.Mode == "":
+		return nil, errors.New("mode is required")
+	}
+	eng := s.Engines[in.Engine]
+	if eng == nil {
+		return nil, fmt.Errorf("unknown engine %q", in.Engine)
+	}
+	init, err := s.initiator(caller, in.ForAgent)
+	if err != nil {
+		return nil, err
+	}
+	// The rules check resolved folders and the session must run in them, so a
+	// symlink swapped after the decision cannot move it.
+	var dirErr error
+	resolve := func(d string) string {
+		r, err := filepath.EvalSymlinks(d)
+		if err != nil || !filepath.IsAbs(d) {
+			dirErr = fmt.Errorf("folder %q must be an existing absolute path", d)
+		}
+		return r
+	}
+	in.Dir = resolve(in.Dir)
+	for i := range in.AddDirs {
+		in.AddDirs[i] = resolve(in.AddDirs[i])
+	}
+	if dirErr != nil {
+		return nil, dirErr
+	}
+	if in.Scopes, err = vault.NormalizeScopes(in.Scopes); err != nil {
+		return nil, err
+	}
+	forAgent := in.ForAgent
+	in.ForAgent = "" // acting for an agent or as it is the same start
+	h := sha256.Sum256(must(json.Marshal(in)))
+	opHash := hex.EncodeToString(h[:])
+
+	key := init.ID + "\x00" + in.Op
+	if !s.claim(key) {
+		return nil, fmt.Errorf("a start with op %q is in progress", in.Op)
+	}
+	defer s.release(key)
+	if prev, ok := s.find(func(r vault.Session) bool { return r.Owner == init.ID && r.Op == in.Op }); ok {
+		if prev.OpHash != opHash {
+			return nil, fmt.Errorf("op %q was used for another start", in.Op)
+		}
+		return s.view(prev), nil
+	}
+
+	spec := rules.Spec{Engine: in.Engine, Mode: in.Mode, Restricted: in.Restricted, Dir: in.Dir, AddDirs: in.AddDirs, Scopes: in.Scopes}
+	preview := map[string]any{"engine": in.Engine, "mode": in.Mode, "restricted": in.Restricted, "dir": in.Dir,
+		"add_dirs": in.AddDirs, "scopes": in.Scopes, "model": in.Model, "effort": in.Effort,
+		"instructions": in.Instructions, "prompt": in.Prompt}
+	release, err := s.decide(ctx, caller, init, forAgent != "", "start", rules.Request{Action: rules.Start, Spec: spec}, preview)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	now := time.Now().UTC()
+	rec := vault.Session{ID: randomID(), Op: in.Op, OpHash: opHash, Owner: init.ID, Tree: s.ancestors(init.ID), Engine: in.Engine,
+		Mode: in.Mode, Restricted: in.Restricted, Dir: in.Dir, AddDirs: in.AddDirs, Model: in.Model, Effort: in.Effort,
+		Instructions: in.Instructions, State: stateStarting, Created: now, Updated: now}
+	err = s.Hub.Store.Update(func(st *vault.State) error {
+		a, tok, err := st.AddChild(init.ID, "s-"+rec.ID, in.Scopes, nil, nil, 0)
+		if err != nil {
+			return err
+		}
+		rec.Agent, rec.Token = a.ID, tok
+		st.Sessions = append(st.Sessions, rec)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	ectx, cancel := engineContext(ctx)
+	defer cancel()
+	engineID, startErr := eng.Start(ectx, rec, in.Prompt)
+	rec, err = s.update(rec.ID, func(r *vault.Session) {
+		switch {
+		case startErr == nil:
+			r.State, r.EngineID = stateRunning, engineID
+		case errors.Is(startErr, ErrUnknownOutcome):
+			r.State, r.Error = stateUnknown, startErr.Error()
+		default:
+			r.State, r.Error, r.Token = stateFailed, startErr.Error(), ""
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	if rec.State == stateFailed {
+		_ = s.Hub.RevokeAgent(rec.Agent, "") // nothing runs under it
+	}
+	return s.view(rec), nil
+}
+
+func (s *Sessions) control(ctx context.Context, caller vault.Agent, tool string, args json.RawMessage) (map[string]any, error) {
+	var in struct {
+		Session  string `json:"session"`
+		Prompt   string `json:"prompt"`
+		ForAgent string `json:"for_agent"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil {
+		return nil, err
+	}
+	init, err := s.initiator(caller, in.ForAgent)
+	if err != nil {
+		return nil, err
+	}
+	// Someone else's session and a missing one answer alike.
+	rec, ok := s.find(func(r vault.Session) bool { return r.ID == in.Session })
+	if !ok || rec.Owner != init.ID && !slices.Contains(rec.Tree, init.ID) {
+		return nil, fmt.Errorf("no session %q among yours", in.Session)
+	}
+	if !s.claim(rec.ID) {
+		return nil, fmt.Errorf("another action on session %q is in progress", rec.ID)
+	}
+	defer s.release(rec.ID)
+	if rec, ok = s.find(func(r vault.Session) bool { return r.ID == in.Session }); !ok {
+		return nil, fmt.Errorf("no session %q among yours", in.Session)
+	}
+	if rec.EngineID == "" {
+		return nil, fmt.Errorf("session %q is %s and has nothing to %s: %s", rec.ID, rec.State, tool, rec.Error)
+	}
+	eng := s.Engines[rec.Engine]
+	if eng == nil {
+		return nil, fmt.Errorf("engine %q is not available", rec.Engine)
+	}
+	ectx, cancel := engineContext(ctx)
+	defer cancel()
+
+	if tool == "stop" {
+		if rec.State == stateStopped {
+			return s.view(rec), nil
+		}
+		release, err := s.decide(ctx, caller, init, in.ForAgent != "", tool, rules.Request{Action: rules.Stop}, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		// A session that ended on its own may be unknown to the engine's stop.
+		if running, err := eng.Running(ectx, rec); err != nil {
+			return nil, err
+		} else if running {
+			if err := eng.Stop(ectx, rec); err != nil {
+				return nil, err
+			}
+		}
+		rec, err = s.update(rec.ID, func(r *vault.Session) { r.State, r.Error = stateStopped, "" })
+		if err != nil {
+			return nil, err
+		}
+		return s.view(rec), nil
+	}
+
+	// Resuming a running session would start a copy under another handle.
+	if running, err := eng.Running(ectx, rec); err != nil {
+		return nil, err
+	} else if running {
+		if rec.State != stateRunning {
+			rec, err = s.update(rec.ID, func(r *vault.Session) { r.State, r.Error = stateRunning, "" })
+		}
+		return s.view(rec), err
+	}
+	a, ok := s.Hub.Store.ActiveAgent(rec.Agent)
+	if !ok {
+		return nil, fmt.Errorf("the token of session %q was revoked or expired", rec.ID)
+	}
+	spec := recSpec(rec, a.Scopes)
+	preview := map[string]any{"session": rec.ID, "engine": rec.Engine, "mode": rec.Mode, "dir": rec.Dir, "prompt": in.Prompt}
+	release, err := s.decide(ctx, caller, init, in.ForAgent != "", tool, rules.Request{Action: rules.Resume, Spec: spec, Prev: &spec}, preview)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if err := eng.Resume(ectx, rec, in.Prompt); err != nil {
+		if errors.Is(err, ErrUnknownOutcome) {
+			_, _ = s.update(rec.ID, func(r *vault.Session) { r.State, r.Error = stateUnknown, err.Error() })
+		}
+		return nil, err
+	}
+	rec, err = s.update(rec.ID, func(r *vault.Session) { r.State, r.Error = stateRunning, "" })
+	if err != nil {
+		return nil, err
+	}
+	return s.view(rec), nil
+}
+
+// decide fills in what the rules need about the initiator and asks the user
+// when they say so. The approval shows the caller; the preview names the
+// agent it acts for. A start or resume that passes holds its place in the
+// limits until release, so parallel requests cannot pass them together.
+func (s *Sessions) decide(ctx context.Context, caller, init vault.Agent, forAgent bool, tool string, r rules.Request, preview map[string]any) (release func(), err error) {
+	root := treeRoot(init.ID, s.ancestors(init.ID))
+	r.ForAgent = forAgent
+	r.Roots = init.ProjectScope().Keys()
+	r.Limits = s.Limits
+	r.Ceiling = s.ceiling(init.ID)
+	s.mu.Lock()
+	r.Usage = s.usage(root)
+	d := rules.Decide(r)
+	held := d.Effect != rules.Deny && (r.Action == rules.Start || r.Action == rules.Resume)
+	if held {
+		s.pending[root]++
+	}
+	s.mu.Unlock()
+	release = func() {
+		if held {
+			s.mu.Lock()
+			s.pending[root]--
+			s.mu.Unlock()
+		}
+	}
+	switch d.Effect {
+	case rules.Allow:
+		return release, nil
+	case rules.Deny:
+		return nil, fmt.Errorf("%s denied by rule %s", tool, d.Rule)
+	}
+	if preview == nil {
+		preview = map[string]any{}
+	}
+	preview["rule"], preview["level"] = d.Rule, d.Level
+	if forAgent {
+		preview["for_agent"] = init.Name
+	}
+	err = s.Hub.Approve(ctx, caller, s.Name(), tool, must(json.Marshal(preview)))
+	if _, ok := s.Hub.Store.ActiveAgent(init.ID); err == nil && !ok {
+		err = hub.ErrRevoked // the initiator was revoked while the user decided
+	}
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+// initiator is the caller, or the descendant it acts for, with its effective
+// project scope.
+func (s *Sessions) initiator(caller vault.Agent, forAgent string) (vault.Agent, error) {
+	init, err := rules.Initiator(s.Hub.Store, caller, forAgent)
+	if err != nil {
+		return vault.Agent{}, err
+	}
+	a, ok := s.Hub.Store.ActiveAgent(init.ID)
+	if !ok {
+		return vault.Agent{}, hub.ErrRevoked
+	}
+	return a, nil
+}
+
+// ceiling is the level of the initiator's own session; a token without one
+// may reach 4, which the rules ask about.
+func (s *Sessions) ceiling(agentID string) int {
+	rec, ok := s.find(func(r vault.Session) bool { return r.Agent == agentID && r.State != stateFailed })
+	if !ok {
+		return 4
+	}
+	a, _ := s.Hub.Store.ActiveAgent(agentID)
+	return rules.Level(recSpec(rec, a.Scopes))
+}
+
+// ancestors lists agentID's ancestors, parent first, top-level token last.
+func (s *Sessions) ancestors(agentID string) []string {
+	var out []string
+	s.Hub.Store.View(func(st *vault.State) {
+		id := agentID
+		for range st.Agents { // bounds the walk
+			i := slices.IndexFunc(st.Agents, func(a vault.Agent) bool { return a.ID == id })
+			if i < 0 || st.Agents[i].Parent == "" {
+				return
+			}
+			id = st.Agents[i].Parent
+			out = append(out, id)
+		}
+	})
+	return out
+}
+
+// treeRoot is the top-level token of a tree: limits count the whole tree.
+func treeRoot(owner string, tree []string) string {
+	if len(tree) == 0 {
+		return owner
+	}
+	return tree[len(tree)-1]
+}
+
+// usage counts the sessions of the tree under root; the caller holds s.mu.
+// A session whose start outcome is unknown counts as running.
+// shortcut: a session that ended on its own counts as running until a resume
+// or stop looks at it; reconcile with the engine if limits start to bite.
+func (s *Sessions) usage(root string) rules.Usage {
+	var u rules.Usage
+	hourAgo := time.Now().Add(-time.Hour)
+	s.Hub.Store.View(func(st *vault.State) {
+		for _, r := range st.Sessions {
+			if treeRoot(r.Owner, r.Tree) != root {
+				continue
+			}
+			if r.Created.After(hourAgo) {
+				u.StartedLastHour++
+			}
+			if r.State == stateStarting || r.State == stateRunning || r.State == stateUnknown {
+				u.Running++
+			}
+		}
+	})
+	u.Pending = s.pending[root]
+	return u
+}
+
+// Recover runs at daemon start: a start the daemon did not see finish may
+// have launched the session, so it becomes unknown and nothing retries it.
+func (s *Sessions) Recover() error {
+	return s.Hub.Store.Update(func(st *vault.State) error {
+		for i := range st.Sessions {
+			if st.Sessions[i].State == stateStarting {
+				st.Sessions[i].State = stateUnknown
+				st.Sessions[i].Error = "Ithildin stopped while the session was starting; whether it runs is unknown"
+				st.Sessions[i].Updated = time.Now().UTC()
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Sessions) view(r vault.Session) map[string]any {
+	out := map[string]any{"session": r.ID, "agent": r.Agent, "engine": r.Engine, "state": r.State,
+		"dir": r.Dir, "mode": r.Mode, "created": r.Created}
+	if a, ok := s.Hub.Store.ActiveAgent(r.Agent); ok {
+		out["agent_name"] = a.Name
+	}
+	if r.EngineID != "" {
+		out["engine_id"] = r.EngineID
+	}
+	if r.Error != "" {
+		out["error"] = r.Error
+	}
+	return out
+}
+
+func (s *Sessions) find(match func(vault.Session) bool) (vault.Session, bool) {
+	var out vault.Session
+	ok := false
+	s.Hub.Store.View(func(st *vault.State) {
+		if i := slices.IndexFunc(st.Sessions, match); i >= 0 {
+			out, ok = st.Sessions[i], true
+		}
+	})
+	return out, ok
+}
+
+func (s *Sessions) update(id string, fn func(*vault.Session)) (vault.Session, error) {
+	var out vault.Session
+	err := s.Hub.Store.Update(func(st *vault.State) error {
+		i := slices.IndexFunc(st.Sessions, func(r vault.Session) bool { return r.ID == id })
+		if i < 0 {
+			return fmt.Errorf("no session %q", id)
+		}
+		fn(&st.Sessions[i])
+		st.Sessions[i].Updated = time.Now().UTC()
+		out = st.Sessions[i]
+		return nil
+	})
+	return out, err
+}
+
+func (s *Sessions) claim(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.busy == nil {
+		s.busy, s.pending = map[string]bool{}, map[string]int{}
+	}
+	if s.busy[key] {
+		return false
+	}
+	s.busy[key] = true
+	return true
+}
+
+func (s *Sessions) release(key string) {
+	s.mu.Lock()
+	delete(s.busy, key)
+	s.mu.Unlock()
+}
+
+func recSpec(r vault.Session, scopes []string) rules.Spec {
+	return rules.Spec{Engine: r.Engine, Mode: r.Mode, Restricted: r.Restricted, Dir: r.Dir, AddDirs: r.AddDirs, Scopes: scopes}
+}
+
+// engineContext outlives the caller's request: a caller that drops the
+// connection mid-start must not leave a half-launched session behind.
+func engineContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), engineTimeout)
+}
+
+func randomID() string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func must(b []byte, err error) []byte {
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
