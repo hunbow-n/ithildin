@@ -176,8 +176,51 @@ side. Its tools are explicit scopes, which `*` does not reach. Rules:
   breaks a running turn, which the caller sees as failed. Claude `--bg`
   sessions survive it.
 
-Input sent to a session is typed as the user. Ithildin does not know who the
-text comes from, so the system decides what may use that channel (below).
+`sessions__send` types text into a running session as the user:
+
+- It reaches the same sessions as `stop`. The session's own agent is not
+  among them, so a session cannot type into itself.
+- It types only into a session that waits for its next task. A session
+  that works, waits for an answer or a permission, or has a call waiting
+  in the Ithildin approval queue gets nothing, and the caller gets a
+  refusal and keeps the text. The state comes from the approval queue and
+  the engine's own status, never from the screen. Answering a question or
+  a permission is not input (Engine permission prompts, #97).
+- Claude Code 2.1.352 has no other way into a running `--bg` session, so
+  Ithildin opens `claude attach` on a pseudo-terminal. It checks Claude's
+  status (`~/.claude/sessions/<pid>.json`) before attaching and again right
+  before typing, pastes the text as a bracketed paste and presses Enter.
+  The new user message in the transcript confirms delivery; a long paste
+  is recorded wrapped in `<pasted_content id="…">`, which the check
+  unwraps. Refused before typing, all verified on 2.1.352:
+  - control characters other than newlines and tabs: they could end the
+    paste and turn the rest into keys;
+  - a text that starts with `!`: Claude runs it in the shell with no
+    permission prompt;
+  - a text that starts with `/`: Claude runs it as its own command
+    (verified with `/rename`);
+  - a word that starts with `@`: Claude attaches that file without asking,
+    outside the session's folders too. An address such as
+    `owner@example.com` passes; a file is named in words, and the session
+    reads it with its tools and their checks.
+
+  A `#` at the start is an ordinary message. With a permission prompt
+  open, the paste, a bare Enter and a pasted `1` were queued, not taken as
+  the answer. That is the behavior of one version, so idle-only delivery
+  is what keeps it safe.
+- A protected session is typed into through the same Tunlock route check
+  as a start (#151). That checks the route at the moment of input, not
+  that the running Claude process stays inside it.
+- The caller's key makes a send idempotent: a repeat returns the recorded
+  outcome and types nothing; the same key with other text is refused. A
+  refusal leaves the key free. If the outcome is unknown (no confirmation,
+  or Ithildin stopped while typing), the next send into that session waits
+  for the owner's approval, whatever its key. Only a hash of the text is
+  kept. Each outcome goes to the log with the agent.
+
+Ithildin does not know who wrote the text it types. An agent system uses
+this channel only for the owner's tasks; a message from one agent to
+another goes back as the result of that agent's tool, not as typed input.
 
 ## Rules
 
@@ -227,6 +270,7 @@ Default table:
 | Read sessions | allow | allow |
 | Issue a child token | allow (narrowed) | allow (narrowed) |
 | Send input, stop | allow | allow |
+| Send input after an unknown outcome | ask | ask |
 | Resume with the same or narrower parameters | allow | allow |
 | New session, level ≤ 3, folder inside roots | ask | ask |
 | Widen mode, folder, engine, level or scopes on resume | ask | deny |
