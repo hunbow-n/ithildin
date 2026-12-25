@@ -129,9 +129,9 @@ The token never goes into argv, logs or chat. Per engine:
 
 | Engine | How | Status |
 | --- | --- | --- |
-| Claude Code | `--mcp-config` with a server named `ithildin` and header `Authorization: Bearer ${ITHIL_AGENT_TOKEN}`, the variable in the child's environment. The dynamic server replaces the user's `ithildin`, other user servers stay | Verified on 2.1.323 for `-p` and `--bg`. `--bg --resume` without the flag falls back to the shared `claude` token, so every resume passes it again. Claude sends no session id to MCP servers (verified), so the session is bound to the token when it is started |
+| Claude Code | `--mcp-config` file (mode 0600, kept by Ithildin at a stable path per session) with a server named `ithildin` and the token written into its `Authorization` header. The dynamic server replaces the user's `ithildin`, other user servers stay | `-p` also takes `${ITHIL_AGENT_TOKEN}` from the child's environment. `--bg` does not (verified on 2.1.352): sessions are claimed from spare processes of Claude's daemon, which carry the environment of whoever started the daemon. A background session saves its flags; `--resume` without flags rereads the file at the saved path, `--resume` with flags starts a copy. Claude sends no session id to MCP servers (verified), so the session is bound to the token when it is started |
 | Qwen, OpenCode, DeepSeek Harness (ACP) | `mcpServers` with type `http` and headers in `session/new` and `session/load`/`resume`, over the stdio pipe | All three report `mcpCapabilities.http`. Whether the agent's own `ithildin` entry also loads is checked per engine in #76 |
-| Codex | `-c mcp_servers.ithildin.url=…` and `bearer_token_env_var` | To verify in #76. MCP calls come from the Codex process, so they work under `workspace-write` with network off (verified on 0.175) |
+| Codex | `-c mcp_servers.ithildin.url=…` and `bearer_token_env_var` | `bearer_token_env_var=ITHIL_AGENT_TOKEN` with `http_headers={}` delivers only the run's own token (verified by the office on 0.175). MCP calls come from the Codex process, so they work under `workspace-write` with network off (verified on 0.175) |
 | Kimi | Sandbox profile must allow `localhost:<port>`; config inside the sandbox home | Today the profile allows only ports 80 and 443, so Kimi cannot reach Ithildin. Its data goes to Moonshot: its token gets the system's tools only, never `chats` |
 
 Until Ithildin starts sessions (#76), a system that starts them itself issues
@@ -158,6 +158,12 @@ side. Its tools are explicit scopes, which `*` does not reach. Rules:
   events show the agent.
 - Claude Code starts through the Claude profile and Tunlock wrapper when they
   are set, directly otherwise (`ClaudeProfile.Direct()`).
+- A Claude background session is tracked by the short id `--bg` prints: it
+  survives `/clear` and a resume without flags, while the transcript id
+  changes (`claude agents --json` reports both). A start needs a prompt and a
+  trusted folder; Ithildin refuses otherwise and does not trust the folder
+  itself. A resume never passes flags, so changed parameters mean a copy
+  with a new id, asked for explicitly.
 - ACP and Codex turns are children of the daemon over stdio: a daemon restart
   breaks a running turn, which the caller sees as failed. Claude `--bg`
   sessions survive it.
