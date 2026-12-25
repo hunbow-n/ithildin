@@ -178,6 +178,10 @@ type State struct {
 	Sessions []Session `json:"sessions,omitempty"`
 }
 
+// ErrUnknownOutcome, wrapped by an engine error, means the process may have
+// started: the session record says so and nothing retries it.
+var ErrUnknownOutcome = errors.New("the engine may have started the session")
+
 // Session is an agent session Ithildin started for an agent system. It keeps
 // the session's own child token so every resume can pass it again; the
 // caller never gets it. docs/OFFICE.md → Sessions.
@@ -193,6 +197,10 @@ type Session struct {
 	Token    string   `json:"token,omitempty"`
 	Engine   string   `json:"engine"`
 	EngineID string   `json:"engine_id,omitempty"` // the engine's handle, stable across /clear (Claude: the --bg short id)
+	Profile  string   `json:"profile,omitempty"`   // Claude profile it runs under; empty for ~/.claude
+	// Protected sessions run only through a confirmed Tunlock route, never
+	// directly, on start and on every resume (#151).
+	Protected bool `json:"protected,omitempty"`
 
 	Mode         string   `json:"mode"`
 	Restricted   bool     `json:"restricted,omitempty"`

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hunbow-n/ithildin/internal/agents"
 	"github.com/hunbow-n/ithildin/internal/tunlock"
 	"github.com/hunbow-n/ithildin/internal/vault"
 )
@@ -310,17 +311,14 @@ func finishClaudeSwitch(c *client, lock *os.File, profile vault.ClaudeProfile, d
 
 func claudeEnvironment(dir, bin string, args []string) []string {
 	// A provider or credential from the parent shell would override the CLI login.
-	env := []string{
-		"-u", "ANTHROPIC_API_KEY", "-u", "ANTHROPIC_AUTH_TOKEN",
-		"-u", "CLAUDE_CODE_OAUTH_TOKEN", "-u", "CLAUDE_CODE_OAUTH_TOKEN_FILE",
-		"-u", "CLAUDE_CODE_USE_BEDROCK", "-u", "CLAUDE_CODE_USE_VERTEX",
-		"-u", "CLAUDE_CODE_USE_FOUNDRY",
-		// The snapshot `tunlock run` checked is removed once Claude starts.
-		// Left set, it breaks every Tunlock call from Claude's sessions and
-		// from any app, such as Terminal, first started from one.
-		"-u", "TUNLOCK_CONF",
-		"BROWSER=/usr/bin/false", "CLAUDE_CONFIG_DIR=" + dir, bin,
+	var env []string
+	for _, v := range agents.ClaudeCredentialVars {
+		env = append(env, "-u", v)
 	}
+	// The snapshot `tunlock run` checked is removed once Claude starts.
+	// Left set, it breaks every Tunlock call from Claude's sessions and
+	// from any app, such as Terminal, first started from one.
+	env = append(env, "-u", "TUNLOCK_CONF", "BROWSER=/usr/bin/false", "CLAUDE_CONFIG_DIR="+dir, bin)
 	return append(env, args...)
 }
 

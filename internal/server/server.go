@@ -25,11 +25,13 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/hunbow-n/ithildin/internal/agents"
 	"github.com/hunbow-n/ithildin/internal/builtin"
 	"github.com/hunbow-n/ithildin/internal/chats"
 	"github.com/hunbow-n/ithildin/internal/hub"
 	"github.com/hunbow-n/ithildin/internal/mask"
 	"github.com/hunbow-n/ithildin/internal/proxy"
+	"github.com/hunbow-n/ithildin/internal/rules"
 	"github.com/hunbow-n/ithildin/internal/tunlock"
 	"github.com/hunbow-n/ithildin/internal/vault"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -168,6 +170,23 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 	}}
 	tg.Control = d.Control
 	d.Hub.AddBuiltin(tg)
+	sessions := &builtin.Sessions{Hub: d.Hub, Limits: rules.DefaultLimits, Engines: map[string]builtin.Engine{
+		"claude": &agents.ClaudeEngine{Env: d.agentEnv(), Dir: dir, MCPURL: d.mcpURL,
+			Active: func() string {
+				if name, ok := d.activeClaudeProfile(); ok {
+					return name
+				}
+				return ""
+			},
+			Profile: func(name string) (vault.ClaudeProfile, bool) {
+				p, ok := d.Store.Snapshot().ClaudeProfiles[name]
+				return p, ok
+			}},
+	}}
+	if err := sessions.Recover(); err != nil {
+		return nil, fmt.Errorf("agent sessions: %w", err)
+	}
+	d.Hub.AddBuiltin(sessions)
 	if os.Getenv("ITHIL_CHATS") != "0" {
 		cs, err := chats.Open(filepath.Join(dir, "chats.ith"), store.DeriveKey("chats"))
 		if err != nil {

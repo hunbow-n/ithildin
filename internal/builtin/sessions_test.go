@@ -26,7 +26,7 @@ type fakeEngine struct {
 	gate     chan struct{} // when set, Start waits for it
 }
 
-func (e *fakeEngine) Start(_ context.Context, s vault.Session, _ string) (string, error) {
+func (e *fakeEngine) Start(_ context.Context, s *vault.Session, _ string) error {
 	if e.gate != nil {
 		<-e.gate
 	}
@@ -34,11 +34,12 @@ func (e *fakeEngine) Start(_ context.Context, s vault.Session, _ string) (string
 	defer e.mu.Unlock()
 	e.starts++
 	if e.startErr != nil {
-		return "", e.startErr
+		return e.startErr
 	}
 	e.tokens = append(e.tokens, s.Token)
 	e.running[s.ID] = true
-	return "eng-" + s.ID, nil
+	s.EngineID = "eng-" + s.ID
+	return nil
 }
 
 func (e *fakeEngine) Resume(_ context.Context, s vault.Session, _ string) error {
@@ -168,6 +169,9 @@ func TestSessionsLifecycleKeepsTokenAcrossRestart(t *testing.T) {
 	if _, err = e.call(e.owner, "resume", map[string]any{"session": id}); err != nil || len(e.eng.tokens) != 2 {
 		t.Fatalf("resume of a running session called the engine: %v", err)
 	}
+	if _, err = e.call(e.owner, "resume", map[string]any{"session": id, "prompt": "more"}); err == nil {
+		t.Fatal("a prompt to a running session was dropped without an error")
+	}
 }
 
 func TestSessionsStartRepeatsByOp(t *testing.T) {
@@ -209,7 +213,7 @@ func TestSessionsParallelStartWithOneOpConflicts(t *testing.T) {
 func TestSessionsUnknownOutcomeIsNotRetried(t *testing.T) {
 	e := newSessionsEnv(t)
 	e.approveAll(t)
-	e.eng.startErr = errors.Join(ErrUnknownOutcome, errors.New("no answer"))
+	e.eng.startErr = errors.Join(vault.ErrUnknownOutcome, errors.New("no answer"))
 	out, err := e.call(e.owner, "start", e.startArgs("op1"))
 	if err != nil || out["state"] != "unknown" {
 		t.Fatalf("start = %v, %v", out, err)

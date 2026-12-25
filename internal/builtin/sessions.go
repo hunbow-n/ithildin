@@ -23,19 +23,16 @@ import (
 
 // Engine runs agent sessions of one kind. It gets the record with the
 // session's token and must pass it to the session the way the engine reads
-// it (docs/OFFICE.md → How a session gets its token). Resume continues the
+// it (docs/OFFICE.md → How a session gets its token). Start sets the
+// engine's fields of the record (EngineID, Profile). Resume continues the
 // session with the parameters it started with: changing them would make a
 // copy under another handle.
 type Engine interface {
-	Start(ctx context.Context, s vault.Session, prompt string) (engineID string, err error)
+	Start(ctx context.Context, s *vault.Session, prompt string) error
 	Resume(ctx context.Context, s vault.Session, prompt string) error
 	Stop(ctx context.Context, s vault.Session) error
 	Running(ctx context.Context, s vault.Session) (bool, error)
 }
-
-// ErrUnknownOutcome, wrapped by an engine error, means the process may have
-// started: the record says so and nothing retries it.
-var ErrUnknownOutcome = errors.New("the engine may have started the session")
 
 const (
 	stateStarting = "starting"
@@ -80,6 +77,7 @@ func (s *Sessions) Tools() []*mcp.Tool {
 				"add_dirs":     strs("Optional extra absolute folders inside your projects"),
 				"mode":         str(`The engine's permission mode, e.g. "default", "acceptEdits", "plan"`),
 				"restricted":   {Type: "boolean", Description: "No tools that run commands or code"},
+				"protected":    {Type: "boolean", Description: "Run only through a confirmed Tunlock route, never directly, now and on every resume"},
 				"model":        str("Optional model"),
 				"effort":       str("Optional effort level"),
 				"instructions": str("Optional standing instructions; they apply from the start only"),
@@ -88,7 +86,7 @@ func (s *Sessions) Tools() []*mcp.Tool {
 				"for_agent":    forAgent,
 			}, "op", "engine", "dir", "mode", "prompt", "scopes")},
 		{Name: "resume",
-			Description: "Resume a stopped session you or your agents started, with the parameters it started with. A running session is returned as is.",
+			Description: "Resume a stopped session you or your agents started, with the parameters it started with. A running session is returned as is; a prompt to it is refused, not delivered.",
 			InputSchema: obj(map[string]*jsonschema.Schema{
 				"session":   session,
 				"prompt":    str("Optional message to continue with"),
@@ -127,6 +125,7 @@ type startArgs struct {
 	AddDirs      []string `json:"add_dirs"`
 	Mode         string   `json:"mode"`
 	Restricted   bool     `json:"restricted"`
+	Protected    bool     `json:"protected"`
 	Model        string   `json:"model"`
 	Effort       string   `json:"effort"`
 	Instructions string   `json:"instructions"`
@@ -194,7 +193,7 @@ func (s *Sessions) start(ctx context.Context, caller vault.Agent, args json.RawM
 	}
 
 	spec := rules.Spec{Engine: in.Engine, Mode: in.Mode, Restricted: in.Restricted, Dir: in.Dir, AddDirs: in.AddDirs, Scopes: in.Scopes}
-	preview := map[string]any{"engine": in.Engine, "mode": in.Mode, "restricted": in.Restricted, "dir": in.Dir,
+	preview := map[string]any{"engine": in.Engine, "mode": in.Mode, "restricted": in.Restricted, "protected": in.Protected, "dir": in.Dir,
 		"add_dirs": in.AddDirs, "scopes": in.Scopes, "model": in.Model, "effort": in.Effort,
 		"instructions": in.Instructions, "prompt": in.Prompt}
 	release, err := s.decide(ctx, caller, init, forAgent != "", "start", rules.Request{Action: rules.Start, Spec: spec}, preview)
@@ -205,7 +204,7 @@ func (s *Sessions) start(ctx context.Context, caller vault.Agent, args json.RawM
 
 	now := time.Now().UTC()
 	rec := vault.Session{ID: randomID(), Op: in.Op, OpHash: opHash, Owner: init.ID, Tree: s.ancestors(init.ID), Engine: in.Engine,
-		Mode: in.Mode, Restricted: in.Restricted, Dir: in.Dir, AddDirs: in.AddDirs, Model: in.Model, Effort: in.Effort,
+		Mode: in.Mode, Restricted: in.Restricted, Protected: in.Protected, Dir: in.Dir, AddDirs: in.AddDirs, Model: in.Model, Effort: in.Effort,
 		Instructions: in.Instructions, State: stateStarting, Created: now, Updated: now}
 	err = s.Hub.Store.Update(func(st *vault.State) error {
 		a, tok, err := st.AddChild(init.ID, "s-"+rec.ID, in.Scopes, nil, nil, 0)
@@ -222,12 +221,14 @@ func (s *Sessions) start(ctx context.Context, caller vault.Agent, args json.RawM
 
 	ectx, cancel := engineContext(ctx)
 	defer cancel()
-	engineID, startErr := eng.Start(ectx, rec, in.Prompt)
+	started := rec
+	startErr := eng.Start(ectx, &started, in.Prompt)
 	rec, err = s.update(rec.ID, func(r *vault.Session) {
+		r.EngineID, r.Profile = started.EngineID, started.Profile
 		switch {
 		case startErr == nil:
-			r.State, r.EngineID = stateRunning, engineID
-		case errors.Is(startErr, ErrUnknownOutcome):
+			r.State = stateRunning
+		case errors.Is(startErr, vault.ErrUnknownOutcome):
 			r.State, r.Error = stateUnknown, startErr.Error()
 		default:
 			r.State, r.Error, r.Token = stateFailed, startErr.Error(), ""
@@ -305,6 +306,9 @@ func (s *Sessions) control(ctx context.Context, caller vault.Agent, tool string,
 	if running, err := eng.Running(ectx, rec); err != nil {
 		return nil, err
 	} else if running {
+		if in.Prompt != "" {
+			return nil, fmt.Errorf("session %q is running: resume does not deliver a prompt to a running session", rec.ID)
+		}
 		if rec.State != stateRunning {
 			rec, err = s.update(rec.ID, func(r *vault.Session) { r.State, r.Error = stateRunning, "" })
 		}
@@ -322,7 +326,7 @@ func (s *Sessions) control(ctx context.Context, caller vault.Agent, tool string,
 	}
 	defer release()
 	if err := eng.Resume(ectx, rec, in.Prompt); err != nil {
-		if errors.Is(err, ErrUnknownOutcome) {
+		if errors.Is(err, vault.ErrUnknownOutcome) {
 			_, _ = s.update(rec.ID, func(r *vault.Session) { r.State, r.Error = stateUnknown, err.Error() })
 		}
 		return nil, err
