@@ -107,6 +107,9 @@ type Request struct {
 	Roots  []string
 	Usage  Usage
 	Limits Limits
+	// Unknown: the outcome of the last input to the session is unknown, so
+	// another one may start a second turn.
+	Unknown bool
 }
 
 type Decision struct {
@@ -144,6 +147,7 @@ var table = []rule{
 	{"start", Ask, func(r Request, _ int) bool { return r.Action == Start }},
 	{"level-4", Ask, func(r Request, level int) bool { return session(r) && level == 4 }},
 	{"widen", Ask, func(r Request, _ int) bool { return r.Action == Resume && widens(*r.Prev, r.Spec) }},
+	{"input-after-unknown", Ask, func(r Request, _ int) bool { return r.Action == Input && r.Unknown }},
 
 	{"resume-same", Allow, func(r Request, _ int) bool { return r.Action == Resume }},
 	{"read", Allow, func(r Request, _ int) bool { return r.Action == Read }},

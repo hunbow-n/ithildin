@@ -927,7 +927,7 @@ func (s *Store) Authenticate(token string) (Agent, error) {
 // server's name: they are for agent system backends. Two return tokens,
 // which an agent session must not get; the sessions tools start processes.
 var explicitTools = map[string]bool{"ithil:issue_agent": true, "ithil:revoke_agent": true, "ithil:agent_approvals": true,
-	"sessions:start": true, "sessions:resume": true, "sessions:stop": true}
+	"sessions:start": true, "sessions:resume": true, "sessions:stop": true, "sessions:send": true}
 
 func scopesDeny(scopes []string, server, tool string) bool {
 	srv := "-" + server

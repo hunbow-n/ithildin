@@ -287,7 +287,7 @@ func (l *Live) claude(profile, configDir string, seen map[string]bool) []Session
 		default:
 			s.State = "paused"
 		}
-		if path := claudeTranscript(configDir, r.SessionID); path != "" {
+		if path := ClaudeTranscript(configDir, r.SessionID); path != "" {
 			seen[path] = true
 			s.Transcript = path
 			if t, ok := l.tail(path, tailLines, claudeTail); ok {
@@ -353,7 +353,22 @@ func (l *Live) claudeWaiting(s *Session, reason string, seen map[string]bool) {
 	}
 }
 
-func claudeTranscript(configDir, id string) string {
+// ClaudeState reads the status a running Claude Code process writes for
+// itself: idle, busy or waiting, and with waiting the reason Claude gives.
+func ClaudeState(configDir string, pid int) (status, waitingFor string, err error) {
+	b, err := os.ReadFile(filepath.Join(configDir, "sessions", strconv.Itoa(pid)+".json"))
+	if err != nil {
+		return "", "", err
+	}
+	var r claudeReg
+	if err := json.Unmarshal(b, &r); err != nil {
+		return "", "", err
+	}
+	return r.Status, r.WaitingFor, nil
+}
+
+// ClaudeTranscript is the transcript of a Claude Code session, "" if none.
+func ClaudeTranscript(configDir, id string) string {
 	m, _ := filepath.Glob(filepath.Join(configDir, "projects", "*", id+".jsonl"))
 	if len(m) == 0 {
 		return ""

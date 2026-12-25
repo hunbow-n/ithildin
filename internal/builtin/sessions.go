@@ -32,6 +32,11 @@ type Engine interface {
 	Resume(ctx context.Context, s vault.Session, prompt string) error
 	Stop(ctx context.Context, s vault.Session) error
 	Running(ctx context.Context, s vault.Session) (bool, error)
+	// Input types text into the running session as the user. It types only
+	// into a session that waits for its next task and returns an error
+	// without typing otherwise; an error wrapping vault.ErrUnknownOutcome
+	// means the text may have arrived.
+	Input(ctx context.Context, s vault.Session, text string) error
 }
 
 const (
@@ -42,6 +47,13 @@ const (
 	stateUnknown  = "unknown"
 
 	engineTimeout = 2 * time.Minute
+
+	inputDelivered = "delivered"
+	inputSending   = "sending"
+	inputUnknown   = "unknown"
+	// shortcut: a session keeps its last 50 inputs, so a key older than that is
+	// forgotten and its repeat is typed again; keep more if callers retry late.
+	maxInputs = 50
 )
 
 // Sessions starts, resumes and stops agent sessions for agent systems.
@@ -98,6 +110,18 @@ func (s *Sessions) Tools() []*mcp.Tool {
 				"session":   session,
 				"for_agent": forAgent,
 			}, "session")},
+		{Name: "send",
+			Description: "Type text into a running session you or your agents started, as the user. Use it only for the owner's tasks: " +
+				"the session cannot tell who wrote the text. A session that works, waits for an answer or a permission, or is " +
+				"stopped gets nothing and you get a refusal; keep the text and send it again later. Text the engine would run as a " +
+				"command or a file attachment rather than a task (Claude: a leading \"!\" or \"/\", a word starting with \"@\") is refused. Repeating a send with the same " +
+				"key returns its outcome instead of typing again. After an unknown outcome the next send waits for the user's approval.",
+			InputSchema: obj(map[string]*jsonschema.Schema{
+				"session":   session,
+				"key":       str("Your key, unique per text: a retry after a lost answer passes the same one"),
+				"text":      str("The text to type"),
+				"for_agent": forAgent,
+			}, "session", "key", "text")},
 	}
 }
 
@@ -109,6 +133,8 @@ func (s *Sessions) Call(ctx context.Context, agent vault.Agent, tool string, arg
 		out, err = s.start(ctx, agent, args)
 	case "resume", "stop":
 		out, err = s.control(ctx, agent, tool, args)
+	case "send":
+		out, err = s.send(ctx, agent, args)
 	default:
 		return nil, fmt.Errorf("unknown tool %q", tool)
 	}
@@ -256,18 +282,11 @@ func (s *Sessions) control(ctx context.Context, caller vault.Agent, tool string,
 	if err != nil {
 		return nil, err
 	}
-	// Someone else's session and a missing one answer alike.
-	rec, ok := s.find(func(r vault.Session) bool { return r.ID == in.Session })
-	if !ok || rec.Owner != init.ID && !slices.Contains(rec.Tree, init.ID) {
-		return nil, fmt.Errorf("no session %q among yours", in.Session)
-	}
-	if !s.claim(rec.ID) {
-		return nil, fmt.Errorf("another action on session %q is in progress", rec.ID)
+	rec, err := s.claimOwn(init, in.Session)
+	if err != nil {
+		return nil, err
 	}
 	defer s.release(rec.ID)
-	if rec, ok = s.find(func(r vault.Session) bool { return r.ID == in.Session }); !ok {
-		return nil, fmt.Errorf("no session %q among yours", in.Session)
-	}
 	if rec.EngineID == "" {
 		return nil, fmt.Errorf("session %q is %s and has nothing to %s: %s", rec.ID, rec.State, tool, rec.Error)
 	}
@@ -338,6 +357,123 @@ func (s *Sessions) control(ctx context.Context, caller vault.Agent, tool string,
 	return s.view(rec), nil
 }
 
+func (s *Sessions) send(ctx context.Context, caller vault.Agent, args json.RawMessage) (map[string]any, error) {
+	var in struct {
+		Session  string `json:"session"`
+		Key      string `json:"key"`
+		Text     string `json:"text"`
+		ForAgent string `json:"for_agent"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil {
+		return nil, err
+	}
+	switch {
+	case in.Key == "" || len(in.Key) > 128:
+		return nil, errors.New("key must be 1 to 128 characters")
+	case in.Text == "":
+		return nil, errors.New("text is required")
+	}
+	init, err := s.initiator(caller, in.ForAgent)
+	if err != nil {
+		return nil, err
+	}
+	rec, err := s.claimOwn(init, in.Session)
+	if err != nil {
+		return nil, err
+	}
+	defer s.release(rec.ID)
+	h := sha256.Sum256([]byte(in.Text))
+	hash := hex.EncodeToString(h[:])
+	sent := func(p vault.SessionInput) bool { return p.Owner == init.ID && p.Key == in.Key }
+	if i := slices.IndexFunc(rec.Inputs, sent); i >= 0 {
+		p := rec.Inputs[i]
+		switch {
+		case p.Hash != hash:
+			return nil, fmt.Errorf("key %q was used for another text", in.Key)
+		case p.Outcome != inputDelivered:
+			return nil, fmt.Errorf("the input with key %q has an unknown outcome and is not typed again: %s", in.Key, p.Error)
+		}
+		return s.inputView(rec), nil
+	}
+	eng := s.Engines[rec.Engine]
+	if eng == nil || rec.EngineID == "" {
+		return nil, fmt.Errorf("session %q is %s and takes no input", rec.ID, rec.State)
+	}
+	last := len(rec.Inputs) - 1
+	unknown := last >= 0 && rec.Inputs[last].Outcome != inputDelivered
+	preview := map[string]any{"session": rec.ID, "text": in.Text}
+	release, err := s.decide(ctx, caller, init, in.ForAgent != "", "send", rules.Request{Action: rules.Input, Unknown: unknown}, preview)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	// The session's own MCP call waits for the owner: its turn is not over.
+	if slices.ContainsFunc(s.Hub.Approvals.List(), func(p hub.Pending) bool { return p.AgentID() == rec.Agent }) {
+		return nil, fmt.Errorf("session %q waits for the user's decision in Ithildin; nothing was typed", rec.ID)
+	}
+	ectx, cancel := engineContext(ctx)
+	defer cancel()
+	if running, err := eng.Running(ectx, rec); err != nil {
+		return nil, err
+	} else if !running {
+		return nil, fmt.Errorf("session %q is not running; resume it with the text as its prompt", rec.ID)
+	}
+
+	// Recorded before typing, so a daemon that stops mid-way leaves it unknown.
+	if rec, err = s.update(rec.ID, func(r *vault.Session) {
+		r.Inputs = append(r.Inputs, vault.SessionInput{Key: in.Key, Owner: init.ID, Hash: hash, Outcome: inputSending, At: time.Now().UTC()})
+		r.Inputs = r.Inputs[max(0, len(r.Inputs)-maxInputs):]
+	}); err != nil {
+		return nil, err
+	}
+	inErr := eng.Input(ectx, rec, in.Text)
+	rec, err = s.update(rec.ID, func(r *vault.Session) {
+		i := slices.IndexFunc(r.Inputs, sent)
+		switch {
+		case i < 0:
+		case inErr == nil:
+			r.Inputs[i].Outcome = inputDelivered
+		case errors.Is(inErr, vault.ErrUnknownOutcome):
+			r.Inputs[i].Outcome, r.Inputs[i].Error = inputUnknown, inErr.Error()
+		default: // nothing was typed: the key stays free for a later try
+			r.Inputs = slices.Delete(r.Inputs, i, i+1)
+		}
+	})
+	if inErr != nil {
+		return nil, inErr
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.inputView(rec), nil
+}
+
+func (s *Sessions) inputView(r vault.Session) map[string]any {
+	out := s.view(r)
+	out["input"] = inputDelivered
+	return out
+}
+
+// claimOwn finds a session of init's tree and holds it for one action; the
+// caller releases it. Someone else's session and a missing one answer alike.
+func (s *Sessions) claimOwn(init vault.Agent, id string) (vault.Session, error) {
+	mine := func(r vault.Session) bool {
+		return r.ID == id && (r.Owner == init.ID || slices.Contains(r.Tree, init.ID))
+	}
+	if _, ok := s.find(mine); !ok {
+		return vault.Session{}, fmt.Errorf("no session %q among yours", id)
+	}
+	if !s.claim(id) {
+		return vault.Session{}, fmt.Errorf("another action on session %q is in progress", id)
+	}
+	rec, ok := s.find(mine)
+	if !ok {
+		s.release(id)
+		return vault.Session{}, fmt.Errorf("no session %q among yours", id)
+	}
+	return rec, nil
+}
+
 // decide fills in what the rules need about the initiator and asks the user
 // when they say so. The approval shows the caller; the preview names the
 // agent it acts for. A start or resume that passes holds its place in the
@@ -372,7 +508,10 @@ func (s *Sessions) decide(ctx context.Context, caller, init vault.Agent, forAgen
 	if preview == nil {
 		preview = map[string]any{}
 	}
-	preview["rule"], preview["level"] = d.Rule, d.Level
+	preview["rule"] = d.Rule
+	if d.Level > 0 { // only start and resume have a level
+		preview["level"] = d.Level
+	}
 	if forAgent {
 		preview["for_agent"] = init.Name
 	}
@@ -461,11 +600,18 @@ func (s *Sessions) usage(root string) rules.Usage {
 	return u
 }
 
-// Recover runs at daemon start: a start the daemon did not see finish may
-// have launched the session, so it becomes unknown and nothing retries it.
+// Recover runs at daemon start: a start or input the daemon did not see
+// finish may have reached the engine, so it becomes unknown and nothing
+// retries it.
 func (s *Sessions) Recover() error {
 	return s.Hub.Store.Update(func(st *vault.State) error {
 		for i := range st.Sessions {
+			for j, p := range st.Sessions[i].Inputs {
+				if p.Outcome == inputSending {
+					st.Sessions[i].Inputs[j].Outcome = inputUnknown
+					st.Sessions[i].Inputs[j].Error = "Ithildin stopped while typing the input; whether it arrived is unknown"
+				}
+			}
 			if st.Sessions[i].State == stateStarting {
 				st.Sessions[i].State = stateUnknown
 				st.Sessions[i].Error = "Ithildin stopped while the session was starting; whether it runs is unknown"

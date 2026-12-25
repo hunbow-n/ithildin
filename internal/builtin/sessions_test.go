@@ -24,6 +24,18 @@ type fakeEngine struct {
 	running  map[string]bool
 	startErr error
 	gate     chan struct{} // when set, Start waits for it
+	inputs   []string      // texts Input typed
+	inputErr error
+}
+
+func (e *fakeEngine) Input(_ context.Context, _ vault.Session, text string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.inputErr != nil && !errors.Is(e.inputErr, vault.ErrUnknownOutcome) {
+		return e.inputErr // refused before typing
+	}
+	e.inputs = append(e.inputs, text)
+	return e.inputErr
 }
 
 func (e *fakeEngine) Start(_ context.Context, s *vault.Session, _ string) error {
@@ -75,7 +87,7 @@ type sessionsEnv struct {
 	owner     vault.Agent
 }
 
-var sessionScopes = []string{"sessions:start", "sessions:resume", "sessions:stop", "chats"}
+var sessionScopes = []string{"sessions:start", "sessions:resume", "sessions:stop", "sessions:send", "chats"}
 
 func newSessionsEnv(t *testing.T) *sessionsEnv {
 	t.Helper()
@@ -106,12 +118,15 @@ func (e *sessionsEnv) open(t *testing.T) {
 	}
 }
 
-// approveAll stands in for the owner pressing Allow on every request.
-func (e *sessionsEnv) approveAll(t *testing.T) {
+// approveAll stands in for the owner pressing Allow on every request until
+// the returned stop.
+func (e *sessionsEnv) approveAll(t *testing.T) (stop func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	h := e.hub
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		for ctx.Err() == nil {
 			for _, p := range h.Approvals.List() {
 				h.Approvals.Decide(p.ID, true)
@@ -119,6 +134,7 @@ func (e *sessionsEnv) approveAll(t *testing.T) {
 			time.Sleep(2 * time.Millisecond)
 		}
 	}()
+	return func() { cancel(); <-done }
 }
 
 func (e *sessionsEnv) call(caller vault.Agent, tool string, args map[string]any) (map[string]any, error) {
@@ -374,5 +390,138 @@ func TestSessionsAncestorStopsSessionOfRevokedAgent(t *testing.T) {
 	}
 	if _, err := e.call(e.owner, "resume", map[string]any{"session": id}); err == nil || !strings.Contains(err.Error(), "revoked") {
 		t.Fatalf("resume with the session's token revoked = %v", err)
+	}
+}
+
+func (e *sessionsEnv) started(t *testing.T) string {
+	t.Helper()
+	stop := e.approveAll(t)
+	defer stop()
+	out, err := e.call(e.owner, "start", e.startArgs("op1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out["session"].(string)
+}
+
+func sendArgs(id, key, text string) map[string]any {
+	return map[string]any{"session": id, "key": key, "text": text}
+}
+
+func TestSessionsSendDeliversOnceByKey(t *testing.T) {
+	e := newSessionsEnv(t)
+	id := e.started(t)
+	out, err := e.call(e.owner, "send", sendArgs(id, "k1", "next task"))
+	if err != nil || out["input"] != "delivered" {
+		t.Fatalf("send = %v, %v", out, err)
+	}
+	if out, err = e.call(e.owner, "send", sendArgs(id, "k1", "next task")); err != nil || out["input"] != "delivered" || len(e.eng.inputs) != 1 {
+		t.Fatalf("a repeat with the same key must return the outcome without typing again: %v, %v, inputs %v", out, err, e.eng.inputs)
+	}
+	if _, err := e.call(e.owner, "send", sendArgs(id, "k1", "another task")); err == nil || !strings.Contains(err.Error(), "another text") {
+		t.Fatalf("the same key with another text must conflict, got %v", err)
+	}
+}
+
+func TestSessionsSendRefusalKeepsTheKeyFree(t *testing.T) {
+	e := newSessionsEnv(t)
+	id := e.started(t)
+	e.eng.inputErr = errors.New("session waits for an answer (permission prompt); nothing was typed")
+	if _, err := e.call(e.owner, "send", sendArgs(id, "k1", "next task")); err == nil || !strings.Contains(err.Error(), "waits for an answer") {
+		t.Fatalf("send to a waiting session = %v", err)
+	}
+	e.eng.inputErr = nil
+	if out, err := e.call(e.owner, "send", sendArgs(id, "k1", "next task")); err != nil || out["input"] != "delivered" {
+		t.Fatalf("after a refusal the same key must be sent: %v, %v", out, err)
+	}
+}
+
+func TestSessionsSendRefusedWhileTheSessionWaitsForApproval(t *testing.T) {
+	e := newSessionsEnv(t)
+	id := e.started(t)
+	rec, _ := e.s.find(func(r vault.Session) bool { return r.ID == id })
+	agent, _ := e.store.ActiveAgent(rec.Agent)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = e.hub.Approve(ctx, agent, "idea", "execute_terminal_command", json.RawMessage(`{}`)) }()
+	for len(e.hub.Approvals.List()) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := e.call(e.owner, "send", sendArgs(id, "k1", "next task")); err == nil || !strings.Contains(err.Error(), "user's decision") || len(e.eng.inputs) != 0 {
+		t.Fatalf("send while the session's call waits for approval = %v, inputs %v", err, e.eng.inputs)
+	}
+}
+
+func TestSessionsSendReachesOnlyOwnTree(t *testing.T) {
+	e := newSessionsEnv(t)
+	id := e.started(t)
+	stranger, _, err := e.store.AddAgentWithProjects("other", sessionScopes, []string{e.proj}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := e.s.find(func(r vault.Session) bool { return r.ID == id })
+	own, _ := e.store.ActiveAgent(rec.Agent)
+	for _, caller := range []vault.Agent{stranger, own} {
+		if _, err := e.call(caller, "send", sendArgs(id, "k1", "next task")); err == nil || !strings.Contains(err.Error(), "among yours") {
+			t.Fatalf("send by %s = %v", caller.Name, err)
+		}
+	}
+	if len(e.eng.inputs) != 0 {
+		t.Fatalf("input typed into a session the caller did not start: %v", e.eng.inputs)
+	}
+}
+
+func TestSessionsSendToStoppedSessionIsRefused(t *testing.T) {
+	e := newSessionsEnv(t)
+	id := e.started(t)
+	e.eng.running[id] = false
+	if _, err := e.call(e.owner, "send", sendArgs(id, "k1", "next task")); err == nil || !strings.Contains(err.Error(), "not running") {
+		t.Fatalf("send to a stopped session = %v", err)
+	}
+}
+
+func TestSessionsSendAfterUnknownOutcomeWaitsForTheOwner(t *testing.T) {
+	e := newSessionsEnv(t)
+	id := e.started(t)
+	e.eng.inputErr = errors.Join(vault.ErrUnknownOutcome, errors.New("no confirmation"))
+	if _, err := e.call(e.owner, "send", sendArgs(id, "k1", "next task")); !errors.Is(err, vault.ErrUnknownOutcome) {
+		t.Fatalf("send = %v, want unknown outcome", err)
+	}
+	e.eng.inputErr = nil
+	if _, err := e.call(e.owner, "send", sendArgs(id, "k1", "next task")); err == nil || !strings.Contains(err.Error(), "unknown outcome") {
+		t.Fatalf("a repeat with the same key must report the unknown outcome, got %v", err)
+	}
+	e.hub.Approvals.Timeout = 20 * time.Millisecond
+	if _, err := e.call(e.owner, "send", sendArgs(id, "k2", "next task")); !errors.Is(err, hub.ErrTimeout) {
+		t.Fatalf("a new key after an unknown outcome must wait for the owner, got %v", err)
+	}
+	if len(e.eng.inputs) != 1 {
+		t.Fatalf("typed again without the owner: %v", e.eng.inputs)
+	}
+	e.approveAll(t)
+	if out, err := e.call(e.owner, "send", sendArgs(id, "k3", "next task")); err != nil || out["input"] != "delivered" {
+		t.Fatalf("send the owner approved = %v, %v", out, err)
+	}
+}
+
+func TestSessionsRestartMarksAnUnfinishedInputUnknown(t *testing.T) {
+	e := newSessionsEnv(t)
+	id := e.started(t)
+	if _, err := e.s.update(id, func(r *vault.Session) {
+		r.Inputs = append(r.Inputs, vault.SessionInput{Key: "k1", Owner: e.owner.ID, Outcome: "sending"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.open(t)
+	e.hub.Approvals.Timeout = 20 * time.Millisecond
+	if _, err := e.call(e.owner, "send", sendArgs(id, "k2", "next task")); !errors.Is(err, hub.ErrTimeout) || len(e.eng.inputs) != 0 {
+		t.Fatalf("send after a restart mid-input = %v, inputs %v", err, e.eng.inputs)
+	}
+	if _, err := e.call(e.owner, "send", sendArgs(id, "k1", "")); err == nil {
+		t.Fatal("empty text accepted")
+	}
+	rec, _ := e.s.find(func(r vault.Session) bool { return r.ID == id })
+	if p := rec.Inputs[0]; p.Outcome != "unknown" || !strings.Contains(p.Error, "stopped while typing") {
+		t.Fatalf("input after restart = %+v", p)
 	}
 }
