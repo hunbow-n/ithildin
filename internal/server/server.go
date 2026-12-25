@@ -605,7 +605,34 @@ func (d *Daemon) sessionsFor(ctx context.Context, agent vault.Agent) []chats.Ses
 }
 
 func (d *Daemon) markApprovals(ss []chats.Session) []chats.Session {
-	return markApprovalsScoped(ss, d.Hub.Approvals.List(), d.Hub.Approvals.Timeout, d.Hub.Approvals.Bind, d.allowApprovalMatch)
+	return markApprovalsScoped(d.markAgents(ss), d.Hub.Approvals.List(), d.Hub.Approvals.Timeout, d.Hub.Approvals.Bind, d.allowApprovalMatch)
+}
+
+// markAgents names the Ithildin agent of each session started through the
+// sessions server. Claude sends no session id to MCP, so the session's name
+// in Claude's registry is the link.
+func (d *Daemon) markAgents(ss []chats.Session) []chats.Session {
+	if d.Store == nil {
+		return ss
+	}
+	byName := map[string]string{}
+	d.Store.View(func(st *vault.State) {
+		names := map[string]string{}
+		for _, a := range st.Agents {
+			names[a.ID] = a.Name
+		}
+		for _, r := range st.Sessions {
+			if r.Engine == "claude" && names[r.Agent] != "" {
+				byName[r.Profile+"\x00"+agents.ClaudeSessionName(r.ID)] = names[r.Agent]
+			}
+		}
+	})
+	for i, s := range ss {
+		if s.Source == "claude" && s.Name != "" {
+			ss[i].Agent = byName[s.Profile+"\x00"+s.Name]
+		}
+	}
+	return ss
 }
 
 func (d *Daemon) allowApprovalMatch(p hub.Pending, projectKey string) bool {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,11 +19,14 @@ import (
 
 func TestDiffSessions(t *testing.T) {
 	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	a := chats.Session{Source: "claude", ID: "a", State: "working", Activity: chats.ActModel, StateSince: at, Last: at}
+	a := chats.Session{Source: "claude", ID: "a", State: "working", Activity: chats.ActModel, StateSince: at, Last: at, Agent: "office/s-1"}
 	b := chats.Session{Source: "codex", ID: "b", State: "paused", WaitingFor: chats.WaitInput, StateSince: at}
 	prev, evs := diffSessions(nil, []chats.Session{a, b})
 	if len(evs) != 2 {
 		t.Fatalf("first poll: %+v", evs)
+	}
+	if !slices.ContainsFunc(evs, func(e SessionEvent) bool { return e.Agent == "office/s-1" }) {
+		t.Fatalf("an event must name the session's agent: %+v", evs)
 	}
 	a.Last, a.Title = at.Add(time.Minute), "renamed"
 	if _, evs = diffSessions(prev, []chats.Session{a, b}); len(evs) != 0 {
@@ -31,7 +35,7 @@ func TestDiffSessions(t *testing.T) {
 	a.State, a.Activity, a.WaitingFor, a.StateSince = "waiting", chats.ActUser, chats.WaitPermission, at.Add(time.Minute)
 	_, evs = diffSessions(prev, []chats.Session{a})
 	want := []SessionEvent{
-		{Session: "claude:a", State: "waiting", Activity: chats.ActUser, WaitingFor: chats.WaitPermission, StateSince: at.Add(time.Minute)},
+		{Session: "claude:a", State: "waiting", Activity: chats.ActUser, WaitingFor: chats.WaitPermission, StateSince: at.Add(time.Minute), Agent: "office/s-1"},
 		{Session: "codex:b", State: "ended"},
 	}
 	if len(evs) != 2 || evs[0] != want[0] || evs[1] != want[1] {

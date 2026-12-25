@@ -24,6 +24,7 @@ type SessionEvent struct {
 	WaitingFor string    `json:"waiting_for,omitempty"`
 	StateSince time.Time `json:"state_since,omitzero"`
 	Approval   string    `json:"approval,omitempty"`
+	Agent      string    `json:"agent,omitempty"` // Ithildin agent of a session started through Ithildin
 }
 
 // Variables so tests can run faster.
@@ -164,7 +165,7 @@ func diffWatchedSessions(prev map[string]watchedEvent, ss []chats.Session) (map[
 		cur := watchedEvent{
 			ev: SessionEvent{
 				Session: s.Source + ":" + s.ID, State: s.State, Activity: s.Activity, Tool: s.Tool,
-				WaitingFor: s.WaitingFor, StateSince: s.StateSince, Approval: s.Approval,
+				WaitingFor: s.WaitingFor, StateSince: s.StateSince, Approval: s.Approval, Agent: s.Agent,
 			},
 			projectKey: s.ProjectKey,
 			source:     s.Source,

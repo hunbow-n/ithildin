@@ -39,6 +39,8 @@ type Session struct {
 	Guessed    bool             `json:"guessed,omitempty"` // no process check: alive because the file changed recently
 	// Transcript is the Claude transcript path; only the daemon reads it.
 	Transcript string `json:"-"`
+	Name       string `json:"-"`               // the engine's session name: Ithildin names the sessions it starts
+	Agent      string `json:"agent,omitempty"` // Ithildin agent of a session started through Ithildin
 
 	// WaitingFor tells what the agent waits for, when the source shows it:
 	// permission or question with activity user, input when paused.
@@ -260,6 +262,7 @@ type claudeReg struct {
 	StatusUpdatedAt int64  `json:"statusUpdatedAt"`
 	StartedAt       int64  `json:"startedAt"`
 	ProcStart       string `json:"procStart"`
+	Name            string `json:"name"`
 }
 
 func (l *Live) claude(profile, configDir string, seen map[string]bool) []Session {
@@ -274,7 +277,7 @@ func (l *Live) claude(profile, configDir string, seen map[string]bool) []Session
 		if json.Unmarshal(b, &r) != nil || r.SessionID == "" || !procAlive(r.PID, r.ProcStart) {
 			continue // a crashed process leaves its file behind
 		}
-		s := Session{Source: "claude", ID: r.SessionID, Profile: profile, PID: r.PID, Host: procHost(r.PID), Cwd: r.Cwd,
+		s := Session{Source: "claude", ID: r.SessionID, Profile: profile, PID: r.PID, Host: procHost(r.PID), Cwd: r.Cwd, Name: r.Name,
 			Started: msTime(r.StartedAt), Last: msTime(r.StatusUpdatedAt), StateSince: msTime(r.StatusUpdatedAt)}
 		switch r.Status {
 		case "busy":

@@ -8,8 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hunbow-n/ithildin/internal/agents"
 	"github.com/hunbow-n/ithildin/internal/chats"
 	"github.com/hunbow-n/ithildin/internal/hub"
+	"github.com/hunbow-n/ithildin/internal/vault"
 )
 
 func TestMarkApprovals(t *testing.T) {
@@ -118,5 +120,31 @@ func TestMarkApprovalsToolUse(t *testing.T) {
 	}
 	if bound["pA"] != "claude:a" || bound["pB"] != "claude:b" {
 		t.Errorf("bound = %v", bound)
+	}
+}
+
+func TestMarkAgentsNamesSessionsStartedThroughIthildin(t *testing.T) {
+	e := setup(t)
+	office, _, err := e.d.Store.AddAgent("office", []string{"*"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, _, err := e.d.Store.AddChild(office.ID, "s-ab", []string{"*"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.Store.Update(func(st *vault.State) error {
+		st.Sessions = append(st.Sessions, vault.Session{ID: "ab", Owner: office.ID, Agent: child.ID, Engine: "claude", Profile: "work"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ss := e.d.markAgents([]chats.Session{
+		{Source: "claude", ID: "after-clear", Profile: "work", Name: agents.ClaudeSessionName("ab")},
+		{Source: "claude", ID: "other-account", Profile: "home", Name: agents.ClaudeSessionName("ab")},
+		{Source: "claude", ID: "the-owner's", Profile: "work"},
+	})
+	if ss[0].Agent != "office/s-ab" || ss[1].Agent != "" || ss[2].Agent != "" {
+		t.Fatalf("agents = %q, %q, %q", ss[0].Agent, ss[1].Agent, ss[2].Agent)
 	}
 }
