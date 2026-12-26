@@ -87,7 +87,9 @@ func TestPermissionRefusedBeforeTheQueue(t *testing.T) {
 	}{
 		"another session's conversation": {agent, Prompt{Run: "run-2", Tool: "Bash", Input: bash}},
 		"a token of no session":          {e.owner, Prompt{Run: "run-1", Tool: "Bash", Input: bash}},
-		"a question":                     {agent, Prompt{Run: "run-1", Tool: "AskUserQuestion", Input: json.RawMessage(`{"questions":[]}`)}},
+		"a question without questions":   {agent, Prompt{Run: "run-1", Tool: "AskUserQuestion", Input: json.RawMessage(`{"questions":[]}`)}},
+		"a question asked twice": {agent, Prompt{Run: "run-1", Tool: "AskUserQuestion",
+			Input: json.RawMessage(`{"questions":[{"question":"Q?","options":[]},{"question":"Q?","options":[]}]}`)}},
 	} {
 		if _, err := e.s.Permission(context.Background(), c.agent, c.p); err == nil {
 			t.Errorf("%s was allowed", name)
@@ -95,6 +97,37 @@ func TestPermissionRefusedBeforeTheQueue(t *testing.T) {
 		if n := len(e.hub.Approvals.List()); n != 0 {
 			t.Fatalf("%s reached the queue (%d)", name, n)
 		}
+	}
+}
+
+func TestPermissionQuestionGetsTheAnswers(t *testing.T) {
+	e := newSessionsEnv(t)
+	agent := e.promptSession(t, false)
+	go func() {
+		for range 1000 {
+			if l := e.hub.Approvals.List(); len(l) > 0 {
+				if len(l[0].Questions) != 1 || l[0].Questions[0].Options[1].Label != "Red" {
+					t.Errorf("queued = %+v", l[0])
+				}
+				if err := e.hub.Approvals.Answer(l[0].ID, []hub.Reply{{Options: []int{1}}}); err != nil {
+					t.Error(err)
+				}
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+	in := json.RawMessage(`{"questions":[{"question":"Which color?","header":"Color","multiSelect":false,"options":[{"label":"Blue"},{"label":"Red"}]}]}`)
+	updated, err := e.s.Permission(context.Background(), agent, Prompt{Run: "run-1", Tool: "AskUserQuestion", Input: in})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Questions json.RawMessage   `json:"questions"`
+		Answers   map[string]string `json:"answers"`
+	}
+	if err := json.Unmarshal(updated, &got); err != nil || got.Answers["Which color?"] != "Red" || !strings.Contains(string(got.Questions), `"header":"Color"`) {
+		t.Fatalf("updatedInput = %s, %v", updated, err)
 	}
 }
 

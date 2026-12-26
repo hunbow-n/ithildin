@@ -98,8 +98,13 @@ final class Store: ObservableObject {
         assign(\.pendingLoaded, true)
         for p in list where !notified.contains(p.id) {
             notified.insert(p.id)
-            Notifier.post(title: T("\(p.agent) wants to run \(p.server).\(p.tool)", "\(p.agent) хочет выполнить \(p.server).\(p.tool)"),
-                          body: String(p.args.prefix(180)), id: p.id)
+            if let q = p.questions?.first {
+                Notifier.post(title: T("\(p.agent) asks a question", "\(p.agent) задаёт вопрос"),
+                              body: String(q.question.prefix(180)), id: p.id)
+            } else {
+                Notifier.post(title: T("\(p.agent) wants to run \(p.server).\(p.tool)", "\(p.agent) хочет выполнить \(p.server).\(p.tool)"),
+                              body: String(p.args.prefix(180)), id: p.id)
+            }
         }
     }
 
@@ -191,6 +196,16 @@ final class Store: ObservableObject {
 
     func decide(_ id: String, allow: Bool) {
         act { try await API.shared.send("POST", "/api/approvals/\(id)", body: ["allow": allow]) }
+        resolved(id)
+    }
+
+    /// Answers an owner question, one reply per question in order.
+    func answer(_ id: String, _ replies: [QuestionReply]) {
+        act { try await API.shared.send("POST", "/api/approvals/\(id)/answer", body: ["answers": replies]) }
+        resolved(id)
+    }
+
+    private func resolved(_ id: String) {
         pending.removeAll { $0.id == id }
         // Otherwise the window would report the request just decided here as gone.
         if MainSelection.shared.approval == id { MainSelection.shared.approval = nil }

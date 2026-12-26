@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/hunbow-n/ithildin/internal/hub"
 	"github.com/hunbow-n/ithildin/internal/vault"
 )
 
@@ -33,9 +35,12 @@ func (s *Sessions) Permission(ctx context.Context, agent vault.Agent, p Prompt) 
 	if eng == nil {
 		return nil, fmt.Errorf("session %q runs on engine %q, which Ithildin does not run", rec.ID, rec.Engine)
 	}
+	var questions []hub.Question
 	if p.Tool == "AskUserQuestion" {
-		// shortcut: questions are denied until the queue can carry an answer (#97, second part).
-		return nil, errors.New("Ithildin does not pass questions to the owner yet; put the question in your reply and end the turn")
+		var err error
+		if questions, err = askQuestions(p.Input); err != nil {
+			return nil, err
+		}
 	}
 	ectx, cancel := context.WithTimeout(ctx, engineTimeout)
 	_, err := eng.Waiting(ectx, rec, p.Run)
@@ -46,7 +51,8 @@ func (s *Sessions) Permission(ctx context.Context, agent vault.Agent, p Prompt) 
 	actx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	go watchPrompt(actx, func() { stop(errAnswered) }, eng, rec, p.Run, promptPoll)
-	if err := s.Hub.ApprovePrompt(actx, agent, rec.Engine+":"+p.Run, rec.Engine, p.Tool, p.Input); err != nil {
+	answers, err := s.Hub.ApprovePrompt(actx, agent, rec.Engine+":"+p.Run, rec.Engine, p.Tool, p.Input, questions)
+	if err != nil {
 		if context.Cause(actx) == errAnswered {
 			return nil, errAnswered
 		}
@@ -61,10 +67,51 @@ func (s *Sessions) Permission(ctx context.Context, agent vault.Agent, p Prompt) 
 			return nil, fmt.Errorf("allowed in Ithildin, but the session's Tunlock route failed the check, so the call is denied: %w", err)
 		}
 	}
-	if p.Tool == "ExitPlanMode" {
+	switch {
+	case questions != nil:
+		return withAnswers(p.Input, answers)
+	case p.Tool == "ExitPlanMode":
 		return p.Input, nil // Claude Code takes this allow only with the input back
 	}
 	return nil, nil
+}
+
+// askQuestions reads the questions of an AskUserQuestion input. Claude keys
+// the answers by question text, so each text must be its own.
+func askQuestions(in json.RawMessage) ([]hub.Question, error) {
+	var v struct {
+		Questions []hub.Question `json:"questions"`
+	}
+	if err := json.Unmarshal(in, &v); err != nil {
+		return nil, fmt.Errorf("Ithildin cannot read the question: %w", err)
+	}
+	if len(v.Questions) == 0 {
+		return nil, errors.New("the question has no questions")
+	}
+	seen := map[string]bool{}
+	for _, q := range v.Questions {
+		if strings.TrimSpace(q.Question) == "" || seen[q.Question] {
+			return nil, errors.New("each question needs a text of its own")
+		}
+		seen[q.Question] = true
+	}
+	return v.Questions, nil
+}
+
+// withAnswers is the engine's own input (its questions as they are, unknown
+// fields included) with the owner's answers: Claude Code takes an answer
+// only as an allow with this updatedInput.
+func withAnswers(in json.RawMessage, answers map[string]string) (json.RawMessage, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(in, &m); err != nil {
+		return nil, err
+	}
+	a, err := json.Marshal(answers)
+	if err != nil {
+		return nil, err
+	}
+	m["answers"] = a
+	return json.Marshal(m)
 }
 
 var (

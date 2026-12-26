@@ -403,10 +403,22 @@ Claude Code, verified on 2.1.352 (#97):
   hook's request and the call leaves the queue.
 - A protected session (#151) passes the route check of an input before an
   allow goes back; if it fails, the call is denied. A deny needs no route.
-- `AskUserQuestion` is an owner question, not an approval: it is answered
-  with `updatedInput` (the `questions` back plus `answers`). Until the queue
-  can carry an answer, it is denied with a reason that asks the session to
-  put the question in its reply.
+- `AskUserQuestion` is an owner question, not an approval (#247). It waits
+  in the queue as a question: the app gets each text of its questions and
+  options masked as approval arguments are, and answers it at
+  `POST /api/approvals/{id}/answer` with one reply per question: the
+  indexes of the chosen options and the owner's own text (Claude's own
+  prompt always offers one too). Indexes, not labels: the labels the app
+  sees may be masked. The daemon checks the replies against the options
+  (every question answered, one answer to a single choice) and goes back
+  with `allow` and `updatedInput`: the questions exactly as Claude sent
+  them plus `answers` (question text → the chosen labels and the text,
+  joined with `", "`, verified on 2.1.352). A plain allow of a question
+  (the CLI, an older app) is refused; a deny or no answer before the
+  timeout denies it. A question with no questions, or two with the same
+  text (the answers are keyed by it), is denied before the queue.
+- The Telegram control chat shows a question with only a Deny button and
+  asks to answer in the app; answering questions there is a later issue.
 - Claude still draws its prompt in the session while the hook waits, so
   `claude attach` can answer it with keys. Ithildin never does, and its
   input refuses a session that waits for a decision. An answer typed there

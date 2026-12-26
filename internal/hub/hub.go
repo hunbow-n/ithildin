@@ -984,15 +984,41 @@ func (h *Hub) needsGate(cfg vault.Server) bool {
 // Approve queues a call a builtin decided to ask about from its arguments
 // and waits for the user; no decision before the timeout denies.
 func (h *Hub) Approve(ctx context.Context, agent vault.Agent, server, tool string, args json.RawMessage) error {
-	return h.approve(ctx, agent, args, Pending{Server: server, Tool: tool})
+	return h.approve(ctx, agent, args, &Pending{Server: server, Tool: tool})
 }
 
 // ApprovePrompt queues an engine's permission prompt of the agent's session,
 // bound to it, and waits for the user; no decision before the timeout
 // denies. A prompt is not an MCP call, so the token's scopes do not apply,
-// only that it is still valid.
-func (h *Hub) ApprovePrompt(ctx context.Context, agent vault.Agent, session, engine, tool string, args json.RawMessage) error {
-	return h.approve(ctx, agent, args, Pending{Server: engine, Tool: tool, Session: session, prompt: true})
+// only that it is still valid. With questions (not nil), the prompt is an
+// owner question: the queue shows them masked, and it returns the answers
+// (question text → answer) instead of an allow.
+func (h *Hub) ApprovePrompt(ctx context.Context, agent vault.Agent, session, engine, tool string, args json.RawMessage, questions []Question) (map[string]string, error) {
+	p := Pending{Server: engine, Tool: tool, Session: session, prompt: true, asks: questions}
+	if questions != nil {
+		p.Questions = h.maskQuestions(questions)
+	}
+	err := h.approve(ctx, agent, args, &p)
+	return p.Answers, err
+}
+
+// maskQuestions masks each text of the questions on its own, so the app gets
+// them as structure, not as a masked JSON string.
+func (h *Hub) maskQuestions(qs []Question) []Question {
+	m := func(s string) string {
+		if h.Redact != nil {
+			return h.Redact(s)
+		}
+		return s
+	}
+	out := make([]Question, len(qs))
+	for i, q := range qs {
+		out[i] = Question{Question: m(q.Question), Header: m(q.Header), MultiSelect: q.MultiSelect, Options: make([]Option, len(q.Options))}
+		for j, o := range q.Options {
+			out[i].Options[j] = Option{Label: m(o.Label), Description: m(o.Description)}
+		}
+	}
+	return out
 }
 
 // recheck is the authorization a queued call must still pass when decided.
@@ -1008,17 +1034,17 @@ func (h *Hub) recheck(p Pending) error {
 }
 
 // approve queues p, filled with the agent and the masked preview of args.
-func (h *Hub) approve(ctx context.Context, agent vault.Agent, args json.RawMessage, p Pending) error {
+func (h *Hub) approve(ctx context.Context, agent vault.Agent, args json.RawMessage, p *Pending) error {
 	start := time.Now()
 	ctx, cancel := bindRequestDone(ctx)
 	defer cancel()
 	p.ID, p.Created, p.Agent, p.Args, p.agentID = newApprovalID(), time.Now().UTC(), agent.Name, h.preview(args), agent.ID
 	h.Audit.Add(Event{Kind: "approval", Agent: agent.Name, Server: p.Server, Tool: p.Tool, Outcome: "pending", Approval: p.ID})
-	err := h.Approvals.Request(ctx, &p)
+	err := h.Approvals.Request(ctx, p)
 	// The token may be revoked or narrowed after its call was authenticated
 	// but before it was queued, where RevokeAgent's denial does not reach it.
 	if h.Store != nil {
-		if aerr := h.recheck(p); aerr != nil {
+		if aerr := h.recheck(*p); aerr != nil {
 			err = aerr
 		}
 	}
@@ -1082,7 +1108,7 @@ func (h *Hub) callBuiltin(ctx context.Context, agent vault.Agent, b Builtin, too
 		return errResult(msg), nil
 	}
 	if ap, ok := b.(interface{ NeedsApproval(string) bool }); ok && ap.NeedsApproval(tool) {
-		if err := h.approve(ctx, agent, args, Pending{Server: b.Name(), Tool: tool, ToolUse: toolUse}); err != nil {
+		if err := h.approve(ctx, agent, args, &Pending{Server: b.Name(), Tool: tool, ToolUse: toolUse}); err != nil {
 			return errResult(err.Error()), nil
 		}
 	}
@@ -1215,7 +1241,7 @@ func (h *Hub) callUpstream(ctx context.Context, agent vault.Agent, cfg vault.Ser
 
 	approved := false
 	if NeedsApproval(cur, t) {
-		if err := h.approve(ctx, agent, args, Pending{Server: cfg.Name, Tool: t.Name, ToolUse: toolUse}); err != nil {
+		if err := h.approve(ctx, agent, args, &Pending{Server: cfg.Name, Tool: t.Name, ToolUse: toolUse}); err != nil {
 			outcome := "denied"
 			switch {
 			case errors.Is(err, ErrTimeout):

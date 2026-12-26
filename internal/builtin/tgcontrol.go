@@ -308,6 +308,10 @@ func (c *Control) onCallback(ctx context.Context, s vault.TelegramSettings, id s
 			return
 		}
 		allow := choice == "1"
+		if allow && c.Approvals.NeedsAnswer(ref) {
+			c.answerCallback(ctx, id, "Это вопрос: ответьте в приложении Ithildin")
+			return
+		}
 		// marked before Decide: the queue sync that Decide triggers leaves
 		// this card to us instead of closing it as "no longer waiting"
 		c.mu.Lock()
@@ -770,6 +774,10 @@ func (c *Control) syncCards(ctx context.Context) {
 			{"text": "✅ Разрешить", "callback_data": "a:" + p.ID + ":1"},
 			{"text": "❌ Отклонить", "callback_data": "a:" + p.ID + ":0"},
 		}}
+		if p.Questions != nil {
+			// shortcut: questions are answered only in the app; Telegram buttons for them are a later issue.
+			rows = [][]map[string]string{{{"text": "❌ Отклонить", "callback_data": "a:" + p.ID + ":0"}}}
+		}
 		id, err := c.send(ctx, s.ChatID, body, rows)
 		c.mu.Lock()
 		if err != nil {
@@ -795,11 +803,25 @@ func (c *Control) syncCards(ctx context.Context) {
 
 func cardText(p hub.Pending, timeout time.Duration) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "🔐 %s просит выполнить %s.%s\n", p.Agent, p.Server, p.Tool)
+	if p.Questions != nil {
+		fmt.Fprintf(&b, "❓ %s задаёт вопрос (%s.%s)\n", p.Agent, p.Server, p.Tool)
+	} else {
+		fmt.Fprintf(&b, "🔐 %s просит выполнить %s.%s\n", p.Agent, p.Server, p.Tool)
+	}
 	if p.Session != "" {
 		fmt.Fprintf(&b, "Сессия: %s\n", p.Session)
 	}
-	if a := strings.TrimSpace(p.Args); a != "" {
+	if p.Questions != nil {
+		var qs strings.Builder
+		for _, q := range p.Questions {
+			fmt.Fprintf(&qs, "\n%s\n", q.Question)
+			for _, o := range q.Options {
+				fmt.Fprintf(&qs, "• %s\n", o.Label)
+			}
+		}
+		b.WriteString(truncRunes(qs.String(), 2500))
+		b.WriteString("\nОтветить можно в приложении Ithildin.\n")
+	} else if a := strings.TrimSpace(p.Args); a != "" {
 		b.WriteString("\n" + truncRunes(a, 2500) + "\n")
 	}
 	if timeout > 0 {

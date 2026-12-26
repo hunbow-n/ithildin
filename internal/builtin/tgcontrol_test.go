@@ -582,3 +582,18 @@ func TestControlDetectWhenOnUsesRecentWithoutGetUpdates(t *testing.T) {
 	}
 	_ = before
 }
+
+func TestControlQuestionCardOnlyDenies(t *testing.T) {
+	_, _, bot, ap := newControl(t, true)
+	go func() {
+		_ = ap.Request(context.Background(), &hub.Pending{Agent: "a", Server: "claude", Tool: "AskUserQuestion",
+			Questions: []hub.Question{{Question: "Which color?", Options: []hub.Option{{Label: "Blue"}}}}})
+	}()
+	waitFor(t, "card", func() bool { s, _, _ := bot.snapshot(); return len(s) == 1 })
+	sent, _, _ := bot.snapshot()
+	if !strings.Contains(sent[0]["text"], "Which color?") || !strings.Contains(sent[0]["text"], "• Blue") ||
+		strings.Contains(sent[0]["reply_markup"], "Разрешить") || !strings.Contains(sent[0]["reply_markup"], "Отклонить") {
+		t.Fatalf("question card %+v", sent[0])
+	}
+	ap.Decide(ap.List()[0].ID, false)
+}

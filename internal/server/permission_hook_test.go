@@ -30,7 +30,10 @@ func (p promptEngine) Waiting(_ context.Context, _ vault.Session, run string) (b
 	return true, nil
 }
 
-func TestClaudePermissionHook(t *testing.T) {
+// hookEnv is a daemon with a secret to mask and one Claude session Ithildin
+// started, and a call of the session's PermissionRequest hook.
+func hookEnv(t *testing.T) (*env, func(string) (int, map[string]any)) {
+	t.Helper()
 	e := setup(t)
 	if err := e.d.Store.SetSecret("deploy/token", "fake-deploy-token-42", ""); err != nil {
 		t.Fatal(err)
@@ -71,6 +74,11 @@ func TestClaudePermissionHook(t *testing.T) {
 		}
 		return resp.StatusCode, out.Out.Decision
 	}
+	return e, hook
+}
+
+func TestClaudePermissionHook(t *testing.T) {
+	e, hook := hookEnv(t)
 	// Input of Claude Code 2.1.352, shortened.
 	in := `{"session_id":"run-1","hook_event_name":"PermissionRequest","permission_mode":"default","tool_name":"Bash",` +
 		`"tool_input":{"command":"curl -H 'X-Token: fake-deploy-token-42' https://example.test","description":"Deploy"},"prompt_id":"p1"}`
@@ -103,5 +111,54 @@ func TestClaudePermissionHook(t *testing.T) {
 		if code, _ := hook(bad); code != http.StatusBadRequest {
 			t.Errorf("%s = %d", bad, code)
 		}
+	}
+}
+
+func TestClaudePermissionHookAnswersQuestions(t *testing.T) {
+	e, hook := hookEnv(t)
+	key := "ghp_" + strings.Repeat("a1B2", 9) // made up, but shaped as a GitHub token
+	// AskUserQuestion input of Claude Code 2.1.352, with a field Ithildin does
+	// not know. The app gets the questions masked as approval arguments are.
+	in := `{"session_id":"run-1","hook_event_name":"PermissionRequest","tool_name":"AskUserQuestion","tool_input":{"questions":[` +
+		`{"question":"Which key?","header":"Key","multiSelect":false,"options":[{"label":"` + key + `","description":"deploy"},{"label":"none","preview":"x"}]},` +
+		`{"question":"Which parts?","header":"Parts","multiSelect":true,"options":[{"label":"api"},{"label":"app"}]}]}}`
+
+	go func() {
+		var p struct {
+			ID        string          `json:"id"`
+			Questions json.RawMessage `json:"questions"`
+		}
+		for range 1000 {
+			var l []json.RawMessage
+			if e.api(t, "GET", "/api/approvals", nil, &l); len(l) > 0 {
+				_ = json.Unmarshal(l[0], &p)
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		if strings.Contains(string(p.Questions), key) || !strings.Contains(string(p.Questions), "Which parts?") {
+			t.Errorf("questions for the app = %s", p.Questions)
+		}
+		if code := e.api(t, "POST", "/api/approvals/"+p.ID, map[string]bool{"allow": true}, nil); code != 400 {
+			t.Errorf("a plain allow of a question = %d", code)
+		}
+		if code := e.api(t, "POST", "/api/approvals/"+p.ID+"/answer", map[string]any{"answers": []any{map[string]any{"options": []int{0, 1}}, map[string]any{"options": []int{1}}}}, nil); code != 400 {
+			t.Errorf("two answers to a single choice = %d", code)
+		}
+		if code := e.api(t, "POST", "/api/approvals/"+p.ID+"/answer", map[string]any{"answers": []any{map[string]any{"options": []int{0}}, map[string]any{"options": []int{1}, "text": "docs"}}}, nil); code != 200 {
+			t.Errorf("answer = %d", code)
+		}
+	}()
+	code, d := hook(in)
+	up, _ := d["updatedInput"].(map[string]any)
+	if code != 200 || d["behavior"] != "allow" || up == nil {
+		t.Fatalf("answered = %d %v", code, d)
+	}
+	got, _ := json.Marshal(up)
+	if a, _ := json.Marshal(up["answers"]); string(a) != `{"Which key?":"`+key+`","Which parts?":"app, docs"}` {
+		t.Errorf("answers = %s", a)
+	}
+	if !strings.Contains(string(got), `"preview":"x"`) {
+		t.Errorf("the questions did not go back as Claude sent them: %s", got)
 	}
 }
