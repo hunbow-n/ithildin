@@ -145,6 +145,9 @@ func errString(err error) string {
 }
 
 func (d *Daemon) mcpURL() string { return "http://" + d.Store.Snapshot().Settings.Listen + "/mcp" }
+func (d *Daemon) claudeHookURL() string {
+	return "http://" + d.Store.Snapshot().Settings.Listen + claudeHookPath
+}
 func (d *Daemon) proxyBase() string {
 	return "http://" + d.Store.Snapshot().Settings.Listen + "/anthropic/"
 }

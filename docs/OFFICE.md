@@ -254,9 +254,11 @@ with write access to that folder can plant. So the adapter:
 
 - takes a closed set of parameters (engine, mode, restricted, folder, extra
   folders, scopes) and passes nothing else that changes what the session
-  may do (allowed tools, extra settings, agents, plugins, hooks);
+  may do (allowed tools, extra settings, agents, plugins, hooks), except
+  its own permission hook (Engine permission prompts);
 - always passes the mode, and below level 4 disables `bypassPermissions`
-  with `--settings` (`permissions.disableBypassPermissionsMode`);
+  in the session's `--settings` file
+  (`permissions.disableBypassPermissionsMode`);
 - passes `--strict-mcp-config`, so the session reaches MCP only through
   its own Ithildin token, not the folder's `.mcp.json`;
 - loads user settings only (`--setting-sources user`), never the
@@ -315,14 +317,54 @@ one free slot. Going over rejects the action and logs it.
 Engine prompts guard shell commands and edits, which matters more than MCP
 approvals. For sessions Ithildin starts they go to the Ithildin approval
 queue with the session bound, masked arguments and the same decision paths
-as other approvals:
+as other approvals (the app, the Telegram control chat). Sessions the user
+starts are not changed.
 
-- Claude Code: a `PermissionRequest` hook (passed with `--settings`) asks the
-  daemon and returns `allow` or `deny`. It gets `session_id`, `tool_name`,
-  `tool_input`. `AskUserQuestion` is an owner question, answered with
-  `updatedInput`, not an approval.
-- ACP `session/request_permission` and Codex app-server approvals arrive at
-  the daemon, which owns those processes.
+Claude Code, verified on 2.1.352 (#97):
+
+- The session's `--settings` file (mode 0600, next to its `--mcp-config`
+  file, rewritten on every resume, which rereads it) holds an HTTP
+  `PermissionRequest` hook to `POST /hooks/claude/permission` on the daemon
+  with the session's token. The hook waits while the call is in the queue
+  and gets `allow` or `deny` with the reason.
+- The hook has `onFailure: "block"` (Claude Code 2.1.295 or later): an
+  error, a refused token, an answer other than 200 or an unreachable daemon
+  denies the call, never runs it. Its timeout (330 s) is longer than the
+  approval timeout (5 min), so no decision in time is a deny from the queue.
+- The hook input has no tool call id. The token names the Ithildin session;
+  its `session_id` must be the transcript the session's live process runs
+  (`claude agents`), so a token cannot put its prompt on another session's
+  card. A subagent's prompt carries its parent's `session_id`. The call
+  shows on that card as a pending approval, server `claude` and the tool's
+  name. The token's scopes do not apply to a prompt; a
+  revoked token denies it.
+- The decision is about the input Claude holds: `allow` goes back without
+  `updatedInput`, so the queue's masked preview cannot change what runs.
+  `ExitPlanMode` needs its input back with the allow and gets it.
+- When the session stops or the turn is interrupted, Claude closes the
+  hook's request and the call leaves the queue.
+- A protected session (#151) passes the route check of an input before an
+  allow goes back; if it fails, the call is denied. A deny needs no route.
+- `AskUserQuestion` is an owner question, not an approval: it is answered
+  with `updatedInput` (the `questions` back plus `answers`). Until the queue
+  can carry an answer, it is denied with a reason that asks the session to
+  put the question in its reply.
+- Claude still draws its prompt in the session while the hook waits, so
+  `claude attach` can answer it with keys. Ithildin never does, and its
+  input refuses a session that waits for a decision. An answer typed there
+  wins and leaves the hook's request open, so while the call is queued the
+  daemon checks every 2 s that Claude still waits (its status `waiting`);
+  once it saw the wait and then misses it twice, the call leaves the queue
+  and the log says it was answered in the session. With two prompts open
+  at once, the answered one stays until the other is answered.
+- A call to Ithildin's own MCP tools asks twice when the tool's server asks
+  for approval in Ithildin (`ithil__remember` always does): first Claude's
+  prompt through the hook, then Ithildin's own approval of the MCP call.
+- Sessions started before this change have no hook until they are started
+  again.
+
+ACP `session/request_permission` and Codex app-server approvals will arrive
+at the daemon, which owns those processes.
 
 Pressing keys in `claude attach` (as `agents_office` did) is not an approval
 channel: Ithildin never answers prompts on its own, and no client answers

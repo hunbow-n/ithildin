@@ -37,6 +37,12 @@ type Engine interface {
 	// without typing otherwise; an error wrapping vault.ErrUnknownOutcome
 	// means the text may have arrived.
 	Input(ctx context.Context, s vault.Session, text string) error
+	// Waiting checks that the session's live process runs run, the engine's
+	// id of the conversation a permission prompt names, and reports whether
+	// the engine waits for an answer there.
+	Waiting(ctx context.Context, s vault.Session, run string) (bool, error)
+	// CheckRoute repeats the route check of a start and starts nothing.
+	CheckRoute(ctx context.Context, s vault.Session) error
 }
 
 const (
