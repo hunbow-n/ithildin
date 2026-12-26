@@ -48,6 +48,9 @@ type Engine interface {
 	// (EngineID, Profile) when it finds exactly one; EngineID stays empty
 	// otherwise.
 	Locate(ctx context.Context, s *vault.Session) error
+	// Forget removes what the engine keeps for a session whose record is gone
+	// (Claude: the files with its token).
+	Forget(s vault.Session) error
 }
 
 const (
@@ -59,6 +62,8 @@ const (
 	stateUnknown  = "unknown"
 
 	engineTimeout = 2 * time.Minute
+	// A stopped, failed or unknown session unchanged this long is forgotten.
+	sessionRetention = 30 * 24 * time.Hour
 
 	inputDelivered = "delivered"
 	inputSending   = "sending"
@@ -241,6 +246,8 @@ func (s *Sessions) start(ctx context.Context, caller vault.Agent, args json.RawM
 	defer release()
 
 	now := time.Now().UTC()
+	var gone []vault.Session
+	var revoked []string
 	rec := vault.Session{ID: randomID(), Op: in.Op, OpHash: opHash, Owner: init.ID, Tree: s.ancestors(init.ID), Engine: in.Engine,
 		Mode: in.Mode, Restricted: in.Restricted, Protected: in.Protected, Dir: in.Dir, AddDirs: in.AddDirs, Model: in.Model, Effort: in.Effort,
 		Instructions: in.Instructions, State: stateStarting, Created: now, Updated: now}
@@ -250,12 +257,14 @@ func (s *Sessions) start(ctx context.Context, caller vault.Agent, args json.RawM
 			return err
 		}
 		rec.Agent, rec.Token = a.ID, tok
+		gone, revoked = prune(st, now)
 		st.Sessions = append(st.Sessions, rec)
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	s.forget(gone, revoked)
 
 	ectx, cancel := engineContext(ctx)
 	defer cancel()
@@ -640,8 +649,12 @@ func (s *Sessions) usage(root string) rules.Usage {
 // Recover runs at daemon start: a start, resume or input the daemon did not
 // see finish may have reached the engine, so it becomes unknown and nothing
 // retries it without the owner.
+// Old finished records are pruned then too.
 func (s *Sessions) Recover() error {
-	return s.Hub.Store.Update(func(st *vault.State) error {
+	var gone []vault.Session
+	var revoked []string
+	err := s.Hub.Store.Update(func(st *vault.State) error {
+		gone, revoked = prune(st, time.Now().UTC())
 		for i := range st.Sessions {
 			for j, p := range st.Sessions[i].Inputs {
 				if p.Outcome == inputSending {
@@ -656,6 +669,55 @@ func (s *Sessions) Recover() error {
 		}
 		return nil
 	})
+	if err == nil {
+		s.forget(gone, revoked)
+	}
+	return err
+}
+
+// prune drops the records of stopped, failed and unknown sessions unchanged
+// for sessionRetention and revokes their tokens; a repeated start with a
+// dropped op starts anew. An unknown session may still run: revoking cuts its
+// access, and forget logs it. A record whose token has a live child stays,
+// since revoking it would revoke the child.
+func prune(st *vault.State, now time.Time) (gone []vault.Session, revoked []string) {
+	live := func(parent string) func(vault.Agent) bool {
+		return func(a vault.Agent) bool { return a.Parent == parent && (a.Expires.IsZero() || now.Before(a.Expires)) }
+	}
+	// Newest first: a child session, started later, goes before its parent.
+	for i := len(st.Sessions) - 1; i >= 0; i-- {
+		r := st.Sessions[i]
+		if r.State != stateStopped && r.State != stateFailed && r.State != stateUnknown || now.Sub(r.Updated) < sessionRetention ||
+			r.Agent != "" && slices.ContainsFunc(st.Agents, live(r.Agent)) {
+			continue
+		}
+		revoked = append(revoked, st.RevokeAgent(r.Agent)...)
+		gone = append(gone, r)
+		st.Sessions = slices.Delete(st.Sessions, i, i+1)
+	}
+	return gone, revoked
+}
+
+// forget finishes a prune once it is saved: it denies what the revoked tokens
+// wait for, removes the engines' files and logs each dropped record.
+func (s *Sessions) forget(gone []vault.Session, revoked []string) {
+	if len(revoked) > 0 {
+		s.Hub.Approvals.DenyAgents(revoked)
+	}
+	for _, r := range gone {
+		var err error
+		if eng := s.Engines[r.Engine]; eng != nil {
+			err = eng.Forget(r)
+		}
+		detail := fmt.Sprintf("forgot session %s (engine %s, engine id %q), %s since %s", r.ID, r.Engine, r.EngineID, r.State, r.Updated.Format(time.DateOnly))
+		if r.Error != "" {
+			detail += ": " + r.Error
+		}
+		if err != nil {
+			detail += "; " + err.Error()
+		}
+		s.Hub.Audit.Add(hub.Event{Kind: "system", Server: s.Name(), Tool: "prune", Agent: r.Agent, Outcome: map[bool]string{true: "ok", false: "error"}[err == nil], Error: detail})
+	}
 }
 
 func (s *Sessions) view(r vault.Session) map[string]any {

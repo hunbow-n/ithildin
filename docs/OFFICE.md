@@ -156,6 +156,15 @@ side. Its tools are explicit scopes, which `*` does not reach. Rules:
 - Ithildin records each started session (engine, engine session id, agent,
   parameters) so a daemon restart keeps them; `chats__active` and session
   events show the agent.
+- A record that is `stopped`, `failed` or `unknown` and unchanged for 30
+  days is forgotten at daemon start or on the next `start`: its token is
+  revoked, its files with the token (`sessions/<id>.mcp.json`,
+  `sessions/<id>.settings.json`) are removed, and the audit log records it
+  with its engine id, state and error. An `unknown` session may still run;
+  it loses access to Ithildin. `starting`, `resuming` and `running` records
+  stay, and so does a record whose token issued a token that is still live
+  (a running child session, for one), since revoking it would revoke that
+  token too.
 - Claude Code starts through the Claude profile and Tunlock wrapper when they
   are set, directly otherwise (`ClaudeProfile.Direct()`).
 - A Claude background session is tracked by the short id `--bg` prints: it
@@ -225,7 +234,9 @@ the outcome by repeating the call; it never starts the action another way.
 
 - `start` with the same `op` returns the recorded session: `state` is
   `running`, `failed` (nothing started, the token is revoked) or `unknown`.
-  A repeat while the first start runs is refused as in progress.
+  A repeat while the first start runs is refused as in progress. Once the
+  record is forgotten (30 days, see Sessions), the same `op` is free and
+  starts a new session.
 - `send` with the same `key` returns `input: delivered`, or an error that
   names the unknown outcome; it never types the text twice.
 - `resume` has no key. Repeated, it returns a session the engine runs as

@@ -282,6 +282,20 @@ func (c *ClaudeEngine) writeConfig(s vault.Session) (mcpFile, settings string, e
 	return mcpFile, settings, err
 }
 
+// Forget removes the files writeConfig keeps for the session.
+func (c *ClaudeEngine) Forget(s vault.Session) error {
+	var errs []error
+	for _, name := range []string{s.ID + ".mcp.json", s.ID + ".settings.json"} {
+		path := filepath.Join(c.Dir, "sessions", name)
+		for _, p := range []string{path, path + ".tmp"} {
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (c *ClaudeEngine) writeSessionFile(name string, v any) (string, error) {
 	dir := filepath.Join(c.Dir, "sessions")
 	if err := os.MkdirAll(dir, 0o700); err != nil {

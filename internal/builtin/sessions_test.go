@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,6 +38,14 @@ type fakeEngine struct {
 	resumeErr error
 	onResume  func()
 	listed    map[string]string // what Locate finds: session id → engine id
+	forgot    []string          // sessions Forget was called for
+}
+
+func (e *fakeEngine) Forget(s vault.Session) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.forgot = append(e.forgot, s.ID)
+	return nil
 }
 
 func (e *fakeEngine) Waiting(_ context.Context, s vault.Session, run string) (bool, error) {
@@ -291,6 +300,63 @@ func TestSessionsFailedStartRevokesItsToken(t *testing.T) {
 	}
 	if e.store.Active(out["agent"].(string)) {
 		t.Fatal("a failed start must revoke the token it issued")
+	}
+}
+
+func TestSessionsPruneForgetsOldFinishedRecords(t *testing.T) {
+	e := newSessionsEnv(t)
+	e.s.Limits.StartsPerHour = 10
+	stop := e.approveAll(t)
+	ops := []string{"stopped", "failed", "unknown", "running", "fresh", "parent"}
+	ids, agentOf := map[string]string{}, map[string]string{}
+	for _, op := range ops {
+		out, err := e.call(e.owner, "start", e.startArgs(op))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[op], agentOf[op] = out["session"].(string), out["agent"].(string)
+	}
+	old := time.Now().Add(-sessionRetention - time.Hour)
+	if err := e.store.Update(func(st *vault.State) error {
+		for i := range st.Sessions {
+			r := &st.Sessions[i]
+			r.State = map[string]string{"failed": "failed", "unknown": "unknown", "running": "running"}[r.Op]
+			if r.State == "" {
+				r.State = "stopped"
+			}
+			if r.Op != "fresh" {
+				r.Updated = old
+			}
+		}
+		// A live token the parent session issued: revoking the parent would revoke it.
+		_, _, err := st.AddChild(agentOf["parent"], "worker", []string{"chats"}, nil, nil, 0)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+
+	e.open(t) // the daemon restarts and prunes
+	for _, op := range ops {
+		_, kept := e.s.find(func(r vault.Session) bool { return r.ID == ids[op] })
+		gone := op == "stopped" || op == "failed" || op == "unknown"
+		if kept == gone {
+			t.Errorf("%s: kept = %v", op, kept)
+		}
+		if gone && e.store.Active(agentOf[op]) || !gone && !e.store.Active(agentOf[op]) {
+			t.Errorf("%s: token active = %v", op, !gone)
+		}
+		if gone != slices.Contains(e.eng.forgot, ids[op]) {
+			t.Errorf("%s: engine files forgotten = %v", op, !gone)
+		}
+	}
+
+	// The op of a dropped record is free: its repeat is a new start.
+	e.s.Limits.StartsPerHour = 10
+	e.approveAll(t)
+	out, err := e.call(e.owner, "start", e.startArgs("stopped"))
+	if err != nil || out["session"] == ids["stopped"] || out["state"] != "running" {
+		t.Fatalf("repeat of a forgotten op = %v, %v", out, err)
 	}
 }
 
