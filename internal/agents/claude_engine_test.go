@@ -18,6 +18,9 @@ func TestClaudeStartArgs(t *testing.T) {
 	if n := len(args); args[n-2] != "--" || args[n-1] != "--do the task" {
 		t.Fatalf("the prompt must follow --: %q", args)
 	}
+	if i := slices.Index(args, "--setting-sources"); i < 0 || args[i+1] != "user" || !slices.Contains(args, "--strict-mcp-config") {
+		t.Fatalf("the folder's settings and MCP servers must not load: %q", args)
+	}
 	for _, want := range []string{"--restricted", "disableBypassPermissionsMode", "/b"} {
 		if !slices.ContainsFunc(args, func(a string) bool { return strings.Contains(a, want) }) {
 			t.Fatalf("missing %s in %q", want, args)

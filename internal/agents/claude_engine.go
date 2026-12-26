@@ -148,7 +148,11 @@ func findClaudeAgent(out, id string) (claudeAgent, error) {
 func ClaudeSessionName(id string) string { return "ithildin-" + id }
 
 func claudeStartArgs(s vault.Session, mcpConfig, prompt string) []string {
-	args := []string{"--bg", "--mcp-config", mcpConfig, "-n", ClaudeSessionName(s.ID), "--permission-mode", s.Mode}
+	// Folder settings, skills and .mcp.json are writable by agents and could
+	// answer permission prompts or reach MCP past the session's token: load
+	// user settings and the token's MCP only. Resume keeps both flags.
+	args := []string{"--bg", "--mcp-config", mcpConfig, "--strict-mcp-config", "--setting-sources", "user",
+		"-n", ClaudeSessionName(s.ID), "--permission-mode", s.Mode}
 	if s.Mode != "bypassPermissions" {
 		// The rules decided a level below 4: user settings must not raise it.
 		args = append(args, "--settings", `{"permissions":{"disableBypassPermissionsMode":"disable"}}`)
