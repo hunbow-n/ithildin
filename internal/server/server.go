@@ -51,6 +51,7 @@ type Daemon struct {
 	Sync     *chats.Syncer
 	Live     *chats.Live
 	Resolver *chats.ProjectResolver
+	Sessions *builtin.Sessions
 
 	table        *mask.Table
 	masker       atomic.Pointer[mask.Masker]
@@ -171,7 +172,7 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 	tg.Control = d.Control
 	d.Hub.AddBuiltin(tg)
 	sessions := &builtin.Sessions{Hub: d.Hub, Limits: rules.DefaultLimits, Engines: map[string]builtin.Engine{
-		"claude": &agents.ClaudeEngine{Env: d.agentEnv(), Dir: dir, MCPURL: d.mcpURL,
+		"claude": &agents.ClaudeEngine{Env: d.agentEnv(), Dir: dir, MCPURL: d.mcpURL, HookURL: d.claudeHookURL,
 			Active: func() string {
 				if name, ok := d.activeClaudeProfile(); ok {
 					return name
@@ -187,6 +188,7 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 		return nil, fmt.Errorf("agent sessions: %w", err)
 	}
 	d.Hub.AddBuiltin(sessions)
+	d.Sessions = sessions
 	if os.Getenv("ITHIL_CHATS") != "0" {
 		cs, err := chats.Open(filepath.Join(dir, "chats.ith"), store.DeriveKey("chats"))
 		if err != nil {
@@ -504,6 +506,7 @@ func (d *Daemon) Handler() http.Handler {
 	})
 	mux.Handle("/mcp", d.agentAuth(settled))
 	mux.Handle("GET /events", d.agentAuth(http.HandlerFunc(d.events)))
+	mux.Handle("POST "+claudeHookPath, d.agentAuth(http.HandlerFunc(d.claudePermission)))
 	mux.HandleFunc("/anthropic/{token}/", func(w http.ResponseWriter, r *http.Request) {
 		a, err := d.Store.Authenticate(r.PathValue("token"))
 		if err != nil || !a.Allows("proxy", "") {

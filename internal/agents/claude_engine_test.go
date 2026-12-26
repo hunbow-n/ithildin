@@ -2,6 +2,7 @@ package agents
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -14,20 +15,51 @@ import (
 
 func TestClaudeStartArgs(t *testing.T) {
 	s := vault.Session{ID: "s1", Mode: "plan", Restricted: true, Model: "haiku", AddDirs: []string{"/a", "/b"}}
-	args := claudeStartArgs(s, "/cfg.json", "--do the task")
+	args := claudeStartArgs(s, "/cfg.json", "/set.json", "--do the task")
 	if n := len(args); args[n-2] != "--" || args[n-1] != "--do the task" {
 		t.Fatalf("the prompt must follow --: %q", args)
 	}
 	if i := slices.Index(args, "--setting-sources"); i < 0 || args[i+1] != "user" || !slices.Contains(args, "--strict-mcp-config") {
 		t.Fatalf("the folder's settings and MCP servers must not load: %q", args)
 	}
-	for _, want := range []string{"--restricted", "disableBypassPermissionsMode", "/b"} {
-		if !slices.ContainsFunc(args, func(a string) bool { return strings.Contains(a, want) }) {
+	if i := slices.Index(args, "--settings"); i < 0 || args[i+1] != "/set.json" {
+		t.Fatalf("the session's settings file must be passed: %q", args)
+	}
+	for _, want := range []string{"--restricted", "/b"} {
+		if !slices.Contains(args, want) {
 			t.Fatalf("missing %s in %q", want, args)
 		}
 	}
-	s.Mode = "bypassPermissions"
-	if slices.ContainsFunc(claudeStartArgs(s, "/cfg.json", "p"), func(a string) bool { return strings.Contains(a, "disableBypass") }) {
+}
+
+func TestClaudeSettingsAskTheDaemon(t *testing.T) {
+	c, _ := fakeClaude(t, "")
+	read := func(s vault.Session) map[string]any {
+		_, path, err := c.writeConfig(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var v map[string]any
+		b, _ := os.ReadFile(path)
+		if err := json.Unmarshal(b, &v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	set := read(vault.Session{ID: "s1", Token: "ith_secret", Mode: "plan"})
+	hook := set["hooks"].(map[string]any)["PermissionRequest"].([]any)[0].(map[string]any)["hooks"].([]any)[0].(map[string]any)
+	if hook["type"] != "http" || hook["url"] != "http://127.0.0.1:1/hooks/claude/permission" ||
+		hook["headers"].(map[string]any)["Authorization"] != "Bearer ith_secret" {
+		t.Fatalf("hook = %v", hook)
+	}
+	// A failed or late hook must deny, and the approval queue (5 min) decides first.
+	if hook["onFailure"] != "block" || hook["timeout"].(float64) <= 300 {
+		t.Fatalf("hook = %v", hook)
+	}
+	if set["permissions"].(map[string]any)["disableBypassPermissionsMode"] != "disable" {
+		t.Fatal("below level 4 the settings must disable bypassPermissions")
+	}
+	if _, ok := read(vault.Session{ID: "s2", Mode: "bypassPermissions"})["permissions"]; ok {
 		t.Fatal("level 4 must not disable the mode it runs in")
 	}
 }
@@ -74,7 +106,8 @@ func fakeClaude(t *testing.T, script string) (*ClaudeEngine, string) {
 		t.Fatal(err)
 	}
 	c := &ClaudeEngine{Env: Env{Home: home}, Dir: filepath.Join(home, "ithildin"), MCPURL: func() string { return "http://127.0.0.1:1/mcp" },
-		Active: func() string { return "" }, Profile: func(string) (vault.ClaudeProfile, bool) { return vault.ClaudeProfile{}, false }}
+		HookURL: func() string { return "http://127.0.0.1:1/hooks/claude/permission" },
+		Active:  func() string { return "" }, Profile: func(string) (vault.ClaudeProfile, bool) { return vault.ClaudeProfile{}, false }}
 	return c, log
 }
 
@@ -90,13 +123,15 @@ esac`)
 	if err := c.Start(context.Background(), &s, "task"); err != nil || s.EngineID != "ab12cd34" {
 		t.Fatalf("start = %v, id %q", err, s.EngineID)
 	}
-	cfg := filepath.Join(c.Dir, "sessions", "s1.mcp.json")
-	st, err := os.Stat(cfg)
-	if err != nil || st.Mode().Perm() != 0o600 {
-		t.Fatalf("token file: %v %v", st, err)
-	}
-	if b, _ := os.ReadFile(cfg); !strings.Contains(string(b), "Bearer ith_secret") {
-		t.Fatal("the token file does not carry the session's token")
+	for _, name := range []string{"s1.mcp.json", "s1.settings.json"} {
+		cfg := filepath.Join(c.Dir, "sessions", name)
+		st, err := os.Stat(cfg)
+		if err != nil || st.Mode().Perm() != 0o600 {
+			t.Fatalf("token file %s: %v %v", name, st, err)
+		}
+		if b, _ := os.ReadFile(cfg); !strings.Contains(string(b), "Bearer ith_secret") {
+			t.Fatalf("%s does not carry the session's token", name)
+		}
 	}
 	if ok, err := c.Running(context.Background(), s); !ok || err != nil {
 		t.Fatalf("running = %v, %v", ok, err)
@@ -117,7 +152,7 @@ esac`)
 		t.Fatal("the token reached argv")
 	}
 	i := slices.IndexFunc(lines, func(l string) bool { return strings.Contains(l, "--resume") })
-	if i < 0 || !strings.Contains(lines[i], "--bg --resume ab12cd34-0000") || strings.Contains(lines[i], "--mcp-config") {
+	if i < 0 || !strings.Contains(lines[i], "--bg --resume ab12cd34-0000") || strings.Contains(lines[i], "--mcp-config") || strings.Contains(lines[i], "--settings") {
 		t.Fatalf("resume must pass the current transcript and no flags: %q", lines)
 	}
 }
@@ -144,8 +179,10 @@ func TestClaudeEngineStartOutcome(t *testing.T) {
 	if err == nil || errors.Is(err, vault.ErrUnknownOutcome) || !strings.Contains(err.Error(), "not trusted") {
 		t.Fatalf("a refused start must fail with claude's reason: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(c.Dir, "sessions", "s1.mcp.json")); !os.IsNotExist(err) {
-		t.Fatal("a refused start must not leave the token file")
+	for _, name := range []string{"s1.mcp.json", "s1.settings.json"} {
+		if _, err := os.Stat(filepath.Join(c.Dir, "sessions", name)); !os.IsNotExist(err) {
+			t.Fatalf("a refused start must not leave %s", name)
+		}
 	}
 
 	c, _ = fakeClaude(t, `exit 0`)
@@ -164,5 +201,30 @@ func TestClaudeEngineProtectedNeverStartsDirectly(t *testing.T) {
 	}
 	if _, err := os.Stat(log); !os.IsNotExist(err) {
 		t.Fatal("claude ran without a Tunlock route")
+	}
+}
+
+func TestClaudeEngineWaitingOnlyInItsLiveTranscript(t *testing.T) {
+	c, _ := fakeClaude(t, `echo '[{"id":"ab12cd34","sessionId":"ab12cd34-0000","pid":42},{"id":"99aa88bb","sessionId":"99aa88bb-0000","pid":43}]'`)
+	reg := filepath.Join(c.Env.Home, ".claude", "sessions")
+	if err := os.MkdirAll(reg, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	status := func(st string) {
+		if err := os.WriteFile(filepath.Join(reg, "42.json"), []byte(`{"pid":42,"sessionId":"ab12cd34-0000","status":"`+st+`","waitingFor":"permission prompt"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := vault.Session{ID: "s1", EngineID: "ab12cd34"}
+	status("waiting")
+	if w, err := c.Waiting(context.Background(), s, "ab12cd34-0000"); err != nil || !w {
+		t.Fatalf("own transcript, prompt open = %v %v", w, err)
+	}
+	status("busy")
+	if w, err := c.Waiting(context.Background(), s, "ab12cd34-0000"); err != nil || w {
+		t.Fatalf("own transcript, prompt answered = %v %v", w, err)
+	}
+	if _, err := c.Waiting(context.Background(), s, "99aa88bb-0000"); err == nil {
+		t.Fatal("a token must not name another session's transcript")
 	}
 }

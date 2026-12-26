@@ -949,6 +949,9 @@ func (h *Hub) EnforceScopes() {
 		return
 	}
 	h.Approvals.DenyMatching(func(p Pending) error {
+		if p.prompt {
+			return h.recheck(p)
+		}
 		cur, err := h.checkAuthAgent(vault.Agent{ID: p.AgentID()}, p.Server, p.Tool)
 		if err != nil {
 			return err
@@ -981,29 +984,41 @@ func (h *Hub) needsGate(cfg vault.Server) bool {
 // Approve queues a call a builtin decided to ask about from its arguments
 // and waits for the user; no decision before the timeout denies.
 func (h *Hub) Approve(ctx context.Context, agent vault.Agent, server, tool string, args json.RawMessage) error {
-	return h.approve(ctx, agent, server, tool, args, "")
+	return h.approve(ctx, agent, args, Pending{Server: server, Tool: tool})
 }
 
-func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool string, args json.RawMessage, toolUse string) error {
+// ApprovePrompt queues an engine's permission prompt of the agent's session,
+// bound to it, and waits for the user; no decision before the timeout
+// denies. A prompt is not an MCP call, so the token's scopes do not apply,
+// only that it is still valid.
+func (h *Hub) ApprovePrompt(ctx context.Context, agent vault.Agent, session, engine, tool string, args json.RawMessage) error {
+	return h.approve(ctx, agent, args, Pending{Server: engine, Tool: tool, Session: session, prompt: true})
+}
+
+// recheck is the authorization a queued call must still pass when decided.
+func (h *Hub) recheck(p Pending) error {
+	if p.prompt {
+		if _, ok := h.Store.ActiveAgent(p.agentID); !ok {
+			return ErrRevoked
+		}
+		return nil
+	}
+	_, err := h.checkAuthAgent(vault.Agent{ID: p.agentID}, p.Server, p.Tool)
+	return err
+}
+
+// approve queues p, filled with the agent and the masked preview of args.
+func (h *Hub) approve(ctx context.Context, agent vault.Agent, args json.RawMessage, p Pending) error {
 	start := time.Now()
 	ctx, cancel := bindRequestDone(ctx)
 	defer cancel()
-	p := Pending{
-		ID:      newApprovalID(),
-		Created: time.Now().UTC(),
-		Agent:   agent.Name,
-		Server:  server,
-		Tool:    tool,
-		Args:    h.preview(args),
-		ToolUse: toolUse,
-		agentID: agent.ID,
-	}
-	h.Audit.Add(Event{Kind: "approval", Agent: agent.Name, Server: server, Tool: tool, Outcome: "pending", Approval: p.ID})
+	p.ID, p.Created, p.Agent, p.Args, p.agentID = newApprovalID(), time.Now().UTC(), agent.Name, h.preview(args), agent.ID
+	h.Audit.Add(Event{Kind: "approval", Agent: agent.Name, Server: p.Server, Tool: p.Tool, Outcome: "pending", Approval: p.ID})
 	err := h.Approvals.Request(ctx, &p)
 	// The token may be revoked or narrowed after its call was authenticated
 	// but before it was queued, where RevokeAgent's denial does not reach it.
 	if h.Store != nil {
-		if aerr := h.checkAuth(agent, server, tool); aerr != nil {
+		if aerr := h.recheck(p); aerr != nil {
 			err = aerr
 		}
 	}
@@ -1020,11 +1035,14 @@ func (h *Hub) approve(ctx context.Context, agent vault.Agent, server, tool strin
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		outcome = "interrupted"
 		errDetail = "agent disconnected"
+		if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) && !errors.Is(cause, context.DeadlineExceeded) {
+			errDetail = cause.Error() // the caller said why it withdrew the call
+		}
 	case err != nil:
 		outcome = "error"
 		errDetail = err.Error()
 	}
-	h.Audit.Add(Event{Kind: "approval", Agent: agent.Name, Server: server, Tool: tool, Outcome: outcome, Error: errDetail, Millis: ms(start), Approval: p.ID})
+	h.Audit.Add(Event{Kind: "approval", Agent: agent.Name, Server: p.Server, Tool: p.Tool, Outcome: outcome, Error: errDetail, Millis: ms(start), Approval: p.ID})
 	return err
 }
 
@@ -1064,7 +1082,7 @@ func (h *Hub) callBuiltin(ctx context.Context, agent vault.Agent, b Builtin, too
 		return errResult(msg), nil
 	}
 	if ap, ok := b.(interface{ NeedsApproval(string) bool }); ok && ap.NeedsApproval(tool) {
-		if err := h.approve(ctx, agent, b.Name(), tool, args, toolUse); err != nil {
+		if err := h.approve(ctx, agent, args, Pending{Server: b.Name(), Tool: tool, ToolUse: toolUse}); err != nil {
 			return errResult(err.Error()), nil
 		}
 	}
@@ -1197,7 +1215,7 @@ func (h *Hub) callUpstream(ctx context.Context, agent vault.Agent, cfg vault.Ser
 
 	approved := false
 	if NeedsApproval(cur, t) {
-		if err := h.approve(ctx, agent, cfg.Name, t.Name, args, toolUse); err != nil {
+		if err := h.approve(ctx, agent, args, Pending{Server: cfg.Name, Tool: t.Name, ToolUse: toolUse}); err != nil {
 			outcome := "denied"
 			switch {
 			case errors.Is(err, ErrTimeout):

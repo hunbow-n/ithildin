@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
@@ -56,10 +55,7 @@ func (c *ClaudeEngine) Input(ctx context.Context, s vault.Session, text string) 
 	if e.PID == 0 {
 		return fmt.Errorf("Claude Code does not run session %s", s.EngineID)
 	}
-	conf := filepath.Join(c.Env.Home, ".claude")
-	if s.Profile != "" {
-		conf = vault.ClaudeProfileDir(c.Dir, s.Profile)
-	}
+	conf := c.configDir(s)
 	idle := func() error {
 		status, why, err := chats.ClaudeState(conf, e.PID)
 		switch {

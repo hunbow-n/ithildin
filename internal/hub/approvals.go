@@ -22,6 +22,7 @@ type Pending struct {
 	Session string    `json:"session,omitempty"` // "<source>:<id>" of the agent session, once known
 	ToolUse string    `json:"-"`                 // the agent's own call id (Claude Code's claudecode/toolUseId)
 	agentID string
+	prompt  bool // an engine's permission prompt, not an MCP call
 }
 
 // AgentID is the ID of the token that made the call.

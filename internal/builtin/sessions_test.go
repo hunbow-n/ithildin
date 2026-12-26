@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,7 +27,19 @@ type fakeEngine struct {
 	gate     chan struct{} // when set, Start waits for it
 	inputs   []string      // texts Input typed
 	inputErr error
+	run      string      // the conversation the session's process runs; "" runs any
+	answered atomic.Bool // the prompt was answered in the session: Waiting is false
+	routeErr error
 }
+
+func (e *fakeEngine) Waiting(_ context.Context, _ vault.Session, run string) (bool, error) {
+	if e.run != "" && run != e.run {
+		return false, errors.New("runs another conversation")
+	}
+	return !e.answered.Load(), nil
+}
+
+func (e *fakeEngine) CheckRoute(context.Context, vault.Session) error { return e.routeErr }
 
 func (e *fakeEngine) Input(_ context.Context, _ vault.Session, text string) error {
 	e.mu.Lock()

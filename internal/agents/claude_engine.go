@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/hunbow-n/ithildin/internal/chats"
 	"github.com/hunbow-n/ithildin/internal/tunlock"
 	"github.com/hunbow-n/ithildin/internal/vault"
 )
@@ -33,6 +34,8 @@ type ClaudeEngine struct {
 	Env    Env
 	Dir    string // Ithildin's home: profiles, and sessions/<id>.mcp.json
 	MCPURL func() string
+	// HookURL is where the session's PermissionRequest hook asks the daemon.
+	HookURL func() string
 	// Active names the Claude profile new sessions run under; "" while
 	// accounts are not split (~/.claude).
 	Active  func() string
@@ -48,28 +51,30 @@ func (c *ClaudeEngine) Start(ctx context.Context, s *vault.Session, prompt strin
 	if c.Active != nil {
 		s.Profile = c.Active()
 	}
-	file, err := c.writeMCP(*s)
+	mcpFile, settings, err := c.writeConfig(*s)
 	if err != nil {
 		return err
 	}
-	out, runErr := c.launch(ctx, *s, claudeStartArgs(*s, file, prompt)...)
+	out, runErr := c.launch(ctx, *s, claudeStartArgs(*s, mcpFile, settings, prompt)...)
 	if id, _ := parseBackgrounded(out); id != "" {
 		s.EngineID = id
 		return nil
 	}
 	if runErr == nil || ctx.Err() != nil {
-		// The session reads its config after claude returns: keep the file.
+		// The session reads its config after claude returns: keep the files.
 		return fmt.Errorf("%w: claude printed no session id: %s", vault.ErrUnknownOutcome, lastLine(out))
 	}
-	_ = os.Remove(file)
+	_ = os.Remove(mcpFile)
+	_ = os.Remove(settings)
 	return fmt.Errorf("claude did not start the session: %s", orErr(lastLine(out), runErr))
 }
 
 // Resume wakes the background session without flags, so it keeps its saved
-// options, the --mcp-config path included. Any flag would start a copy that
-// runs without the session's token.
+// options, the --mcp-config and --settings paths included (verified on
+// 2.1.352: it rereads both files). Any flag would start a copy that runs
+// without the session's token.
 func (c *ClaudeEngine) Resume(ctx context.Context, s vault.Session, prompt string) error {
-	if _, err := c.writeMCP(s); err != nil {
+	if _, _, err := c.writeConfig(s); err != nil {
 		return err
 	}
 	e, err := c.agent(ctx, s)
@@ -107,6 +112,38 @@ func (c *ClaudeEngine) Stop(ctx context.Context, s vault.Session) error {
 func (c *ClaudeEngine) Running(ctx context.Context, s vault.Session) (bool, error) {
 	e, err := c.agent(ctx, s)
 	return e.PID > 0, err
+}
+
+// Waiting checks that the session's live process runs transcript run, which
+// a permission hook names (the session's token alone could name another
+// session's), and reports whether Claude waits for an answer there.
+func (c *ClaudeEngine) Waiting(ctx context.Context, s vault.Session, run string) (bool, error) {
+	e, err := c.agent(ctx, s)
+	if err != nil {
+		return false, err
+	}
+	if e.PID == 0 || e.SessionID != run {
+		return false, fmt.Errorf("Claude Code does not run transcript %s in session %s", run, s.EngineID)
+	}
+	status, _, err := chats.ClaudeState(c.configDir(s), e.PID)
+	return status == "waiting", err
+}
+
+// configDir is the Claude config folder the session runs under.
+func (c *ClaudeEngine) configDir(s vault.Session) string {
+	if s.Profile != "" {
+		return vault.ClaudeProfileDir(c.Dir, s.Profile)
+	}
+	return filepath.Join(c.Env.Home, ".claude")
+}
+
+// CheckRoute repeats the route check of a start and starts nothing.
+func (c *ClaudeEngine) CheckRoute(ctx context.Context, s vault.Session) error {
+	_, done, err := c.command(ctx, s)
+	if err == nil {
+		done()
+	}
+	return err
 }
 
 // claudeAgent is one entry of `claude agents --json --all`. SessionID is the
@@ -147,16 +184,12 @@ func findClaudeAgent(out, id string) (claudeAgent, error) {
 // session's agent by it.
 func ClaudeSessionName(id string) string { return "ithildin-" + id }
 
-func claudeStartArgs(s vault.Session, mcpConfig, prompt string) []string {
+func claudeStartArgs(s vault.Session, mcpConfig, settings, prompt string) []string {
 	// Folder settings, skills and .mcp.json are writable by agents and could
 	// answer permission prompts or reach MCP past the session's token: load
 	// user settings and the token's MCP only. Resume keeps both flags.
 	args := []string{"--bg", "--mcp-config", mcpConfig, "--strict-mcp-config", "--setting-sources", "user",
-		"-n", ClaudeSessionName(s.ID), "--permission-mode", s.Mode}
-	if s.Mode != "bypassPermissions" {
-		// The rules decided a level below 4: user settings must not raise it.
-		args = append(args, "--settings", `{"permissions":{"disableBypassPermissionsMode":"disable"}}`)
-	}
+		"--settings", settings, "-n", ClaudeSessionName(s.ID), "--permission-mode", s.Mode}
 	if s.Restricted {
 		args = append(args, "--restricted")
 	}
@@ -182,20 +215,40 @@ func parseBackgrounded(out string) (id, copied string) {
 	return id, copied
 }
 
-// writeMCP keeps the session's token in a file only the user can read, at a
-// path that stays the same, since a resumed session rereads the saved path.
-func (c *ClaudeEngine) writeMCP(s vault.Session) (string, error) {
+// writeConfig keeps the session's token in files only the user can read,
+// at paths that stay the same, since a resumed session rereads the saved
+// paths: the MCP config, and the settings whose PermissionRequest hook asks
+// the daemon. docs/OFFICE.md → Engine permission prompts.
+func (c *ClaudeEngine) writeConfig(s vault.Session) (mcpFile, settings string, err error) {
+	auth := map[string]string{"Authorization": "Bearer " + s.Token}
+	mcpFile, err = c.writeSessionFile(s.ID+".mcp.json", map[string]any{"mcpServers": map[string]any{"ithildin": map[string]any{
+		"type": "http", "url": c.MCPURL(), "headers": auth}}})
+	if err != nil {
+		return "", "", err
+	}
+	set := map[string]any{"hooks": map[string]any{"PermissionRequest": []any{map[string]any{"matcher": "*", "hooks": []any{map[string]any{
+		"type": "http", "url": c.HookURL(), "headers": auth,
+		// Longer than the 5-minute approval timeout, so the queue decides.
+		// A hook that fails or times out denies the call (Claude Code 2.1.295+).
+		"timeout": 330, "onFailure": "block"}}}}}}
+	if s.Mode != "bypassPermissions" {
+		// The rules decided a level below 4: user settings must not raise it.
+		set["permissions"] = map[string]any{"disableBypassPermissionsMode": "disable"}
+	}
+	settings, err = c.writeSessionFile(s.ID+".settings.json", set)
+	return mcpFile, settings, err
+}
+
+func (c *ClaudeEngine) writeSessionFile(name string, v any) (string, error) {
 	dir := filepath.Join(c.Dir, "sessions")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	cfg := map[string]any{"mcpServers": map[string]any{"ithildin": map[string]any{
-		"type": "http", "url": c.MCPURL(), "headers": map[string]string{"Authorization": "Bearer " + s.Token}}}}
-	b, err := json.Marshal(cfg)
+	b, err := json.Marshal(v)
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(dir, s.ID+".mcp.json")
+	path := filepath.Join(dir, name)
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return "", err
