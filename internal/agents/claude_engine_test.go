@@ -142,7 +142,8 @@ func fakeClaude(t *testing.T, script string) (*ClaudeEngine, string) {
 		t.Fatal(err)
 	}
 	log := filepath.Join(home, "calls")
-	body := "#!/bin/sh\necho \"$PWD|$CLAUDE_CONFIG_DIR|$ANTHROPIC_API_KEY|$*\" >> " + log + "\n" + script
+	// --version answers before the log, so the calls a test checks stay the session's.
+	body := "#!/bin/sh\n[ \"$1\" = --version ] && { echo \"${FAKE_CLAUDE_VERSION:-2.1.352 (Claude Code)}\"; exit 0; }\necho \"$PWD|$CLAUDE_CONFIG_DIR|$ANTHROPIC_API_KEY|$*\" >> " + log + "\n" + script
 	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -229,6 +230,47 @@ func TestClaudeEngineStartOutcome(t *testing.T) {
 	c, _ = fakeClaude(t, `exit 0`)
 	if err := c.Start(context.Background(), &s, "task"); !errors.Is(err, vault.ErrUnknownOutcome) {
 		t.Fatalf("a start without an id may have launched the session: %v", err)
+	}
+}
+
+func TestClaudeVersionOK(t *testing.T) {
+	for out, ok := range map[string]bool{
+		"2.1.294 (Claude Code)\n":                 false,
+		"2.1.295 (Claude Code)\n":                 true,
+		"2.1.352 (Claude Code)\n":                 true,
+		"note: update ready\n3.0.0 (Claude Code)": true,
+		"2.0.999 (Claude Code)":                   false,
+		"":                                        false,
+		"garbage":                                 false,
+		"2.1 (Claude Code)":                       false,
+		"99999999999999999999.1.1 (Claude Code)":  false,
+	} {
+		if err := claudeVersionOK(out); (err == nil) != ok {
+			t.Errorf("%q: %v", out, err)
+		}
+	}
+	if err := claudeVersionOK("2.1.294 (Claude Code)"); err == nil || !strings.Contains(err.Error(), "2.1.294") || !strings.Contains(err.Error(), claudeMinVersion) {
+		t.Fatalf("the refusal must name the found and the needed version: %v", err)
+	}
+}
+
+func TestClaudeEngineRefusesAnOldClaude(t *testing.T) {
+	for _, v := range []string{"2.1.294 (Claude Code)", "nonsense"} {
+		c, log := fakeClaude(t, `echo "backgrounded · ab12cd34"`)
+		t.Setenv("FAKE_CLAUDE_VERSION", v)
+		s := vault.Session{ID: "s1", EngineID: "ab12cd34", Mode: "plan", Dir: t.TempDir()}
+		if err := c.Start(context.Background(), &s, "task"); err == nil || errors.Is(err, vault.ErrUnknownOutcome) {
+			t.Fatalf("start with %q = %v", v, err)
+		}
+		if err := c.Resume(context.Background(), s, ""); err == nil || errors.Is(err, vault.ErrUnknownOutcome) {
+			t.Fatalf("resume with %q = %v", v, err)
+		}
+		if _, err := os.Stat(log); !os.IsNotExist(err) {
+			t.Fatalf("claude ran past the version check with %q", v)
+		}
+		if _, err := os.Stat(filepath.Join(c.Dir, "sessions")); !os.IsNotExist(err) {
+			t.Fatalf("session files were written with %q", v)
+		}
 	}
 }
 

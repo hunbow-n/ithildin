@@ -384,6 +384,11 @@ Claude Code, verified on 2.1.352 (#97):
   error, a refused token, an answer other than 200 or an unreachable daemon
   denies the call, never runs it. Its timeout (330 s) is longer than the
   approval timeout (5 min), so no decision in time is a deny from the queue.
+- Before a start or a resume, Ithildin runs `claude --version` with the
+  session's binary and profile and refuses, starting nothing, a version
+  older than 2.1.295 or one it cannot read (#249): an older Claude may not
+  know `onFailure` and fall back to its own prompt, which nobody sees in a
+  `--bg` session.
 - The hook input has no tool call id. The token names the Ithildin session;
   its `session_id` must be the transcript the session's live process runs
   (`claude agents`), so a token cannot put its prompt on another session's

@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/hunbow-n/ithildin/internal/chats"
@@ -51,6 +53,9 @@ func (c *ClaudeEngine) Start(ctx context.Context, s *vault.Session, prompt strin
 	if c.Active != nil {
 		s.Profile = c.Active()
 	}
+	if err := c.checkVersion(ctx, *s); err != nil {
+		return err
+	}
 	mcpFile, settings, err := c.writeConfig(*s)
 	if err != nil {
 		return err
@@ -74,6 +79,9 @@ func (c *ClaudeEngine) Start(ctx context.Context, s *vault.Session, prompt strin
 // 2.1.352: it rereads both files). Any flag would start a copy that runs
 // without the session's token.
 func (c *ClaudeEngine) Resume(ctx context.Context, s vault.Session, prompt string) error {
+	if err := c.checkVersion(ctx, s); err != nil {
+		return err
+	}
 	if _, _, err := c.writeConfig(s); err != nil {
 		return err
 	}
@@ -272,7 +280,7 @@ func (c *ClaudeEngine) writeConfig(s vault.Session) (mcpFile, settings string, e
 	set := map[string]any{"hooks": map[string]any{"PermissionRequest": []any{map[string]any{"matcher": "*", "hooks": []any{map[string]any{
 		"type": "http", "url": c.HookURL(), "headers": auth,
 		// Longer than the 5-minute approval timeout, so the queue decides.
-		// A hook that fails or times out denies the call (Claude Code 2.1.295+).
+		// A hook that fails or times out denies the call (claudeMinVersion).
 		"timeout": 330, "onFailure": "block"}}}}}}
 	if s.Mode != "bypassPermissions" {
 		// The rules decided a level below 4: user settings must not raise it.
@@ -280,6 +288,51 @@ func (c *ClaudeEngine) writeConfig(s vault.Session) (mcpFile, settings string, e
 	}
 	settings, err = c.writeSessionFile(s.ID+".settings.json", set)
 	return mcpFile, settings, err
+}
+
+// claudeMinVersion is the oldest Claude Code whose hooks take onFailure:
+// "block"; an older one may run or hang a call whose permission hook fails.
+const claudeMinVersion = "2.1.295"
+
+var claudeVersionRe = regexp.MustCompile(`(?m)^(\d+\.\d+\.\d+) \(Claude Code\)\r?$`)
+
+// checkVersion refuses, before anything starts, a Claude Code older than
+// claudeMinVersion or one whose version cannot be read.
+func (c *ClaudeEngine) checkVersion(ctx context.Context, s vault.Session) error {
+	out, err := c.claude(ctx, s, "--version")
+	if err != nil {
+		return fmt.Errorf("cannot read the Claude Code version (%v); sessions need Claude Code %s or later", err, claudeMinVersion)
+	}
+	return claudeVersionOK(out)
+}
+
+func claudeVersionOK(out string) error {
+	m := claudeVersionRe.FindStringSubmatch(out)
+	var got []int
+	if m != nil {
+		got = versionParts(m[1])
+	}
+	if got == nil {
+		return fmt.Errorf("cannot read the Claude Code version from %q; sessions need Claude Code %s or later", lastLine(out), claudeMinVersion)
+	}
+	if slices.Compare(got, versionParts(claudeMinVersion)) < 0 {
+		return fmt.Errorf("Claude Code %s is older than %s, which sessions need for their permission hook; update Claude Code", m[1], claudeMinVersion)
+	}
+	return nil
+}
+
+// versionParts are the numbers of a version like 2.1.352, nil if one
+// does not fit an int.
+func versionParts(v string) []int {
+	var parts []int
+	for _, f := range strings.Split(v, ".") {
+		n, err := strconv.Atoi(f)
+		if err != nil {
+			return nil
+		}
+		parts = append(parts, n)
+	}
+	return parts
 }
 
 // Forget removes the files writeConfig keeps for the session.
