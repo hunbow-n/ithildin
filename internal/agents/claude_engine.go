@@ -146,12 +146,47 @@ func (c *ClaudeEngine) CheckRoute(ctx context.Context, s vault.Session) error {
 	return err
 }
 
+// Locate finds a session whose start outcome is unknown by the name it was
+// started with. A daemon that stopped mid-start did not record the profile,
+// so the active one is tried too. Two entries with the name are left
+// unresolved: Ithildin does not guess which one carries the token.
+func (c *ClaudeEngine) Locate(ctx context.Context, s *vault.Session) error {
+	profiles := []string{s.Profile}
+	if s.Profile == "" && c.Active != nil && c.Active() != "" {
+		profiles = append(profiles, c.Active())
+	}
+	for _, p := range profiles {
+		try := *s
+		try.Profile = p
+		out, err := c.claude(ctx, try, "agents", "--json", "--all")
+		if err != nil {
+			return fmt.Errorf("claude agents: %s", orErr(lastLine(out), err))
+		}
+		list, err := parseClaudeAgents(out)
+		if err != nil {
+			return err
+		}
+		var found []claudeAgent
+		for _, e := range list {
+			if e.Name == ClaudeSessionName(s.ID) {
+				found = append(found, e)
+			}
+		}
+		if len(found) == 1 {
+			s.EngineID, s.Profile = found[0].ID, p
+			return nil
+		}
+	}
+	return nil
+}
+
 // claudeAgent is one entry of `claude agents --json --all`. SessionID is the
 // current transcript: it changes on /clear while ID stays.
 type claudeAgent struct {
 	ID        string `json:"id"`
 	SessionID string `json:"sessionId"`
 	PID       int    `json:"pid"`
+	Name      string `json:"name"`
 }
 
 func (c *ClaudeEngine) agent(ctx context.Context, s vault.Session) (claudeAgent, error) {
@@ -163,13 +198,9 @@ func (c *ClaudeEngine) agent(ctx context.Context, s vault.Session) (claudeAgent,
 }
 
 func findClaudeAgent(out, id string) (claudeAgent, error) {
-	// Claude may print notices before the JSON array.
-	if i := strings.IndexByte(out, '['); i >= 0 {
-		out = out[i:]
-	}
-	var list []claudeAgent
-	if err := json.Unmarshal([]byte(out), &list); err != nil {
-		return claudeAgent{}, fmt.Errorf("claude agents: %w", err)
+	list, err := parseClaudeAgents(out)
+	if err != nil {
+		return claudeAgent{}, err
 	}
 	for _, e := range list {
 		if e.ID == id {
@@ -177,6 +208,18 @@ func findClaudeAgent(out, id string) (claudeAgent, error) {
 		}
 	}
 	return claudeAgent{}, nil
+}
+
+func parseClaudeAgents(out string) ([]claudeAgent, error) {
+	// Claude may print notices before the JSON array.
+	if i := strings.IndexByte(out, '['); i >= 0 {
+		out = out[i:]
+	}
+	var list []claudeAgent
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		return nil, fmt.Errorf("claude agents: %w", err)
+	}
+	return list, nil
 }
 
 // ClaudeSessionName is the name a session Ithildin starts carries in

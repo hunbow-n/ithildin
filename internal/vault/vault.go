@@ -211,7 +211,7 @@ type Session struct {
 	Effort       string   `json:"effort,omitempty"`
 	Instructions string   `json:"instructions,omitempty"`
 
-	State   string    `json:"state"` // starting | running | stopped | failed | unknown
+	State   string    `json:"state"` // starting | resuming | running | stopped | failed | unknown
 	Error   string    `json:"error,omitempty"`
 	Created time.Time `json:"created"`
 	Updated time.Time `json:"updated"`

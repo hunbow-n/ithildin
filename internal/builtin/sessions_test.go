@@ -27,16 +27,34 @@ type fakeEngine struct {
 	gate     chan struct{} // when set, Start waits for it
 	inputs   []string      // texts Input typed
 	inputErr error
-	run      string      // the conversation the session's process runs; "" runs any
-	answered atomic.Bool // the prompt was answered in the session: Waiting is false
+	run      string            // the conversation the session's process runs; "" runs any
+	runs     map[string]string // per session, over run
+	answered atomic.Bool       // the prompt was answered in the session: Waiting is false
 	routeErr error
+	// resumes counts the resumes that reached the engine; resumeErr fails them,
+	// and onResume runs inside each, as the engine works.
+	resumes   int
+	resumeErr error
+	onResume  func()
+	listed    map[string]string // what Locate finds: session id → engine id
 }
 
-func (e *fakeEngine) Waiting(_ context.Context, _ vault.Session, run string) (bool, error) {
-	if e.run != "" && run != e.run {
+func (e *fakeEngine) Waiting(_ context.Context, s vault.Session, run string) (bool, error) {
+	want := e.run
+	if r, ok := e.runs[s.ID]; ok {
+		want = r
+	}
+	if want != "" && run != want {
 		return false, errors.New("runs another conversation")
 	}
 	return !e.answered.Load(), nil
+}
+
+func (e *fakeEngine) Locate(_ context.Context, s *vault.Session) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s.EngineID = e.listed[s.ID]
+	return nil
 }
 
 func (e *fakeEngine) CheckRoute(context.Context, vault.Session) error { return e.routeErr }
@@ -68,11 +86,18 @@ func (e *fakeEngine) Start(_ context.Context, s *vault.Session, _ string) error 
 }
 
 func (e *fakeEngine) Resume(_ context.Context, s vault.Session, _ string) error {
+	if e.onResume != nil {
+		e.onResume()
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.resumes++
+	if e.resumeErr != nil && !errors.Is(e.resumeErr, vault.ErrUnknownOutcome) {
+		return e.resumeErr // refused before resuming
+	}
 	e.tokens = append(e.tokens, s.Token)
 	e.running[s.ID] = true
-	return nil
+	return e.resumeErr
 }
 
 func (e *fakeEngine) Stop(_ context.Context, s vault.Session) error {

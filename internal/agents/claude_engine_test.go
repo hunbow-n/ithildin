@@ -91,6 +91,27 @@ func TestFindClaudeAgent(t *testing.T) {
 	}
 }
 
+func TestClaudeEngineLocatesAnUnknownStartByName(t *testing.T) {
+	// The active profile lists the session; ~/.claude lists another one.
+	c, _ := fakeClaude(t, `case "$CLAUDE_CONFIG_DIR" in
+*/work/config) echo '[{"id":"ab12cd34","name":"ithildin-s1","state":"running","pid":42},{"id":"99aa88bb","name":"ithildin-s2"},{"id":"77aa88bb","name":"ithildin-s2"}]';;
+*) echo '[{"id":"11112222","name":"ithildin-s9"}]';;
+esac`)
+	c.Active = func() string { return "work" }
+	s := vault.Session{ID: "s1"}
+	if err := c.Locate(context.Background(), &s); err != nil || s.EngineID != "ab12cd34" || s.Profile != "work" {
+		t.Fatalf("locate = %v, %+v", err, s)
+	}
+	twice := vault.Session{ID: "s2", Profile: "work"}
+	if err := c.Locate(context.Background(), &twice); err != nil || twice.EngineID != "" {
+		t.Fatalf("two entries with one name must stay unresolved: %v, %+v", err, twice)
+	}
+	none := vault.Session{ID: "s3"}
+	if err := c.Locate(context.Background(), &none); err != nil || none.EngineID != "" || none.Profile != "" {
+		t.Fatalf("a session no profile lists = %v, %+v", err, none)
+	}
+}
+
 // fakeClaude installs a claude script in a fake home: it logs its
 // arguments, working folder and profile, and answers like claude 2.1.352.
 func fakeClaude(t *testing.T, script string) (*ClaudeEngine, string) {

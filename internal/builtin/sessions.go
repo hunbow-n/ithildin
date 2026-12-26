@@ -43,10 +43,16 @@ type Engine interface {
 	Waiting(ctx context.Context, s vault.Session, run string) (bool, error)
 	// CheckRoute repeats the route check of a start and starts nothing.
 	CheckRoute(ctx context.Context, s vault.Session) error
+	// Locate looks for the session in the engine's own records after a start
+	// whose outcome is unknown, and sets the engine's fields of the record
+	// (EngineID, Profile) when it finds exactly one; EngineID stays empty
+	// otherwise.
+	Locate(ctx context.Context, s *vault.Session) error
 }
 
 const (
 	stateStarting = "starting"
+	stateResuming = "resuming"
 	stateRunning  = "running"
 	stateStopped  = "stopped"
 	stateFailed   = "failed"
@@ -293,15 +299,27 @@ func (s *Sessions) control(ctx context.Context, caller vault.Agent, tool string,
 		return nil, err
 	}
 	defer s.release(rec.ID)
-	if rec.EngineID == "" {
-		return nil, fmt.Errorf("session %q is %s and has nothing to %s: %s", rec.ID, rec.State, tool, rec.Error)
-	}
 	eng := s.Engines[rec.Engine]
 	if eng == nil {
 		return nil, fmt.Errorf("engine %q is not available", rec.Engine)
 	}
 	ectx, cancel := engineContext(ctx)
 	defer cancel()
+	if rec.EngineID == "" && rec.State == stateUnknown {
+		// The start may have run before Ithildin saw its id: ask the engine.
+		found := rec
+		if err := eng.Locate(ectx, &found); err != nil {
+			return nil, err
+		}
+		if found.EngineID != "" {
+			if rec, err = s.update(rec.ID, func(r *vault.Session) { r.EngineID, r.Profile = found.EngineID, found.Profile }); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if rec.EngineID == "" {
+		return nil, fmt.Errorf("session %q is %s and has nothing to %s: %s", rec.ID, rec.State, tool, rec.Error)
+	}
 
 	if tool == "stop" {
 		if rec.State == stateStopped {
@@ -345,15 +363,28 @@ func (s *Sessions) control(ctx context.Context, caller vault.Agent, tool string,
 	}
 	spec := recSpec(rec, a.Scopes)
 	preview := map[string]any{"session": rec.ID, "engine": rec.Engine, "mode": rec.Mode, "dir": rec.Dir, "prompt": in.Prompt}
-	release, err := s.decide(ctx, caller, init, in.ForAgent != "", tool, rules.Request{Action: rules.Resume, Spec: spec, Prev: &spec}, preview)
+	// After an unknown outcome the earlier resume may have delivered its prompt.
+	unknown := rec.State == stateUnknown
+	release, err := s.decide(ctx, caller, init, in.ForAgent != "", tool, rules.Request{Action: rules.Resume, Spec: spec, Prev: &spec, Unknown: unknown}, preview)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
+	// Recorded before resuming, so a daemon that stops mid-way leaves it unknown.
+	prev := rec
+	if _, err := s.update(rec.ID, func(r *vault.Session) { r.State = stateResuming }); err != nil {
+		return nil, err
+	}
 	if err := eng.Resume(ectx, rec, in.Prompt); err != nil {
-		if errors.Is(err, vault.ErrUnknownOutcome) {
-			_, _ = s.update(rec.ID, func(r *vault.Session) { r.State, r.Error = stateUnknown, err.Error() })
-		}
+		_, _ = s.update(rec.ID, func(r *vault.Session) {
+			if errors.Is(err, vault.ErrUnknownOutcome) {
+				r.State, r.Error = stateUnknown, err.Error()
+			} else if prev.State == stateRunning { // the engine runs nothing: the session was lost
+				r.State, r.Error = stateStopped, err.Error()
+			} else { // nothing resumed: the session is as it was
+				r.State, r.Error = prev.State, prev.Error
+			}
+		})
 		return nil, err
 	}
 	rec, err = s.update(rec.ID, func(r *vault.Session) { r.State, r.Error = stateRunning, "" })
@@ -597,7 +628,7 @@ func (s *Sessions) usage(root string) rules.Usage {
 			if r.Created.After(hourAgo) {
 				u.StartedLastHour++
 			}
-			if r.State == stateStarting || r.State == stateRunning || r.State == stateUnknown {
+			if r.State == stateStarting || r.State == stateResuming || r.State == stateRunning || r.State == stateUnknown {
 				u.Running++
 			}
 		}
@@ -606,9 +637,9 @@ func (s *Sessions) usage(root string) rules.Usage {
 	return u
 }
 
-// Recover runs at daemon start: a start or input the daemon did not see
-// finish may have reached the engine, so it becomes unknown and nothing
-// retries it.
+// Recover runs at daemon start: a start, resume or input the daemon did not
+// see finish may have reached the engine, so it becomes unknown and nothing
+// retries it without the owner.
 func (s *Sessions) Recover() error {
 	return s.Hub.Store.Update(func(st *vault.State) error {
 		for i := range st.Sessions {
@@ -618,10 +649,9 @@ func (s *Sessions) Recover() error {
 					st.Sessions[i].Inputs[j].Error = "Ithildin stopped while typing the input; whether it arrived is unknown"
 				}
 			}
-			if st.Sessions[i].State == stateStarting {
-				st.Sessions[i].State = stateUnknown
-				st.Sessions[i].Error = "Ithildin stopped while the session was starting; whether it runs is unknown"
-				st.Sessions[i].Updated = time.Now().UTC()
+			if r := &st.Sessions[i]; r.State == stateStarting || r.State == stateResuming {
+				r.Error = "Ithildin stopped while the session was " + r.State + "; whether it runs is unknown"
+				r.State, r.Updated = stateUnknown, time.Now().UTC()
 			}
 		}
 		return nil
