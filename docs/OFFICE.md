@@ -218,6 +218,47 @@ side. Its tools are explicit scopes, which `*` does not reach. Rules:
   for the owner's approval, whatever its key. Only a hash of the text is
   kept. Each outcome goes to the log with the agent.
 
+### Checking an outcome
+
+A client that lost an answer, or talks to a daemon that restarted, checks
+the outcome by repeating the call; it never starts the action another way.
+
+- `start` with the same `op` returns the recorded session: `state` is
+  `running`, `failed` (nothing started, the token is revoked) or `unknown`.
+  A repeat while the first start runs is refused as in progress.
+- `send` with the same `key` returns `input: delivered`, or an error that
+  names the unknown outcome; it never types the text twice.
+- `resume` has no key. Repeated, it returns a session the engine runs as
+  is, so a repeat of a resume that ran gets `running`; a prompt to a running
+  session is refused, and the session's transcript tells whether the
+  earlier prompt arrived.
+- `unknown` means the engine may have acted: Claude did not confirm, or
+  Ithildin stopped mid-way (`Recover` turns `starting`, `resuming` and an
+  input being typed into `unknown` at daemon start). The `error` field says
+  which. Nothing retries it on its own: the next resume or send of that
+  session waits for the owner's approval, and an unknown start is not
+  started again.
+- A start that is `unknown` without an engine id is looked up by its name in
+  Claude's registry (`ithildin-<id>`, `claude agents --json --all`) on the
+  next resume or stop, in the active profile too. Exactly one match gives
+  the session its id; otherwise it stays `unknown`, and the owner revokes
+  its token if it should not run.
+- A resume the engine refuses for a session recorded as `running` makes it
+  `stopped` with the engine's reason: the session was lost.
+- An engine permission prompt belongs to the hook's open request. When the
+  session's process or Ithildin goes away, the request closes, the prompt
+  leaves the queue, and a decision made on an old card (the app, Telegram)
+  reaches nothing. A prompt of another conversation, an older one included,
+  is refused.
+- A protected session (#151) keeps `protected` across restarts. A route
+  that fails the check before an action refuses it with nothing sent; one
+  lost during an input makes it `unknown`. Ithildin never retries through
+  another route or directly.
+
+These cases are replayed on a fake engine in
+`internal/builtin/sessions_replay_test.go`, without accounts or network.
+What the route guarantees for traffic is checked by the live run of #151.
+
 Ithildin does not know who wrote the text it types. An agent system uses
 this channel only for the owner's tasks; a message from one agent to
 another goes back as the result of that agent's tool, not as typed input.
@@ -277,6 +318,7 @@ Default table:
 | Issue a child token | allow (narrowed) | allow (narrowed) |
 | Send input, stop | allow | allow |
 | Send input after an unknown outcome | ask | ask |
+| Resume after an unknown outcome | ask | ask |
 | Resume with the same or narrower parameters | allow | allow |
 | New session, level ≤ 3, folder inside roots | ask | ask |
 | Widen mode, folder, engine, level or scopes on resume | ask | deny |

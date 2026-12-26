@@ -21,6 +21,7 @@ func (promptEngine) Stop(context.Context, vault.Session) error            { retu
 func (promptEngine) Running(context.Context, vault.Session) (bool, error) { return true, nil }
 func (promptEngine) Input(context.Context, vault.Session, string) error   { return nil }
 func (promptEngine) CheckRoute(context.Context, vault.Session) error      { return nil }
+func (promptEngine) Locate(context.Context, *vault.Session) error         { return nil }
 func (p promptEngine) Waiting(_ context.Context, _ vault.Session, run string) (bool, error) {
 	if run != p.run {
 		return false, context.Canceled
