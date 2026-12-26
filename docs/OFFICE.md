@@ -258,9 +258,13 @@ with write access to that folder can plant. So the adapter:
 - always passes the mode, and below level 4 disables `bypassPermissions`
   with `--settings` (`permissions.disableBypassPermissionsMode`);
 - passes `--strict-mcp-config`, so the session reaches MCP only through
-  its own Ithildin token;
-- for a session an agent initiated, loads user settings only
-  (`--setting-sources user`), never the folder's;
+  its own Ithildin token, not the folder's `.mcp.json`;
+- loads user settings only (`--setting-sources user`), never the
+  folder's settings or skills, for every session: a resume cannot pass
+  flags, so a session started by the calling token and later resumed
+  for an agent would otherwise reload what that agent planted. Settings
+  passed with `--settings` and managed settings still apply. Claude Code
+  2.1.352 keeps both flags on a resume without flags;
 - starts the session in the folder with symlinks resolved, as checked.
 
 Default table:
