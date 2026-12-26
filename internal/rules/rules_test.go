@@ -118,6 +118,7 @@ func TestDecide(t *testing.T) {
 		{"read", base(Read, true, nil), Allow, "read"},
 		{"issue", base(Issue, true, nil), Allow, "issue"},
 		{"input", base(Input, true, nil), Allow, "input"},
+		{"input after an unknown outcome asks", base(Input, true, func(r *Request) { r.Unknown = true }), Ask, "input-after-unknown"},
 		{"stop", base(Stop, true, nil), Allow, "stop"},
 		{"unknown action denied", base("delete", false, nil), Deny, "no-rule"},
 	} {

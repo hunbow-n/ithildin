@@ -205,7 +205,7 @@ func TestDenyScopes(t *testing.T) {
 	if !a.Allows("sentry", "search") || !a.Allows("newserver", "any_tool") {
 		t.Error("[" + strings.Join(a.Scopes, ",") + "] blocked other servers")
 	}
-	if a.Allows("ithil", "issue_agent") {
+	if a.Allows("ithil", "issue_agent") || a.Allows("sessions", "send") {
 		t.Error("explicit tool reachable via *")
 	}
 	if a.UsesServer("gitlab") || !a.UsesServer("sentry") {

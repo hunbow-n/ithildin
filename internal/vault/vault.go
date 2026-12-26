@@ -178,9 +178,10 @@ type State struct {
 	Sessions []Session `json:"sessions,omitempty"`
 }
 
-// ErrUnknownOutcome, wrapped by an engine error, means the process may have
-// started: the session record says so and nothing retries it.
-var ErrUnknownOutcome = errors.New("the engine may have started the session")
+// ErrUnknownOutcome, wrapped by an engine error, means the engine may have
+// acted (started the session, delivered the input): the session record says
+// so and nothing retries it.
+var ErrUnknownOutcome = errors.New("the outcome is unknown: the engine may have acted")
 
 // Session is an agent session Ithildin started for an agent system. It keeps
 // the session's own child token so every resume can pass it again; the
@@ -214,6 +215,18 @@ type Session struct {
 	Error   string    `json:"error,omitempty"`
 	Created time.Time `json:"created"`
 	Updated time.Time `json:"updated"`
+
+	Inputs []SessionInput `json:"inputs,omitempty"` // recent sessions__send deliveries, oldest first
+}
+
+// SessionInput is one text sent into a session. Only its hash is kept.
+type SessionInput struct {
+	Key     string    `json:"key"`   // the sender's key: a repeat returns this outcome
+	Owner   string    `json:"owner"` // the initiator; keys are per initiator
+	Hash    string    `json:"hash"`
+	Outcome string    `json:"outcome"` // sending | delivered | unknown
+	Error   string    `json:"error,omitempty"`
+	At      time.Time `json:"at"`
 }
 
 func defaultState() *State {

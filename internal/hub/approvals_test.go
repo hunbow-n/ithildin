@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -135,5 +137,31 @@ func TestApprovalKeepsToolUseID(t *testing.T) {
 	h.Approvals.Decide(id, true)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+type unknownBuiltin struct{ approvalBuiltin }
+
+func (unknownBuiltin) NeedsApproval(string) bool { return false }
+func (unknownBuiltin) Call(context.Context, vault.Agent, string, json.RawMessage) (*mcp.CallToolResult, error) {
+	return nil, fmt.Errorf("%w: no confirmation", vault.ErrUnknownOutcome)
+}
+
+func TestBuiltinUnknownOutcomeIsLoggedAsUnknown(t *testing.T) {
+	h := newTestHub(t)
+	audit, err := OpenAudit(filepath.Join(t.TempDir(), "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Audit = audit
+	agent, _, err := h.Store.AddAgent("office", []string{"*"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.callBuiltin(context.Background(), agent, unknownBuiltin{}, "send", json.RawMessage(`{}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if ev := audit.Recent(1); len(ev) != 1 || ev[0].Outcome != "unknown" || ev[0].Agent != "office" {
+		t.Fatalf("logged %+v, want outcome unknown with the agent", ev)
 	}
 }

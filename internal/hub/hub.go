@@ -1089,6 +1089,9 @@ func (h *Hub) callBuiltin(ctx context.Context, agent vault.Agent, b Builtin, too
 	ev := Event{Kind: "tool", Agent: agent.Name, Server: b.Name(), Tool: tool, Outcome: "ok", Millis: ms(start), ArgBytes: len(args)}
 	if err != nil {
 		ev.Outcome, ev.Error = "error", h.sanitizeDiag(err.Error())
+		if errors.Is(err, vault.ErrUnknownOutcome) {
+			ev.Outcome = "unknown" // the builtin may have acted, e.g. typed into a session
+		}
 		h.Audit.Add(ev)
 		return errResult(ev.Error), nil
 	}
