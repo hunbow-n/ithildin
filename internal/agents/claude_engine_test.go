@@ -64,6 +64,26 @@ func TestClaudeSettingsAskTheDaemon(t *testing.T) {
 	}
 }
 
+func TestClaudeForgetRemovesTheTokenFiles(t *testing.T) {
+	c, _ := fakeClaude(t, "")
+	s := vault.Session{ID: "s1", Token: "ith_secret", Mode: "plan"}
+	mcpFile, settings, err := c.writeConfig(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Forget(s); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{mcpFile, settings} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("%s is left: %v", p, err)
+		}
+	}
+	if err := c.Forget(s); err != nil {
+		t.Fatalf("forgetting twice: %v", err)
+	}
+}
+
 func TestParseBackgrounded(t *testing.T) {
 	// Output of claude 2.1.352.
 	id, copied := parseBackgrounded("Starting background service…\nbackgrounded · 330a3fc1 · spike-A\n  claude agents             list sessions\n")

@@ -173,8 +173,7 @@ type State struct {
 	Settings       Settings                 `json:"settings"`
 	Mask           json.RawMessage          `json:"mask,omitempty"`
 	ClaudeProfiles map[string]ClaudeProfile `json:"claude_profiles,omitempty"`
-	// shortcut: records are never pruned; drop old stopped and failed ones
-	// (revoking their tokens) once the list slows saves down.
+	// Finished records are pruned after a while (internal/builtin → prune).
 	Sessions []Session `json:"sessions,omitempty"`
 }
 

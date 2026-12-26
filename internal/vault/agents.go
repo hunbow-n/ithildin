@@ -784,20 +784,31 @@ func (s *Store) RevokeAgent(nameOrID, under string) ([]string, error) {
 		if i < 0 || under != "" && !descends(st.Agents, st.Agents[i], under) {
 			return fmt.Errorf("no agent %q", nameOrID)
 		}
-		drop := map[string]bool{st.Agents[i].ID: true}
-		// A child is always appended after its parent, so one pass finds every descendant.
-		for _, a := range st.Agents {
-			if drop[a.Parent] {
-				drop[a.ID] = true
-			}
-		}
-		st.Agents = slices.DeleteFunc(st.Agents, func(a Agent) bool { return drop[a.ID] })
-		for id := range drop {
-			gone = append(gone, id)
-		}
+		gone = st.RevokeAgent(st.Agents[i].ID)
 		return nil
 	})
 	return gone, err
+}
+
+// RevokeAgent removes the agent with this ID and all its descendants and
+// returns their IDs; none when there is no such agent.
+func (st *State) RevokeAgent(id string) []string {
+	if !slices.ContainsFunc(st.Agents, func(a Agent) bool { return a.ID == id }) {
+		return nil
+	}
+	drop := map[string]bool{id: true}
+	// A child is always appended after its parent, so one pass finds every descendant.
+	for _, a := range st.Agents {
+		if drop[a.Parent] {
+			drop[a.ID] = true
+		}
+	}
+	st.Agents = slices.DeleteFunc(st.Agents, func(a Agent) bool { return drop[a.ID] })
+	var gone []string
+	for id := range drop {
+		gone = append(gone, id)
+	}
+	return gone
 }
 
 // descends reports whether a was issued by ancestor, directly or deeper.
