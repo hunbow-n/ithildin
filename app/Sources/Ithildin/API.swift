@@ -160,6 +160,26 @@ struct Pending: Codable, Identifiable, Hashable {
     var tool: String
     var args: String
     var created: Date
+    /// Set for an owner question (Claude's AskUserQuestion), masked; answered, never allowed.
+    var questions: [PendingQuestion]?
+}
+
+struct PendingQuestion: Codable, Hashable {
+    var question: String
+    var header: String?
+    var multiSelect: Bool?
+    var options: [PendingOption]
+}
+
+struct PendingOption: Codable, Hashable {
+    var label: String
+    var description: String?
+}
+
+/// One answer to a PendingQuestion: option indexes (the labels the app sees are masked) and the owner's own text.
+struct QuestionReply: Codable {
+    var options: [Int]
+    var text: String
 }
 
 /// A running agent session from /api/sessions.

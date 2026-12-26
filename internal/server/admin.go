@@ -444,11 +444,33 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			fail(w, 400, err)
 			return
 		}
+		if in.Allow && d.Hub.Approvals.NeedsAnswer(r.PathValue("id")) {
+			fail(w, 400, hub.ErrNeedsAnswer)
+			return
+		}
 		if !d.Hub.Approvals.Decide(r.PathValue("id"), in.Allow) {
 			fail(w, 404, fmt.Errorf("no pending call %q: already decided or expired", r.PathValue("id")))
 			return
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+	// Answers a question in the queue: one reply per question, in order.
+	h("POST /api/approvals/{id}/answer", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Answers []hub.Reply `json:"answers"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		switch err := d.Hub.Approvals.Answer(r.PathValue("id"), in.Answers); {
+		case errors.Is(err, hub.ErrNotPending):
+			fail(w, 404, fmt.Errorf("no pending question %q: already answered or expired", r.PathValue("id")))
+		case err != nil:
+			fail(w, 400, err)
+		default:
+			writeJSON(w, 200, map[string]bool{"ok": true})
+		}
 	})
 
 	h("GET /api/activity", func(w http.ResponseWriter, r *http.Request) {

@@ -165,3 +165,44 @@ func TestBuiltinUnknownOutcomeIsLoggedAsUnknown(t *testing.T) {
 		t.Fatalf("logged %+v, want outcome unknown with the agent", ev)
 	}
 }
+
+func TestQuestionIsAnsweredNotAllowed(t *testing.T) {
+	a := NewApprovals()
+	qs := []Question{
+		{Question: "Which color?", Options: []Option{{Label: "Blue"}, {Label: "Red"}}},
+		{Question: "Which parts?", MultiSelect: true, Options: []Option{{Label: "api"}, {Label: "app"}}},
+	}
+	done := make(chan *Pending, 1)
+	go func() {
+		p := &Pending{Tool: "AskUserQuestion", asks: qs}
+		if err := a.Request(context.Background(), p); err != nil {
+			t.Error(err)
+		}
+		done <- p
+	}()
+	id := waitQueued(t, a)
+	if a.Decide(id, true) || !a.NeedsAnswer(id) {
+		t.Fatal("a plain allow resolved a question")
+	}
+	for name, r := range map[string][]Reply{
+		"one answer for two questions": {{Options: []int{0}}},
+		"no option there":              {{Options: []int{2}}, {Options: []int{0}}},
+		"two answers to a single":      {{Options: []int{0}, Text: "green"}, {Options: []int{0}}},
+		"nothing chosen":               {{Options: []int{0}}, {Text: "  "}},
+		"the same option twice":        {{Options: []int{0}}, {Options: []int{1, 1}}},
+	} {
+		if err := a.Answer(id, r); err == nil || errors.Is(err, ErrNotPending) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if err := a.Answer(id, []Reply{{Text: " Green "}, {Options: []int{1, 0}, Text: "docs"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Answer(id, []Reply{{Options: []int{0}}, {Options: []int{0}}}); !errors.Is(err, ErrNotPending) {
+		t.Errorf("second answer = %v", err)
+	}
+	p := <-done
+	if p.Answers["Which color?"] != "Green" || p.Answers["Which parts?"] != "app, api, docs" {
+		t.Errorf("answers = %v", p.Answers)
+	}
+}
