@@ -468,4 +468,10 @@ func (m *Masker) unmask(text string, jsonEscape bool) string {
 
 // Register adds a known value, such as a secret from the vault, so it is
 // masked wherever it appears.
-func (m *Masker) Register(t Type, value string) string { return m.table.Token(t, value) }
+func (m *Masker) Register(t Type, value string) string {
+	tok := m.table.Token(t, value)
+	if t == Secret {
+		m.table.Pin(value)
+	}
+	return tok
+}
