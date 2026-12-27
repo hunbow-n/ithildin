@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -45,14 +47,20 @@ type watchedEvent struct {
 	source     string
 }
 
-// sessionWatch polls running sessions for GET /events subscribers: only while
-// one is connected, every eventStep, and at once when the approval queue
-// changes. All subscribers share one poll.
+// sessionWatch polls running sessions for GET /events and GET /api/events
+// subscribers: only while one is connected, every eventStep, and at once when
+// the approval queue changes. All subscribers share one poll.
 type sessionWatch struct {
 	mu   sync.Mutex
 	subs map[chan watchedEvent]bool
 	last map[string]watchedEvent
 	stop chan struct{} // the running poll's; nil while none runs
+
+	// The admin stream gets the whole list as GET /api/sessions returns it:
+	// rows of one session open in two processes share a key (#271).
+	lists   map[chan struct{}]bool // each is told the list changed; it reads list
+	list    []byte                 // the last poll's list as JSON; nil before the first
+	listKey []byte                 // the same without last, which changes on every write
 }
 
 func (w *sessionWatch) projectKeyOf(sessionRef string) (string, bool) {
@@ -74,10 +82,7 @@ func (d *Daemon) subscribe() (<-chan watchedEvent, func()) {
 	if w.subs == nil {
 		w.subs = map[chan watchedEvent]bool{}
 	}
-	if w.stop == nil {
-		w.stop, w.last = make(chan struct{}), map[string]watchedEvent{}
-		go d.watchSessions(w.stop)
-	}
+	d.startWatch()
 	for _, ev := range sortedWatchedEvents(w.last) {
 		ch <- ev
 	}
@@ -92,11 +97,52 @@ func (d *Daemon) subscribe() (<-chan watchedEvent, func()) {
 	}
 }
 
+// subscribeList returns a channel that is told when the session list
+// changes, at once when a list is already known; sessionList reads it. The
+// channel is closed when the daemon stops.
+func (d *Daemon) subscribeList() (<-chan struct{}, func()) {
+	w := &d.watch
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	ch := make(chan struct{}, 1)
+	if w.lists == nil {
+		w.lists = map[chan struct{}]bool{}
+	}
+	d.startWatch()
+	if w.list != nil {
+		ch <- struct{}{}
+	}
+	w.lists[ch] = true
+	return ch, func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.lists[ch] {
+			delete(w.lists, ch)
+			w.idle()
+		}
+	}
+}
+
+func (w *sessionWatch) sessionList() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.list
+}
+
+// startWatch starts the poll unless it runs. Called with mu held.
+func (d *Daemon) startWatch() {
+	w := &d.watch
+	if w.stop == nil {
+		w.stop, w.last = make(chan struct{}), map[string]watchedEvent{}
+		go d.watchSessions(w.stop)
+	}
+}
+
 // idle stops the poll when no subscriber is left. Called with mu held.
 func (w *sessionWatch) idle() {
-	if len(w.subs) == 0 && w.stop != nil {
+	if len(w.subs) == 0 && len(w.lists) == 0 && w.stop != nil {
 		close(w.stop)
-		w.stop, w.last = nil, nil
+		w.stop, w.last, w.list, w.listKey = nil, nil, nil, nil
 	}
 }
 
@@ -109,6 +155,10 @@ func (d *Daemon) stopEvents() {
 		delete(w.subs, ch)
 		close(ch)
 	}
+	for ch := range w.lists {
+		delete(w.lists, ch)
+		close(ch)
+	}
 	w.idle()
 }
 
@@ -119,9 +169,9 @@ func (d *Daemon) watchSessions(stop chan struct{}) {
 	defer t.Stop()
 	for {
 		// The approval mark comes from markApprovals; ask is left out of
-		// events, so its masking in d.sessions is not needed here.
+		// session events, the admin list masks it as d.sessions does.
 		ss := d.markApprovals(d.Live.Sessions(context.Background()))
-		if !d.watch.publish(stop, ss) {
+		if !d.watch.publish(stop, ss, d.viewSessions(ss, vault.Agent{})) {
 			return
 		}
 		select {
@@ -134,12 +184,21 @@ func (d *Daemon) watchSessions(stop chan struct{}) {
 }
 
 // publish sends the changes since the last poll; false when this poll was
-// stopped meanwhile.
-func (w *sessionWatch) publish(stop chan struct{}, ss []chats.Session) bool {
+// stopped meanwhile. list is the admin view of ss.
+func (w *sessionWatch) publish(stop chan struct{}, ss, list []chats.Session) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.stop != stop {
 		return false
+	}
+	if b, key := listJSON(list); !bytes.Equal(key, w.listKey) {
+		w.list, w.listKey = b, key
+		for ch := range w.lists {
+			select {
+			case ch <- struct{}{}:
+			default: // already told; it reads the newest list
+			}
+		}
 	}
 	var evs []watchedEvent
 	w.last, evs = diffWatchedSessions(w.last, ss)
@@ -231,6 +290,18 @@ func diffSessions(prev map[string]SessionEvent, ss []chats.Session) (map[string]
 	return next, out
 }
 
+// listJSON returns the list as sent and as compared: Claude rewrites its
+// transcript while idle, so last alone is no change.
+func listJSON(ss []chats.Session) (b, key []byte) {
+	b, _ = json.Marshal(ss)
+	quiet := slices.Clone(ss)
+	for i := range quiet {
+		quiet[i].Last = time.Time{}
+	}
+	key, _ = json.Marshal(quiet)
+	return b, key
+}
+
 func sortedWatchedEvents(m map[string]watchedEvent) []watchedEvent {
 	out := make([]watchedEvent, 0, len(m))
 	for _, ev := range m {
@@ -238,6 +309,52 @@ func sortedWatchedEvents(m map[string]watchedEvent) []watchedEvent {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ev.Session < out[j].ev.Session })
 	return out
+}
+
+// adminEvents streams the session list to the app: the list on connect, then
+// each change, as event "sessions" with the body of GET /api/sessions.
+func (d *Daemon) adminEvents(w http.ResponseWriter, r *http.Request) {
+	if d.Live == nil {
+		fail(w, http.StatusServiceUnavailable, fmt.Errorf("chat archive is off"))
+		return
+	}
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		fail(w, http.StatusInternalServerError, fmt.Errorf("streaming is not supported"))
+		return
+	}
+	ch, cancel := d.subscribeList()
+	defer cancel()
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	fl.Flush()
+	ping := time.NewTicker(eventPing)
+	defer ping.Stop()
+	var sent []byte
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case _, ok := <-ch:
+			if !ok {
+				return
+			}
+			b := d.watch.sessionList()
+			if bytes.Equal(b, sent) {
+				continue
+			}
+			sent = b
+			if _, err := fmt.Fprintf(w, "event: sessions\ndata: %s\n\n", b); err != nil {
+				return
+			}
+		case <-ping.C:
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
+		}
+		fl.Flush()
+	}
 }
 
 func canWatchSessions(a vault.Agent) bool { return a.Allows("chats", "active") }

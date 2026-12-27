@@ -636,6 +636,7 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 		}
 		writeJSON(w, 200, d.sessions(r.Context()))
 	})
+	h("GET /api/events", d.adminEvents)
 	h("POST /api/chats/sync", func(w http.ResponseWriter, r *http.Request) {
 		if !chatsOn(w) {
 			return

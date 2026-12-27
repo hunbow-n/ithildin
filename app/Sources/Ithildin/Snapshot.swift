@@ -13,6 +13,7 @@ enum Snapshot {
         Task { @MainActor in
             let store = Store.shared
             await store.refresh()
+            store.sessions = (try? await API.shared.call("GET", "/api/sessions")) ?? [] // the window's stream is not opened here
             for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", NSAppearance.Name.aqua)] {
                 let a = NSAppearance(named: appearance)
                 NSApp.appearance = a
