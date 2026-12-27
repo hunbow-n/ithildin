@@ -189,6 +189,8 @@ func (s *Sessions) start(ctx context.Context, caller vault.Agent, args json.RawM
 		return nil, errors.New("prompt is required: a session that never got one cannot be resumed")
 	case in.Mode == "":
 		return nil, errors.New("mode is required")
+	case len(in.Scopes) == 0:
+		return nil, errors.New(`scopes is required: the session token needs at least one, such as "chats", each covered by yours`)
 	}
 	eng := s.Engines[in.Engine]
 	if eng == nil {

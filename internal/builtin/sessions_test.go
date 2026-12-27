@@ -385,6 +385,21 @@ func TestSessionsStartWithoutDecisionTimesOut(t *testing.T) {
 	}
 }
 
+func TestSessionsStartWithoutScopesIsRefusedBeforeApproval(t *testing.T) {
+	e := newSessionsEnv(t)
+	e.hub.Approvals.Timeout = 20 * time.Millisecond // nobody decides: asking would time out
+	for _, scopes := range []any{nil, []string{}} {
+		args := e.startArgs("op1")
+		args["scopes"] = scopes
+		if _, err := e.call(e.owner, "start", args); err == nil || errors.Is(err, hub.ErrTimeout) || !strings.Contains(err.Error(), "scopes") {
+			t.Fatalf("start with scopes %v = %v, want a refusal naming scopes before approval", scopes, err)
+		}
+	}
+	if e.eng.starts != 0 || len(e.store.Snapshot().Sessions) != 0 || len(e.store.Snapshot().Agents) != 1 {
+		t.Fatal("a refused start must leave no session and no token")
+	}
+}
+
 func TestSessionsReachOnlyOwnTree(t *testing.T) {
 	e := newSessionsEnv(t)
 	e.approveAll(t)
