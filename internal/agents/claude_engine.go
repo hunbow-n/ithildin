@@ -42,6 +42,10 @@ type ClaudeEngine struct {
 	// accounts are not split (~/.claude).
 	Active  func() string
 	Profile func(name string) (vault.ClaudeProfile, bool)
+	// Tunlock and TunlockConfig are the Tunlock CLI and its installed
+	// configuration; "" means the standard paths. Self is the ithil binary
+	// that anchors protected sessions; "" means this executable.
+	Tunlock, TunlockConfig, Self string
 }
 
 var (
@@ -71,6 +75,7 @@ func (c *ClaudeEngine) Start(ctx context.Context, s *vault.Session, prompt strin
 	}
 	_ = os.Remove(mcpFile)
 	_ = os.Remove(settings)
+	c.release(*s)
 	return fmt.Errorf("claude did not start the session: %s", orErr(lastLine(out), runErr))
 }
 
@@ -145,13 +150,19 @@ func (c *ClaudeEngine) configDir(s vault.Session) string {
 	return filepath.Join(c.Env.Home, ".claude")
 }
 
-// CheckRoute repeats the route check of a start and starts nothing.
+// CheckRoute repeats the route check of a start and starts nothing. For a
+// protected session it also checks that Tunlock still holds the session
+// under the configuration it was launched with.
 func (c *ClaudeEngine) CheckRoute(ctx context.Context, s vault.Session) error {
 	_, done, err := c.command(ctx, s)
-	if err == nil {
-		done()
+	if err != nil {
+		return err
 	}
-	return err
+	done()
+	if s.Protected {
+		return c.checkHold(s)
+	}
+	return nil
 }
 
 // Locate finds a session whose start outcome is unknown by the name it was
@@ -338,7 +349,7 @@ func versionParts(v string) []int {
 // Forget removes the files writeConfig keeps for the session.
 func (c *ClaudeEngine) Forget(s vault.Session) error {
 	var errs []error
-	for _, name := range []string{s.ID + ".mcp.json", s.ID + ".settings.json"} {
+	for _, name := range []string{s.ID + ".mcp.json", s.ID + ".settings.json", s.ID + ".hold"} {
 		path := filepath.Join(c.Dir, "sessions", name)
 		for _, p := range []string{path, path + ".tmp"} {
 			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -369,12 +380,19 @@ func (c *ClaudeEngine) writeSessionFile(name string, v any) (string, error) {
 // launch starts claude for a session: under the profile's Tunlock route
 // when it has one, directly otherwise unless the session is protected.
 // tunlock run refuses when protection is off, so nothing starts directly.
+// A protected session is held by Tunlock before claude runs.
 func (c *ClaudeEngine) launch(ctx context.Context, s vault.Session, args ...string) (string, error) {
 	cmd, done, err := c.command(ctx, s, args...)
 	if err != nil {
 		return "", err
 	}
 	defer done()
+	if s.Protected {
+		p, _ := c.Profile(s.Profile) // command checked that it exists and has a route
+		if err := c.hold(ctx, s, p); err != nil {
+			return "", err
+		}
+	}
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -401,11 +419,11 @@ func (c *ClaudeEngine) command(ctx context.Context, s vault.Session, args ...str
 	}
 	cmd, done := exec.CommandContext(ctx, "/usr/bin/env", envArgs...), func() {}
 	if !direct {
-		staged, err := c.route(ctx, p)
+		staged, _, err := c.route(ctx, p)
 		if err != nil {
 			return nil, nil, err
 		}
-		cmd = exec.CommandContext(ctx, tunlock.InstalledCLI, append([]string{"run", "--", "/usr/bin/env"}, envArgs...)...)
+		cmd = exec.CommandContext(ctx, c.tunlockCLI(), append([]string{"run", "--", "/usr/bin/env"}, envArgs...)...)
 		cmd.Env = append(tunlock.InstalledEnv(), "TUNLOCK_CONF="+staged)
 		done = func() { os.Remove(staged) }
 	}
@@ -414,29 +432,22 @@ func (c *ClaudeEngine) command(ctx context.Context, s vault.Session, args ...str
 }
 
 // route stages the installed Tunlock configuration after checking that it
-// is the profile's, so tunlock run checks the exact bytes that matched.
-func (c *ClaudeEngine) route(ctx context.Context, p vault.ClaudeProfile) (string, error) {
-	want, err := tunlock.ProfileConfig(ctx, tunlock.InstalledCLI, p.TunlockConfig, p.TunlockConfigText)
+// is the profile's, so tunlock run checks the exact bytes that matched. pin
+// is their hash, the one Tunlock reports while it runs them.
+func (c *ClaudeEngine) route(ctx context.Context, p vault.ClaudeProfile) (staged, pin string, err error) {
+	want, err := tunlock.ProfileConfig(ctx, c.tunlockCLI(), p.TunlockConfig, p.TunlockConfigText)
 	if err != nil {
-		return "", fmt.Errorf("Tunlock configuration of Claude profile %q: %w", p.Name, err)
+		return "", "", fmt.Errorf("Tunlock configuration of Claude profile %q: %w", p.Name, err)
 	}
-	config, err := tunlock.ReadConfig(tunlock.InstalledConfig)
+	staged, pin, got, err := tunlock.StageInstalled(ctx, c.tunlockCLI(), c.tunlockConfig())
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	staged, err := tunlock.StageConfig(config)
-	if err != nil {
-		return "", err
-	}
-	got, err := tunlock.ConfigValues(ctx, tunlock.InstalledCLI, staged)
-	if err == nil && !got.SameProfile(want) {
-		err = fmt.Errorf("Tunlock runs another configuration than Claude profile %q; switch the profile in Ithildin first", p.Name)
-	}
-	if err != nil {
+	if !got.SameProfile(want) {
 		os.Remove(staged)
-		return "", err
+		return "", "", fmt.Errorf("Tunlock runs another configuration than Claude profile %q; switch the profile in Ithildin first", p.Name)
 	}
-	return staged, nil
+	return staged, pin, nil
 }
 
 // claude runs a local claude command (agents, stop): no model traffic, so

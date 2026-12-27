@@ -3,11 +3,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
 
+	"github.com/hunbow-n/ithildin/internal/agents"
 	"github.com/hunbow-n/ithildin/internal/hub"
 	"github.com/hunbow-n/ithildin/internal/server"
 	"github.com/hunbow-n/ithildin/internal/vault"
@@ -72,6 +74,12 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		err = serve()
+	case "session-hold": // internal: the anchor of a protected session, run by tunlock run --hold
+		if len(args) < 3 || args[1] != "--" {
+			err = errors.New("usage: ithil session-hold NAME -- CLAUDE_COMMAND")
+		} else {
+			err = agents.HoldClaudeSession(args[0], args[2:])
+		}
 	case "status":
 		err = cmdStatus()
 	case "secret":

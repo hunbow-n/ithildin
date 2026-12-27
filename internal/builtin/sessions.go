@@ -106,7 +106,7 @@ func (s *Sessions) Tools() []*mcp.Tool {
 				"add_dirs":     strs("Optional extra absolute folders inside your projects"),
 				"mode":         str(`The engine's permission mode, e.g. "default", "acceptEdits", "plan"`),
 				"restricted":   {Type: "boolean", Description: "No tools that run commands or code"},
-				"protected":    {Type: "boolean", Description: "Run only through a confirmed Tunlock route, never directly, now and on every resume"},
+				"protected":    {Type: "boolean", Description: "Run only through a confirmed Tunlock route, never directly, now and on every resume; Tunlock holds the session while it runs (needs tunlock run --hold)"},
 				"model":        str("Optional model"),
 				"effort":       str("Optional effort level"),
 				"instructions": str("Optional standing instructions; they apply from the start only"),
@@ -358,6 +358,12 @@ func (s *Sessions) control(ctx context.Context, caller vault.Agent, tool string,
 	if running, err := eng.Running(ectx, rec); err != nil {
 		return nil, err
 	} else if running {
+		// A running protected session is returned only while still held.
+		if rec.Protected {
+			if err := eng.CheckRoute(ectx, rec); err != nil {
+				return nil, err
+			}
+		}
 		if in.Prompt != "" {
 			return nil, fmt.Errorf("session %q is running: resume does not deliver a prompt to a running session", rec.ID)
 		}
