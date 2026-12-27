@@ -265,8 +265,12 @@ Tunlock route, and Tunlock holds it for its whole life:
   time, and kills those still running before it lets the hold go: a tool
   command that outlives the session's own process (seen on a live run) or
   detaches to launchd (`nohup`, `setsid`) is not found by parent anymore.
+  Only processes that run claude count as the session's own (Claude may
+  list a pid another program took), and of an earlier look only their
+  descendants are kept (Claude may give a process to another session).
 - Not covered: a process that is started and detaches within one second,
-  between two looks of the anchor, and Tunlock's exceptions in
+  between two looks of the anchor; detached processes when the anchor
+  itself is killed outright (what it tracked dies with it); and Tunlock's exceptions in
   protected mode: `BYPASS_NETS` and the DNS servers leave through the
   physical interface, so a session reaches them outside the tunnel (seen on
   a live run). Claude's daemon and its spare processes opened no outside
