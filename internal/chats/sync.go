@@ -43,11 +43,12 @@ func (s *Syncer) Last() Report {
 	return s.last
 }
 
-// Run imports everything that changed since the last run.
-func (s *Syncer) Run(ctx context.Context) Report {
+// Run imports everything that changed since the last run. The result is
+// named so the deferred fill of Millis and Running reaches the caller too.
+func (s *Syncer) Run(ctx context.Context) (r Report) {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
-	r := Report{Started: time.Now(), Scanned: map[string]int{}, Imported: map[string]int{}, Running: true}
+	r = Report{Started: time.Now(), Scanned: map[string]int{}, Imported: map[string]int{}, Running: true}
 	s.mu.Lock()
 	s.last.Running = true
 	s.mu.Unlock()
