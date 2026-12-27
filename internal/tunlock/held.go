@@ -47,7 +47,7 @@ func RequireRoute(bin, pin string) error {
 	case !st.Installed:
 		return refuse(RouteNotInstalled, "")
 	case !SupportsHold(bin):
-		return refuse(RouteNoHold, "update Tunlock to a release with tunlock run --hold")
+		return refuse(RouteNoHold, "update Tunlock and its background service (Update service in the Tunlock menu) to 0.26.0 or later, which has tunlock run --hold")
 	case st.ReadError != "" || st.Verdict == "":
 		return refuse(RouteUnreadable, st.ReadError)
 	case st.Verdict == "direct":

@@ -2,7 +2,6 @@ package agents
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -71,7 +70,9 @@ func (c *ClaudeEngine) hold(ctx context.Context, s vault.Session, p vault.Claude
 	if err := tunlock.RequireRoute(c.tunlockCLI(), pin); err != nil {
 		return err
 	}
-	c.retire(s)
+	if err := c.retire(s); err != nil {
+		return err
+	}
 	self := c.Self
 	if self == "" {
 		if self, err = os.Executable(); err != nil {
@@ -89,8 +90,14 @@ func (c *ClaudeEngine) hold(ctx context.Context, s vault.Session, p vault.Claude
 	// A group of its own (as --hold needs anyway), so a failed start is
 	// killed whole and does not keep the pipes open.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	// A file, not a pipe: the anchor outlives the daemon.
+	stderr, err := os.CreateTemp("", "ithil-hold-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(stderr.Name())
+	defer stderr.Close()
+	cmd.Stderr = stderr
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -112,7 +119,8 @@ func (c *ClaudeEngine) hold(ctx context.Context, s vault.Session, p vault.Claude
 	if !ok {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = cmd.Wait()
-		return fmt.Errorf("Tunlock did not hold session %s: %s", s.ID, orErr(lastLine(stderr.String()), errors.New("no answer")))
+		said, _ := os.ReadFile(stderr.Name())
+		return fmt.Errorf("Tunlock did not hold session %s: %s", s.ID, orErr(lastLine(string(said)), errors.New("no answer")))
 	}
 	if _, err := c.writeSessionFile(s.ID+".hold", claudeHold{PID: cmd.Process.Pid, Pin: pin}); err != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
@@ -130,12 +138,15 @@ func (c *ClaudeEngine) hold(ctx context.Context, s vault.Session, p vault.Claude
 
 // retire ends the anchor of an earlier run of s and waits until its exit is
 // handled, so that it cannot stop the run about to start.
-func (c *ClaudeEngine) retire(s vault.Session) {
+func (c *ClaudeEngine) retire(s vault.Session) error {
 	name := ClaudeSessionName(s.ID)
 	if h, err := c.readHold(s); err == nil && anchorAlive(h.PID, name) {
 		_ = syscall.Kill(h.PID, syscall.SIGTERM)
-		for i := 0; i < 100 && anchorAlive(h.PID, name); i++ {
-			time.Sleep(50 * time.Millisecond)
+		// Its signal path: claude agents, then claude stop, 5 s each at most.
+		for deadline := time.Now().Add(holdWait); anchorAlive(h.PID, name); time.Sleep(50 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("the earlier anchor of session %s did not exit; try again", s.ID)
+			}
 		}
 	}
 	if done, ok := c.watches.Load(s.ID); ok {
@@ -144,6 +155,7 @@ func (c *ClaudeEngine) retire(s vault.Session) {
 		case <-time.After(time.Minute): // watchHold's own bound
 		}
 	}
+	return nil
 }
 
 // watchHold reaps the anchor. An anchor gone while Claude still runs the
@@ -239,8 +251,12 @@ func HoldClaudeSession(name string, claude []string) error {
 	}
 	// Claude's daemon restarts a killed session; only stop keeps it down.
 	stop := func(list []claudeAgent) {
+		done := map[string]bool{}
 		for _, e := range list {
-			_, _ = run("stop", e.ID)
+			if !done[e.ID] {
+				done[e.ID] = true
+				_, _ = run("stop", e.ID)
+			}
 		}
 	}
 	// Looked up apart, so a slow claude never delays the signal.
@@ -254,11 +270,11 @@ func HoldClaudeSession(name string, claude []string) error {
 		}
 	}()
 	var last []claudeAgent
-	seen, start := false, time.Now()
+	seen, misses, start := false, 0, time.Now()
 	for {
 		select {
 		case <-sig:
-			killTrees(agentPIDs(last))
+			killTrees(claudePIDs(agentPIDs(last))) // a pid freed since is not claude's
 			if now, err := session(); err == nil {
 				killTrees(agentPIDs(now)) // a process claimed since the last look
 				last = append(last, now...)
@@ -268,7 +284,9 @@ func HoldClaudeSession(name string, claude []string) error {
 		case now := <-looks:
 			switch {
 			case len(agentPIDs(now)) > 0:
-				last, seen = now, true
+				last, seen, misses = now, true, 0
+			case seen && misses == 0: // maybe a handover: look once more
+				misses++
 			case seen: // the process is gone, maybe to be restarted unheld
 				stop(last)
 				return nil
@@ -277,6 +295,18 @@ func HoldClaudeSession(name string, claude []string) error {
 			}
 		}
 	}
+}
+
+// claudePIDs keeps the pids that still run claude.
+func claudePIDs(pids []int) []int {
+	var out []int
+	for _, p := range pids {
+		cmd, err := exec.Command("/bin/ps", "-o", "command=", "-p", strconv.Itoa(p)).Output()
+		if err == nil && strings.Contains(string(cmd), "claude") {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func agentPIDs(list []claudeAgent) []int {
