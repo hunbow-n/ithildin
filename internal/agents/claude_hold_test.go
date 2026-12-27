@@ -44,7 +44,7 @@ func TestAnchorKillsTheSessionTreeOnSignal(t *testing.T) {
 	// The session: a process whose child runs in a process group of its own,
 	// as Claude runs a tool command.
 	kid := filepath.Join(dir, "kid")
-	session := exec.Command("/bin/sh", "-c", "set -m; sleep 300 & echo $! > "+kid+"; wait")
+	session := claudeLike("set -m; sleep 300 & echo $! > " + kid + "; wait")
 	if err := session.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -88,10 +88,26 @@ func TestAnchorKillsTheSessionTreeOnSignal(t *testing.T) {
 	}
 }
 
-func TestAnchorLetsGoWhenTheSessionEnds(t *testing.T) {
+// The session's process dies with a tool command running (seen live: the
+// command outlives it, reparented to launchd). Before letting the hold go
+// the anchor kills that command and stops the session.
+func TestAnchorEndsADeadSessionsToolCommands(t *testing.T) {
 	dir := t.TempDir()
+	kid := filepath.Join(dir, "kid")
+	session := claudeLike("set -m; sleep 300 & echo $! > " + kid + "; wait")
+	if err := session.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer session.Process.Kill()
+	var kidPID int
+	eventually(t, "the session's child did not start", func() bool {
+		b, _ := os.ReadFile(kid)
+		kidPID, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+		return kidPID > 0
+	})
+	defer syscall.Kill(kidPID, syscall.SIGKILL)
 	state := filepath.Join(dir, "list")
-	if err := os.WriteFile(state, []byte(`[{"id":"ab12cd34","pid":`+strconv.Itoa(os.Getpid())+`,"name":"ithildin-s1"}]`), 0o600); err != nil {
+	if err := os.WriteFile(state, []byte(`[{"id":"ab12cd34","pid":`+strconv.Itoa(session.Process.Pid)+`,"name":"ithildin-s1"}]`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	claude := filepath.Join(dir, "claude")
@@ -105,7 +121,12 @@ func TestAnchorLetsGoWhenTheSessionEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer anchor.Process.Kill()
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(1500 * time.Millisecond) // the anchor saw the session and its child
+	_ = session.Process.Kill()
+	_ = session.Wait()
+	if !alive(kidPID) {
+		t.Fatal("the tool command died with the session; the test proves nothing")
+	}
 	if err := os.WriteFile(state, []byte(`[{"id":"ab12cd34","pid":0,"name":"ithildin-s1"}]`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -116,9 +137,10 @@ func TestAnchorLetsGoWhenTheSessionEnds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("the anchor kept holding a session that ended")
 	}
+	eventually(t, "the orphaned tool command outlived the hold", func() bool { return !alive(kidPID) })
 	// Claude's daemon may restart a session whose process died.
 	if b, _ := os.ReadFile(calls); !strings.Contains(string(b), "stop ab12cd34\n") {
 		t.Fatalf("claude calls:\n%s", b)
@@ -245,4 +267,56 @@ func TestClaudeEngineProtectedNeedsHold(t *testing.T) {
 	if calls, _ := os.ReadFile(log); strings.Contains(string(calls), "--bg") {
 		t.Fatal("claude ran without a hold")
 	}
+}
+
+// Claude may list a pid that another program took since; the anchor kills
+// only processes that run claude, and their descendants.
+func TestAnchorSparesAProcessThatIsNotClaude(t *testing.T) {
+	dir := t.TempDir()
+	kid := filepath.Join(dir, "kid")
+	other := exec.Command("/bin/sh", "-c", "set -m; sleep 300 & echo $! > "+kid+"; wait")
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer other.Process.Kill()
+	var kidPID int
+	eventually(t, "the child did not start", func() bool {
+		b, _ := os.ReadFile(kid)
+		kidPID, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+		return kidPID > 0
+	})
+	defer syscall.Kill(kidPID, syscall.SIGKILL)
+	state := filepath.Join(dir, "list")
+	if err := os.WriteFile(state, []byte(`[{"id":"ab12cd34","pid":`+strconv.Itoa(other.Process.Pid)+`,"name":"ithildin-s1"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	claude := filepath.Join(dir, "claude")
+	if err := os.WriteFile(claude, []byte("#!/bin/sh\ncat "+state+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	anchor := exec.Command(os.Args[0], "-test.run=^TestHelperAnchor$")
+	anchor.Env = append(os.Environ(), "ITHIL_TEST_ANCHOR="+claude)
+	if err := anchor.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer anchor.Process.Kill()
+	time.Sleep(1500 * time.Millisecond)
+	if err := os.WriteFile(state, []byte(`[{"id":"ab12cd34","pid":0,"name":"ithildin-s1"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- anchor.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the anchor did not let go")
+	}
+	if !alive(other.Process.Pid) || !alive(kidPID) {
+		t.Fatal("the anchor killed a process that does not run claude")
+	}
+}
+
+// claudeLike runs script as Claude runs a session: argv[0] is claude.
+func claudeLike(script string) *exec.Cmd {
+	return &exec.Cmd{Path: "/bin/sh", Args: []string{"claude", "-c", script}}
 }
