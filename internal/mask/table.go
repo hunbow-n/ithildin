@@ -2,6 +2,7 @@ package mask
 
 import (
 	"encoding/json"
+	"regexp"
 	"sort"
 	"strconv"
 	"sync"
@@ -40,6 +41,10 @@ type Table struct {
 	otherMu    sync.Mutex
 	otherACGen uint64
 	otherBuilt *otherIndex
+
+	// pinned holds values registered as known secrets, such as vault
+	// values. Only pinned identifiers are matched by exact search.
+	pinned map[string]bool
 
 	// OnChange is called after a new value is added, outside the lock.
 	OnChange func()
@@ -149,6 +154,12 @@ func (t *Table) secrets() *secretIndex {
 	var pats []string
 	for _, e := range t.byToken {
 		if e.Type != Secret || set[e.Value] {
+			continue
+		}
+		// An identifier found next to a word like "token" is masked in
+		// that text, but it is not a credential on its own: matching it
+		// everywhere would hide record ids an agent has to pass to APIs.
+		if isIdentifier(e.Value) && !t.pinned[e.Value] {
 			continue
 		}
 		set[e.Value] = true
@@ -261,6 +272,27 @@ func (t *Table) previewTokens(text string, spans []Span) ([]string, map[string]b
 // holdsSecret reports whether value is a known secret or contains one.
 // Restoring such a value would reveal the secret even when its placeholder
 // is of another type, as one issued before the secret was registered.
+// Pin marks value as a known secret, matched everywhere even when it has
+// the shape of an identifier.
+func (t *Table) Pin(value string) {
+	t.mu.Lock()
+	if t.pinned[value] {
+		t.mu.Unlock()
+		return
+	}
+	if t.pinned == nil {
+		t.pinned = map[string]bool{}
+	}
+	t.pinned[value] = true
+	t.secretGen++
+	t.mu.Unlock()
+}
+
+// uuidRe matches a canonical UUID, the usual shape of a record id.
+var uuidRe = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
+
+func isIdentifier(v string) bool { return len(v) == 36 && uuidRe.MatchString(v) }
+
 func (t *Table) holdsSecret(value string) bool {
 	idx := t.secrets()
 	if idx.set[value] {
