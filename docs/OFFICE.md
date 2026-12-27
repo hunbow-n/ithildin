@@ -279,6 +279,19 @@ Tunlock route, and Tunlock holds it for its whole life:
 - A status check before a start proves nothing about a running process; the
   hold does. What leaves the Mac in each case is measured by the live
   acceptance, #258 (step 15 of Tunlock's `docs/TESTING.md`).
+- The hold relies on how Claude Code runs `--bg` sessions, which is not a
+  contract. After updating Claude Code, Tunlock or the hold code, run
+  `tools/live-hold-check.sh` from the repository (#261). It needs Tunlock
+  on and confirmed (`verdict=protected`), nothing held (`held=0`), and
+  Claude Code logged in. It never turns protection off or changes the
+  route. It builds `ithil` from the tree (`ITHIL=` checks another one).
+  Under an anchor it starts two short Haiku sessions in
+  `build/live-hold-check`, each running a long `sleep`, and checks that a
+  SIGTERM to the anchor ends the session for good (no restart in 30 s) and
+  that a SIGKILL to the session's process ends its orphaned tool command.
+  Then it removes the sessions, their transcripts and its files, prints
+  PASS or FAIL for each scenario, and exits non-zero on any FAIL. A run
+  takes about a minute and a half.
 
 ### Checking an outcome
 
