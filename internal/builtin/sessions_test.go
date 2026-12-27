@@ -400,6 +400,39 @@ func TestSessionsStartWithoutScopesIsRefusedBeforeApproval(t *testing.T) {
 	}
 }
 
+func TestSessionsStartWithUncoveredScopesIsRefusedBeforeApproval(t *testing.T) {
+	e := newSessionsEnv(t)
+	e.hub.Approvals.Timeout = 20 * time.Millisecond   // nobody decides: asking would time out
+	asked, unsubscribe := e.hub.Approvals.Subscribe() // signalled when a request is queued
+	defer unsubscribe()
+	child, _, err := e.store.AddChild(e.owner.ID, "c", sessionScopes, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Narrowing the owner leaves the child holding "chats" that no ancestor covers.
+	if _, _, err := e.store.SetAgentScopes(e.owner.ID, []string{"sessions:*", "memory"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		caller vault.Agent
+		scope  string
+	}{{e.owner, "telegram"}, {child, "chats"}} {
+		args := e.startArgs("op-" + c.scope)
+		args["scopes"] = []string{c.scope}
+		if _, err := e.call(c.caller, "start", args); err == nil || !strings.Contains(err.Error(), `"`+c.scope+`"`) {
+			t.Fatalf("start by %s with %q = %v, want a refusal naming the scope", c.caller.Name, c.scope, err)
+		}
+		select {
+		case <-asked:
+			t.Fatalf("start by %s with %q asked for approval", c.caller.Name, c.scope)
+		default:
+		}
+	}
+	if e.eng.starts != 0 || len(e.store.Snapshot().Sessions) != 0 || len(e.store.Snapshot().Agents) != 2 {
+		t.Fatal("a refused start must leave no session and no token")
+	}
+}
+
 func TestSessionsReachOnlyOwnTree(t *testing.T) {
 	e := newSessionsEnv(t)
 	e.approveAll(t)

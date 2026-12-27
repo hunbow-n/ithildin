@@ -611,7 +611,7 @@ func (st *State) AddChild(parentID, suffix string, scopes, projects, chatSources
 		if slices.ContainsFunc(st.Agents, func(a Agent) bool { return a.Name == name }) {
 			return fmt.Errorf("agent %q already exists", name)
 		}
-		if err := p.coversSet(norm); err != nil {
+		if err := p.CoversSet(norm); err != nil {
 			return err
 		}
 		childProj := normProj
@@ -681,7 +681,7 @@ func (s *Store) SetAgentScopes(nameOrID string, scopes []string) (old []string, 
 			if !ok {
 				return errors.New("parent agent has expired")
 			}
-			if err := p.coversSet(norm); err != nil {
+			if err := p.CoversSet(norm); err != nil {
 				return err
 			}
 		}
@@ -1027,9 +1027,9 @@ func (a Agent) UsesServer(server string) bool {
 	return true
 }
 
-// coversSet reports whether childScopes grants nothing beyond the agent's
+// CoversSet reports whether childScopes grants nothing beyond the agent's
 // effective scopes (including all ancestors).
-func (a Agent) coversSet(childScopes []string) error {
+func (a Agent) CoversSet(childScopes []string) error {
 	if err := scopesCoverSet(a.Scopes, childScopes); err != nil {
 		return err
 	}
