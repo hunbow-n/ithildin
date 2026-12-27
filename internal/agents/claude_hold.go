@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -260,36 +261,40 @@ func HoldClaudeSession(name string, claude []string) error {
 		}
 	}
 	// Looked up apart, so a slow claude never delays the signal.
+	// Every process of the session seen so far is tracked by its start
+	// time: one that outlives its parent (the session's process died, or a
+	// nohup) is no longer found by parent, and a reused pid is told apart.
 	type look struct {
-		list   []claudeAgent
-		starts map[int]string // pid → start time, to tell a reused pid
+		list    []claudeAgent
+		tracked map[int]string
 	}
 	looks := make(chan look)
 	go func() {
+		tracked := map[int]string{}
 		for {
 			if now, err := session(); err == nil {
-				l := look{now, map[int]string{}}
-				for _, p := range agentPIDs(now) {
-					l.starts[p] = startOf(p)
+				if procs := processes(); len(procs) > 0 {
+					for p, st := range tracked {
+						if procs[p].start != st {
+							delete(tracked, p)
+						}
+					}
+					for _, p := range descendants(procs, agentPIDs(now)) {
+						tracked[p] = procs[p].start
+					}
 				}
-				looks <- l
+				looks <- look{now, maps.Clone(tracked)}
 			}
 			time.Sleep(time.Second)
 		}
 	}()
 	var last []claudeAgent
-	var starts map[int]string
+	var tracked map[int]string
 	seen, misses, start := false, 0, time.Now()
 	for {
 		select {
 		case <-sig:
-			var still []int // the session's processes from the last look, not reused pids
-			for _, p := range agentPIDs(last) {
-				if st := startOf(p); st != "" && st == starts[p] {
-					still = append(still, p)
-				}
-			}
-			killTrees(still)
+			killTrees(survivors(tracked))
 			if now, err := session(); err == nil {
 				killTrees(agentPIDs(now)) // a process claimed since the last look
 				last = append(last, now...)
@@ -298,12 +303,14 @@ func HoldClaudeSession(name string, claude []string) error {
 			return nil
 		case l := <-looks:
 			now := l.list
+			tracked = l.tracked
 			switch {
 			case len(agentPIDs(now)) > 0:
-				last, starts, seen, misses = now, l.starts, true, 0
+				last, seen, misses = now, true, 0
 			case seen && misses == 0: // maybe a handover: look once more
 				misses++
 			case seen: // the process is gone, maybe to be restarted unheld
+				killTrees(survivors(tracked)) // its tool commands may live on
 				stop(last)
 				return nil
 			case time.Since(start) > holdGrace:
@@ -313,13 +320,39 @@ func HoldClaudeSession(name string, claude []string) error {
 	}
 }
 
-// startOf is the start time of pid, "" once it is gone.
-func startOf(pid int) string {
-	out, err := exec.Command("/bin/ps", "-o", "lstart=", "-p", strconv.Itoa(pid)).Output()
-	if err != nil {
-		return ""
+type proc struct {
+	ppid  int
+	start string
+}
+
+// processes lists every process with its parent and start time.
+func processes() map[int]proc {
+	out, _ := exec.Command("/bin/ps", "-axo", "pid=,ppid=,lstart=").Output()
+	procs := map[int]proc{}
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 3 {
+			continue
+		}
+		pid, err := strconv.Atoi(f[0])
+		ppid, err2 := strconv.Atoi(f[1])
+		if err == nil && err2 == nil {
+			procs[pid] = proc{ppid, strings.Join(f[2:], " ")}
+		}
 	}
-	return strings.TrimSpace(string(out))
+	return procs
+}
+
+// survivors are the tracked processes still running under their start time.
+func survivors(tracked map[int]string) []int {
+	procs := processes()
+	var alive []int
+	for p, st := range tracked {
+		if st != "" && procs[p].start == st {
+			alive = append(alive, p)
+		}
+	}
+	return alive
 }
 
 func agentPIDs(list []claudeAgent) []int {
@@ -341,7 +374,7 @@ func killTrees(roots []int) {
 	}
 	var all []int
 	for range 2 {
-		all = descendants(roots)
+		all = descendants(processes(), roots)
 		for _, p := range all {
 			_ = syscall.Kill(p, syscall.SIGSTOP)
 		}
@@ -351,17 +384,10 @@ func killTrees(roots []int) {
 	}
 }
 
-func descendants(roots []int) []int {
-	out, _ := exec.Command("/bin/ps", "-axo", "pid=,ppid=").Output()
+func descendants(procs map[int]proc, roots []int) []int {
 	kids := map[int][]int{}
-	for _, line := range strings.Split(string(out), "\n") {
-		f := strings.Fields(line)
-		if len(f) != 2 {
-			continue
-		}
-		pid, _ := strconv.Atoi(f[0])
-		ppid, _ := strconv.Atoi(f[1])
-		kids[ppid] = append(kids[ppid], pid)
+	for pid, p := range procs {
+		kids[p.ppid] = append(kids[p.ppid], pid)
 	}
 	self := os.Getpid()
 	seen := map[int]bool{}

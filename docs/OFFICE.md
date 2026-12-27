@@ -261,10 +261,12 @@ Tunlock route, and Tunlock holds it for its whole life:
   restart. A running session without its anchor (killed while the daemon
   was down) is refused: it is stopped and resumed explicitly, which starts
   a new anchor.
-- Not covered: a descendant that detaches to launchd (`nohup`, `setsid`, a
-  double fork) between two looks of the anchor, a tool command left running
-  when the session's process itself dies (seen on a live run: the anchor
-  stops the session, but the orphan is no longer found by parent), and Tunlock's exceptions in
+- The anchor tracks every process of the session it has seen, by start
+  time, and kills those still running before it lets the hold go: a tool
+  command that outlives the session's own process (seen on a live run) or
+  detaches to launchd (`nohup`, `setsid`) is not found by parent anymore.
+- Not covered: a process that is started and detaches within one second,
+  between two looks of the anchor, and Tunlock's exceptions in
   protected mode: `BYPASS_NETS` and the DNS servers leave through the
   physical interface, so a session reaches them outside the tunnel (seen on
   a live run). Claude's daemon and its spare processes opened no outside
