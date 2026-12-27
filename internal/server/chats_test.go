@@ -103,3 +103,37 @@ func TestClaudeProfileHistorySurvivesRemovalOfOriginal(t *testing.T) {
 		t.Fatalf("could not read archived messages: %v, count %d", err, len(messages))
 	}
 }
+
+// A running session the archive has not imported yet is told apart from a
+// key that names nothing, but only to a token that may list sessions.
+func TestGetThreadOfUnarchivedSession(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, ".qwen", "projects", "p", "chats")
+	_ = os.MkdirAll(dir, 0o700)
+	_ = os.WriteFile(filepath.Join(dir, "q1.jsonl"), []byte(`{"type":"user","message":{"role":"user","parts":[{"text":"hi"}]}}`+"\n"), 0o600)
+	t.Setenv("ITHIL_CHATS_HOME", home)
+	e := setup(t)
+	call := func(tok, tool, ref string) string {
+		t.Helper()
+		res, err := e.client(t, tok).CallTool(context.Background(), &mcp.CallToolParams{Name: tool, Arguments: map[string]any{"thread": ref}})
+		if err != nil || !res.IsError {
+			t.Fatalf("%s %s: %v %q", tool, ref, err, resultText(res))
+		}
+		return resultText(res)
+	}
+	_, full, _ := e.d.Store.AddAgent("office", []string{"chats"}, 0)
+	for _, tool := range []string{"chats__get_thread", "chats__resume"} {
+		for _, ref := range []string{"qwen:q1", "q1"} {
+			if out := call(full, tool, ref); !strings.Contains(out, "not archived yet") {
+				t.Errorf("%s %s: %s", tool, ref, out)
+			}
+		}
+		if out := call(full, tool, "qwen:none"); !strings.Contains(out, `no thread "qwen:none"`) {
+			t.Errorf("%s unknown: %s", tool, out)
+		}
+	}
+	_, readOnly, _ := e.d.Store.AddAgent("reader", []string{"chats:get_thread"}, 0)
+	if out := call(readOnly, "chats__get_thread", "qwen:q1"); !strings.Contains(out, `no thread "qwen:q1"`) {
+		t.Errorf("a token without chats:active learns the session runs: %s", out)
+	}
+}

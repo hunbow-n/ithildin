@@ -86,7 +86,23 @@ sources for backward compatibility):
 ## Running sessions
 
 `chats__active` (and `GET /api/sessions` for the app) lists agent sessions
-running now, without message text. A session whose MCP call waits in the
+running now, without message text.
+
+`key` (`<source>:<id>`) names a session from its first appearance and stays
+the same while it runs; `claude --resume` keeps it, Claude Code's `/clear`
+starts a new session with a new key in the same process. It works as
+`thread` in `chats__get_thread` and `chats__resume` once the session is
+archived, and finds the same thread as its numeric `thread`. `thread` (the
+archive id) and `title` are absent until then: when a session not yet in
+the archive writes something, the daemon starts its archive sync early,
+at most once per write and 5 s after the previous sync, so they usually
+appear within seconds instead of at the next minute's sync. A Claude Code
+session has nothing to archive before its first message. For a running
+session not archived yet, `chats__get_thread` and `chats__resume` answer
+`not archived yet` instead of `no thread`, to a token that may also call
+`chats__active`. Reading sessions never waits for that sync.
+
+A session whose MCP call waits in the
 Ithildin approval queue has `state: waiting`, `activity: approval`,
 `approval` (the request id) and `request`:
 
@@ -168,18 +184,21 @@ session, then one event per change:
 
 ```text
 event: session
-data: {"session":"claude:<id>","state":"waiting","activity":"approval","state_since":"2026-12-12T10:00:00Z","approval":"<id>"}
+data: {"session":"claude:<id>","key":"claude:<id>","state":"waiting","thread":1234,"activity":"approval","state_since":"2026-12-12T10:00:00Z","approval":"<id>"}
 ```
 
 | Field | Meaning |
 | --- | --- |
-| `session` | `<source>:<id>`, as `source` and `id` in `chats__active` |
+| `session`, `key` | `<source>:<id>`, the same as `key` in `chats__active`; `session` stays for older clients |
+| `thread` | Archive id, as in `chats__active`; absent until the session is archived |
 | `state` | `working`, `waiting`, `paused`, or `ended` when the session is gone |
 | `activity`, `tool`, `waiting_for`, `state_since`, `approval` | As in `chats__active`; absent when empty |
 
 An event carries ids and state only: arguments (`ask`, `request`), titles
 and paths come from `chats__active`. A change of `last` or the title alone
-sends nothing. An approval is part of its session's state: a new request
+sends nothing; the thread being archived sends the session again with
+`thread`, so a client gets the link without polling, Qwen included. An
+approval is part of its session's state: a new request
 sets `state: waiting`, `activity: approval` and `approval`, and its decision,
 timeout or cancellation sends the session's next state; whether it was
 allowed is not told. A request whose session is not found sends nothing, as

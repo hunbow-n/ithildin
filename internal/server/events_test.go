@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -35,11 +36,19 @@ func TestDiffSessions(t *testing.T) {
 	a.State, a.Activity, a.WaitingFor, a.StateSince = "waiting", chats.ActUser, chats.WaitPermission, at.Add(time.Minute)
 	_, evs = diffSessions(prev, []chats.Session{a})
 	want := []SessionEvent{
-		{Session: "claude:a", State: "waiting", Activity: chats.ActUser, WaitingFor: chats.WaitPermission, StateSince: at.Add(time.Minute), Agent: "office/s-1"},
-		{Session: "codex:b", State: "ended"},
+		{Session: "claude:a", Key: "claude:a", State: "waiting", Activity: chats.ActUser, WaitingFor: chats.WaitPermission, StateSince: at.Add(time.Minute), Agent: "office/s-1"},
+		{Session: "codex:b", Key: "codex:b", State: "ended"},
 	}
 	if len(evs) != 2 || evs[0] != want[0] || evs[1] != want[1] {
 		t.Errorf("events = %+v", evs)
+	}
+	// A thread bound after the session showed up is a change of its own:
+	// Qwen stays working, so nothing else would tell the client.
+	q := chats.Session{Source: "qwen", ID: "q", State: "working", StateSince: at}
+	prev, _ = diffSessions(nil, []chats.Session{q})
+	q.Thread = 7
+	if _, evs = diffSessions(prev, []chats.Session{q}); len(evs) != 1 || evs[0].Thread != 7 || evs[0].Key != "qwen:q" {
+		t.Errorf("late thread: %+v", evs)
 	}
 }
 
@@ -221,5 +230,96 @@ func TestEventsStreamSendsAgentApprovals(t *testing.T) {
 	e.api(t, "POST", "/api/approvals/"+got[0].ID, map[string]bool{"allow": false}, nil)
 	if v := next(); v != "[]" {
 		t.Fatalf("after the decision %s", v)
+	}
+}
+
+// A Qwen session shows up before the archive has it: the live read asks for
+// a sync, and the stream sends the thread once it is bound, with no request
+// from the client. A reconnect starts from the bound snapshot.
+func TestEventsBindThreadLate(t *testing.T) {
+	step, gap := eventStep, syncWakeGap
+	eventStep, syncWakeGap = 20*time.Millisecond, 0
+	t.Cleanup(func() { eventStep, syncWakeGap = step, gap })
+	home := t.TempDir()
+	t.Setenv("ITHIL_CHATS_HOME", home)
+	e := setup(t)
+	dir := filepath.Join(home, ".qwen", "projects", "p", "chats")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"type":"user","timestamp":"2026-12-12T10:00:00Z","cwd":"/tmp/p","message":{"role":"user","parts":[{"text":"fix the build"}]}}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "q1.jsonl"), []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing to import here: it must not hold the other session back.
+	if err := os.WriteFile(filepath.Join(dir, "q2.jsonl"), []byte("not json\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, tok, err := e.d.Store.AddAgent("office", []string{"chats"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func() <-chan SessionEvent {
+		req, _ := http.NewRequest("GET", e.srv.URL+"/events", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		return sseReader(resp)
+	}
+	evs := open()
+	snap := map[string]SessionEvent{}
+	for range 2 {
+		ev := next(t, evs)
+		snap[ev.Key] = ev
+	}
+	if ev := snap["qwen:q1"]; ev.Session != "qwen:q1" || ev.Thread != 0 {
+		t.Fatalf("snapshot before sync = %+v", snap)
+	}
+	if len(e.d.syncWake) != 1 {
+		t.Fatal("the live read did not ask for a sync")
+	}
+
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { e.d.syncChats(ctx); close(done) }()
+	var bound SessionEvent
+	select {
+	case bound = <-evs:
+	case <-time.After(1500 * time.Millisecond): // the periodic first sync waits 2 s
+		t.Fatal("no event after the session was archived")
+	}
+	stop()
+	<-done
+	th, err := e.d.Chats.FindThread(context.Background(), "qwen:q1")
+	if err != nil || bound.Key != "qwen:q1" || bound.Thread != th.ID || bound.State != "working" {
+		t.Fatalf("bound event %+v, thread %+v, %v", bound, th, err)
+	}
+	if byID, err := e.d.Chats.FindThread(context.Background(), fmt.Sprint(th.ID)); err != nil || byID.ID != th.ID {
+		t.Fatalf("numeric id: %+v, %v", byID, err)
+	}
+	// chats__active gets the title with the thread, not a minute later.
+	for _, s := range e.d.sessions(context.Background()) {
+		if s.Key == "qwen:q1" && (s.Thread != th.ID || s.Title != "fix the build") {
+			t.Errorf("active after the sync = %+v", s)
+		}
+	}
+
+	// Unchanged sessions ask for nothing more, however often they are read.
+	time.Sleep(10 * eventStep)
+	if len(e.d.syncWake) != 0 {
+		t.Fatal("repeated reads ask for repeated syncs")
+	}
+
+	again := open()
+	snap = map[string]SessionEvent{}
+	for range 2 {
+		ev := next(t, again)
+		snap[ev.Key] = ev
+	}
+	if snap["qwen:q1"].Thread != th.ID || snap["qwen:q2"].Key != "qwen:q2" || snap["qwen:q2"].Thread != 0 {
+		t.Fatalf("snapshot after reconnect = %+v", snap)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -226,5 +227,30 @@ func TestProjectsOfOneAgentNewestFirst(t *testing.T) {
 	}
 	if got := names("qwen"); got != "" {
 		t.Fatalf("an agent without chats lists projects: %s", got)
+	}
+}
+
+// A bare number is the archive id first, even when another thread's source
+// id is the same digits; source:id finds the same thread as its id.
+func TestFindThreadPrefersArchiveID(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := context.Background()
+	m := Message{Role: "user", Text: "x"}
+	if err := s.Put(ctx, thread("dsh", "2", "digits", m), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(ctx, thread("qwen", "q", "second", m), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	byKey, err := s.FindThread(ctx, "qwen:q")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID, err := s.FindThread(ctx, fmt.Sprint(byKey.ID))
+	if err != nil || byID.ID != byKey.ID || byID.SourceID != "q" {
+		t.Fatalf("by id %q: %+v, %v (by key %+v)", fmt.Sprint(byKey.ID), byID, err, byKey)
+	}
+	if d, err := s.FindThread(ctx, "dsh:2"); err != nil || d.SourceID != "2" {
+		t.Fatalf("dsh:2 = %+v, %v", d, err)
 	}
 }

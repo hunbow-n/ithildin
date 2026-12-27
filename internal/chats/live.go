@@ -21,6 +21,7 @@ import (
 type Session struct {
 	Source     string           `json:"source"`            // claude | codex | qwen | dsh
 	ID         string           `json:"id"`                // the agent's own session id
+	Key        string           `json:"key"`               // "<source>:<id>": stable from the start, before the archive has the thread
 	Profile    string           `json:"profile,omitempty"` // Ithildin Claude profile; empty for ~/.claude
 	PID        int              `json:"pid,omitempty"`
 	Host       string           `json:"host,omitempty"` // app the session runs under: "IntelliJ IDEA", "Terminal", "tmux"
@@ -103,6 +104,10 @@ type Live struct {
 	// DSHOpen maps the session.lock files of the given ones that a process
 	// holds open to its pid; nil uses lsof.
 	DSHOpen func(ctx context.Context, locks []string) map[string]int
+	// Wake asks for an archive sync soon; it must not block. Sessions calls
+	// it when a session not yet archived has a new write, so a fresh session
+	// gets its thread and title without waiting for the periodic sync.
+	Wake func()
 
 	mu        sync.Mutex
 	tails     map[string]tailState
@@ -112,6 +117,7 @@ type Live struct {
 	dshAt     time.Time
 	dshOpen   map[string]int
 	since     map[string]since
+	woke      map[string]time.Time // key -> Last of the session when Wake was asked for it
 }
 
 // since remembers when a session entered its state, so StateSince holds
@@ -142,7 +148,7 @@ func (l *Live) Sessions(ctx context.Context) []Session {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.tails == nil {
-		l.tails, l.heads, l.since = map[string]tailState{}, map[string]codexHead{}, map[string]since{}
+		l.tails, l.heads, l.since, l.woke = map[string]tailState{}, map[string]codexHead{}, map[string]since{}, map[string]time.Time{}
 	}
 	seen := map[string]bool{}
 	out := []Session{} // JSON [] rather than null
@@ -173,15 +179,37 @@ func (l *Live) Sessions(ctx context.Context) []Session {
 		resolver = NewProjectResolver(l.Home, nil)
 	}
 	keys := map[string]bool{}
+	wake := false
 	for i := range out {
-		l.describe(ctx, &out[i], resolver)
-		l.settle(&out[i])
-		keys[out[i].Source+":"+out[i].ID] = true
+		s := &out[i]
+		s.Key = s.Source + ":" + s.ID
+		l.describe(ctx, s, resolver)
+		l.settle(s)
+		keys[s.Key] = true
+		// A Claude session has nothing to import until its first message
+		// creates the transcript. Once per write: repeated reads of an
+		// unchanged session, or one whose file has no messages, ask nothing.
+		//
+		// shortcut: a Codex copy of a Claude session is archived as the
+		// Claude thread, so its every write asks for a cheap sync that binds
+		// nothing; map it to its Claude thread if that load ever shows.
+		if s.Thread == 0 && (s.Source != "claude" || s.Transcript != "") && !l.woke[s.Key].Equal(s.Last) {
+			l.woke[s.Key] = s.Last
+			wake = true
+		}
 	}
 	for k := range l.since {
 		if !keys[k] {
 			delete(l.since, k)
 		}
+	}
+	for k := range l.woke {
+		if !keys[k] {
+			delete(l.woke, k)
+		}
+	}
+	if wake && l.Wake != nil {
+		l.Wake()
 	}
 	SortSessions(out)
 	return out

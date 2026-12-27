@@ -182,3 +182,67 @@ func TestLiveClaudeAskIgnoresBackgroundSubagent(t *testing.T) {
 		t.Fatalf("sessions %+v", ss)
 	}
 }
+
+// A session not yet archived asks for a sync once per write: not before a
+// Claude session has a transcript, not again for an unchanged one, and never
+// once its thread is archived.
+func TestSessionsWakeSyncOncePerWrite(t *testing.T) {
+	home := t.TempDir()
+	cfg := filepath.Join(home, ".claude")
+	reg, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "sessionId": "c1", "status": "idle", "procStart": "unknown", "cwd": "/work/p"})
+	if err := os.MkdirAll(filepath.Join(cfg, "sessions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg, "sessions", "1.json"), reg, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := openTest(t)
+	wakes := 0
+	l := &Live{Home: home, Store: st, Wake: func() { wakes++ },
+		CodexOpen: func(context.Context) map[string]int { return nil },
+		DSHOpen:   func(context.Context, []string) map[string]int { return nil }}
+	read := func() Session {
+		t.Helper()
+		ss := l.Sessions(context.Background())
+		if len(ss) != 1 || ss[0].Key != "claude:c1" {
+			t.Fatalf("sessions = %+v", ss)
+		}
+		return ss[0]
+	}
+	read()
+	if wakes != 0 {
+		t.Fatal("woke for a session without a transcript")
+	}
+	tr := filepath.Join(cfg, "projects", "-work-p", "c1.jsonl")
+	if err := os.MkdirAll(filepath.Dir(tr), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(at time.Time) {
+		t.Helper()
+		if err := os.WriteFile(tr, []byte(`{"type":"user","message":{"content":"hi"}}`+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(tr, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	write(now)
+	read()
+	read()
+	if wakes != 1 {
+		t.Fatalf("wakes after a write and two reads = %d", wakes)
+	}
+	write(now.Add(time.Second))
+	read()
+	if wakes != 2 {
+		t.Fatalf("wakes after a second write = %d", wakes)
+	}
+	if err := st.Put(context.Background(), thread("claude", "c1", "hi", Message{Role: "user", Text: "hi"}), "/work/p", "p", nil); err != nil {
+		t.Fatal(err)
+	}
+	write(now.Add(2 * time.Second))
+	if s := read(); s.Thread == 0 || s.Title != "hi" || wakes != 2 {
+		t.Fatalf("archived session %+v, wakes %d", s, wakes)
+	}
+}
