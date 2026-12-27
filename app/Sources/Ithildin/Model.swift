@@ -23,6 +23,7 @@ final class Store: ObservableObject {
 
     private var started = false
     private var notified = Set<String>()
+    private var sessionsTask: Task<Void, Never>?
 
     var servers: [ServerInfo] { (status?.servers ?? []).sorted { a, b in
         (a.draft == true ? 0 : 1, a.name) < (b.draft == true ? 0 : 1, b.name)
@@ -118,7 +119,6 @@ final class Store: ObservableObject {
         async let set: Settings = API.shared.call("GET", "/api/settings")
         async let tg: TelegramSettings = API.shared.call("GET", "/api/telegram")
         async let ints: [IntegrationInfo] = API.shared.call("GET", "/api/integrations")
-        async let live: [LiveSession] = API.shared.call("GET", "/api/sessions")
         guard var st = try? await stReq else {
             assign(\.online, false)
             return
@@ -134,8 +134,38 @@ final class Store: ObservableObject {
         assign(\.settings, (try? await set) ?? settings)
         assign(\.telegram, (try? await tg) ?? telegram)
         assign(\.integrations, (try? await ints) ?? integrations)
-        // shortcut: a failed call keeps the last list, so a daemon restarted with the archive off shows stale rows until the app restarts.
-        assign(\.sessions, (try? await live) ?? sessions)
+    }
+
+    /// Follows running sessions while the overview shows them; with it closed the daemon does not poll them.
+    func watchSessions(_ on: Bool) {
+        if on, sessionsTask == nil {
+            sessionsTask = Task { await sessionsLoop() }
+        } else if !on {
+            sessionsTask?.cancel()
+            sessionsTask = nil
+        }
+    }
+
+    /// The daemon's stream sends the list on connect and on each change, so a reconnect replaces a stale list.
+    /// A daemon without the stream is polled instead, never both.
+    private func sessionsLoop() async {
+        var pause: UInt64 = 1
+        while !Task.isCancelled {
+            let end = await API.shared.streamSessions { [weak self] list in self?.assign(\.sessions, list) }
+            if Task.isCancelled { return }
+            switch end {
+            case .ended: pause = 1
+            case .unsupported:
+                let list: [LiveSession]? = try? await API.shared.call("GET", "/api/sessions")
+                assign(\.sessions, list ?? [])
+                pause = 3
+            case .off, .failed:
+                // The archive is off or the daemon is gone: its old sessions are unknown now.
+                assign(\.sessions, [])
+                pause = min(pause * 2, 5)
+            }
+            try? await Task.sleep(nanoseconds: pause * 1_000_000_000)
+        }
     }
 
     /// Publishes only changes: every write to a @Published property redraws the window.

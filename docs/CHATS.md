@@ -223,6 +223,17 @@ that falls 256 events behind is disconnected and can reconnect. MCP
 notifications are not used: the daemon serves MCP without sessions
 (`Stateless`), where the GET stream is not available.
 
+The app subscribes the same way with the admin token: `GET /api/events`
+shares that one check. It sends `event: sessions` with the whole list in
+the format of `GET /api/sessions`, on connect and on each change; a change
+of `last` alone sends nothing. The list is whole rather than per key
+because one session open in two processes gives two rows with one key
+(#271). The app holds the stream only while the Overview is open, so with
+the window closed the daemon does not check sessions. A daemon without the
+stream (404) is polled every 3 s instead; 503 means the archive is off.
+Approval notifications keep using `GET /api/approvals/wait`: they must
+arrive with the window closed and include requests without a session.
+
 ## Measurements (this Mac, 2026-12-02)
 
 Archive: 550 threads (Claude 47, Codex 484, Qwen 19), 24 projects, 95k

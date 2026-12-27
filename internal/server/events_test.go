@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -321,5 +322,186 @@ func TestEventsBindThreadLate(t *testing.T) {
 	}
 	if snap["qwen:q1"].Thread != th.ID || snap["qwen:q2"].Key != "qwen:q2" || snap["qwen:q2"].Thread != 0 {
 		t.Fatalf("snapshot after reconnect = %+v", snap)
+	}
+}
+
+// listReader yields each session list on the admin stream.
+func listReader(t *testing.T, resp *http.Response) <-chan []chats.Session {
+	t.Helper()
+	ch := make(chan []chats.Session, 16)
+	go func() {
+		defer close(ch)
+		sc := bufio.NewScanner(resp.Body)
+		sc.Buffer(nil, 1<<20)
+		event := ""
+		for sc.Scan() {
+			line := sc.Text()
+			if name, ok := strings.CutPrefix(line, "event: "); ok {
+				event = name
+			} else if data, ok := strings.CutPrefix(line, "data: "); ok && event == "sessions" {
+				var ss []chats.Session
+				if err := json.Unmarshal([]byte(data), &ss); err != nil || ss == nil {
+					t.Errorf("list %q: %v", data, err)
+				}
+				ch <- ss
+			}
+		}
+	}()
+	return ch
+}
+
+func nextList(t *testing.T, ch <-chan []chats.Session) []chats.Session {
+	t.Helper()
+	select {
+	case ss, ok := <-ch:
+		if !ok {
+			t.Fatal("stream ended")
+		}
+		return ss
+	case <-time.After(5 * time.Second):
+		t.Fatal("no list")
+	}
+	return nil
+}
+
+// untilList skips lists until ok accepts one.
+func untilList(t *testing.T, ch <-chan []chats.Session, ok func([]chats.Session) bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		if ok(nextList(t, ch)) {
+			return
+		}
+	}
+	t.Fatal("no expected list")
+}
+
+func quiet(t *testing.T, ch <-chan []chats.Session) {
+	t.Helper()
+	select {
+	case ss := <-ch:
+		t.Fatalf("unchanged sessions sent %+v", ss)
+	case <-time.After(200 * time.Millisecond): // ten polls
+	}
+}
+
+func TestAdminEventsStream(t *testing.T) {
+	step := eventStep
+	eventStep = 20 * time.Millisecond
+	t.Cleanup(func() { eventStep = step })
+	home := t.TempDir()
+	t.Setenv("ITHIL_CHATS_HOME", home)
+	e := setup(t)
+	dir := filepath.Join(home, ".claude", "sessions")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	register := func(file string, pid int, status string, at int64) {
+		t.Helper()
+		b, _ := json.Marshal(map[string]any{"pid": pid, "sessionId": "s1", "status": status, "statusUpdatedAt": at, "procStart": "unknown"})
+		if err := os.WriteFile(filepath.Join(dir, file), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	register("a.json", os.Getpid(), "busy", 1000)
+	open := func(tok string) *http.Response {
+		req, _ := http.NewRequest("GET", e.srv.URL+"/api/events", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		return resp
+	}
+	if resp := open("itha_bad"); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("bad token: status %d", resp.StatusCode)
+	}
+	_, agentTok, _ := e.d.Store.AddAgent("office", []string{"chats"}, 0)
+	if resp := open(agentTok); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("agent token: status %d", resp.StatusCode)
+	}
+
+	resp := open(e.admin)
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("status %d, %s", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	lists := listReader(t, resp)
+	if ss := nextList(t, lists); len(ss) != 1 || ss[0].Key != "claude:s1" || ss[0].State != "working" {
+		t.Fatalf("snapshot = %+v", ss)
+	}
+	// A status write that changes nothing but the time is not a change.
+	register("a.json", os.Getpid(), "busy", 2000)
+	quiet(t, lists)
+	register("a.json", os.Getpid(), "idle", 3000)
+	if ss := nextList(t, lists); len(ss) != 1 || ss[0].State != "paused" {
+		t.Fatalf("after idle = %+v", ss)
+	}
+
+	// The same session in a second process is a second row, and stays put.
+	sleep := exec.Command("sleep", "30")
+	if err := sleep.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sleep.Process.Kill(); _ = sleep.Wait() })
+	register("b.json", sleep.Process.Pid, "busy", 4000)
+	if ss := nextList(t, lists); len(ss) != 2 || ss[0].Key != ss[1].Key || ss[0].PID == ss[1].PID {
+		t.Fatalf("two processes = %+v", ss)
+	}
+	quiet(t, lists)
+
+	// A second subscriber gets the current list at once, from the same poll.
+	if ss := nextList(t, listReader(t, open(e.admin))); len(ss) != 2 {
+		t.Fatalf("second snapshot = %+v", ss)
+	}
+
+	// The approval mark and its removal are changes.
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go func() {
+		_ = e.d.Hub.Approvals.Request(ctx, &hub.Pending{Server: "fake", Tool: "write", Session: "claude:s1"})
+	}()
+	ss := nextList(t, lists)
+	if !slices.ContainsFunc(ss, func(s chats.Session) bool { return s.Approval != "" && s.Request != nil }) {
+		t.Fatalf("approval mark = %+v", ss)
+	}
+	stop()
+	untilList(t, lists, func(ss []chats.Session) bool { return len(ss) == 2 && ss[0].Approval == "" && ss[1].Approval == "" })
+
+	// Ended sessions leave an empty list, not null.
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	untilList(t, lists, func(ss []chats.Session) bool { return len(ss) == 0 })
+
+	// Shutdown ends the stream, and the poll stops with its last subscriber.
+	e.d.stopEvents()
+	for range lists {
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		e.d.watch.mu.Lock()
+		idle := e.d.watch.stop == nil && e.d.watch.list == nil
+		e.d.watch.mu.Unlock()
+		if idle {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("sessions still polled without subscribers")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestAdminEventsArchiveOff(t *testing.T) {
+	t.Setenv("ITHIL_CHATS", "0")
+	e := setup(t)
+	req, _ := http.NewRequest("GET", e.srv.URL+"/api/events", nil)
+	req.Header.Set("Authorization", "Bearer "+e.admin)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("archive off: status %d", resp.StatusCode)
 	}
 }

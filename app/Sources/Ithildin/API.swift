@@ -302,6 +302,13 @@ final class API {
         return URLSession(configuration: c)
     }()
 
+    // Its own pool: an open stream must not hold a connection the other calls wait for.
+    private let streams: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.connectionProxyDictionary = [:]
+        return URLSession(configuration: c)
+    }()
+
     private let decoder: JSONDecoder = {
         let d = JSONDecoder()
         d.keyDecodingStrategy = .convertFromSnakeCase
@@ -357,6 +364,41 @@ final class API {
 
     func send(_ method: String, _ path: String, body: Encodable? = nil) async throws {
         _ = try await raw(method, path, body: body, timeout: 30)
+    }
+
+    enum StreamEnd { case ended, unsupported, off, failed }
+
+    /// Reads the daemon's session stream until it ends; each list goes to onList.
+    func streamSessions(_ onList: @escaping @MainActor ([LiveSession]) -> Void) async -> StreamEnd {
+        guard let token, let url = URL(string: base + "/api/events") else { return .failed }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 60 // idle limit: the daemon pings every 25 s
+        req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        do {
+            let (bytes, resp) = try await streams.bytes(for: req)
+            switch (resp as? HTTPURLResponse)?.statusCode ?? 0 {
+            case 200: break
+            case 404, 405: return .unsupported // a daemon older than the stream
+            case 503: return .off
+            default: return .failed
+            }
+            // lines skips blank lines, so each data line is taken as a whole event: the daemon sends one per event.
+            var event = ""
+            for try await line in bytes.lines {
+                if line.hasPrefix("event: ") {
+                    event = String(line.dropFirst(7))
+                } else if line.hasPrefix("data: ") {
+                    if event == "sessions", let list = try? decoder.decode([LiveSession].self, from: Data(line.dropFirst(6).utf8)) {
+                        await onList(list)
+                    }
+                    event = ""
+                }
+            }
+            return .ended
+        } catch {
+            return .failed
+        }
     }
 
     private func raw(_ method: String, _ path: String, body: Encodable?, timeout: TimeInterval) async throws -> Data {

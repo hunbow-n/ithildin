@@ -103,6 +103,8 @@ struct MainWindow: View {
     @ViewBuilder private var detail: some View {
         switch selection.section {
         case .overview: OverviewView()
+            .onAppear { Store.shared.watchSessions(true) }
+            .onDisappear { Store.shared.watchSessions(false) }
         case .chats: EmptyView()
         case .approvals: ApprovalsView()
         case .servers: ServersView()

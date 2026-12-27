@@ -611,7 +611,13 @@ func (d *Daemon) sessions(ctx context.Context) []chats.Session {
 // pending approvals against the full set of sessions so a foreign approval
 // cannot bind to a session of another project.
 func (d *Daemon) sessionsFor(ctx context.Context, agent vault.Agent) []chats.Session {
-	ss := d.markApprovals(d.Live.Sessions(ctx))
+	return d.viewSessions(d.markApprovals(d.Live.Sessions(ctx)), agent)
+}
+
+// viewSessions filters marked sessions for agent, masks the arguments they
+// ask to allow and sorts them; ss is left as it was.
+func (d *Daemon) viewSessions(ss []chats.Session, agent vault.Agent) []chats.Session {
+	ss = slices.Clone(ss)
 	scope := agent.ProjectScope()
 	srcScope := agent.SourceScope()
 	if scope.Restricted || srcScope.Restricted {
@@ -626,7 +632,9 @@ func (d *Daemon) sessionsFor(ctx context.Context, agent vault.Agent) []chats.Ses
 	for i := range ss {
 		if ss[i].Ask != nil {
 			// Full masking: chats__active can reach a model without the masking proxy.
-			ss[i].Ask.Args = shorten(d.maskText(ss[i].Ask.Args), argsPreview)
+			ask := *ss[i].Ask
+			ask.Args = shorten(d.maskText(ask.Args), argsPreview)
+			ss[i].Ask = &ask
 		}
 	}
 	chats.SortSessions(ss)
