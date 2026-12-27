@@ -237,6 +237,12 @@ func (s *Sessions) start(ctx context.Context, caller vault.Agent, args json.RawM
 		return s.view(prev), nil
 	}
 
+	// AddChild checks this again after approval; checking first keeps the
+	// owner from approving a start that cannot get its token.
+	if err := init.CoversSet(in.Scopes); err != nil {
+		return nil, fmt.Errorf("session scopes must be covered by yours: %w", err)
+	}
+
 	spec := rules.Spec{Engine: in.Engine, Mode: in.Mode, Restricted: in.Restricted, Dir: in.Dir, AddDirs: in.AddDirs, Scopes: in.Scopes}
 	preview := map[string]any{"engine": in.Engine, "mode": in.Mode, "restricted": in.Restricted, "protected": in.Protected, "dir": in.Dir,
 		"add_dirs": in.AddDirs, "scopes": in.Scopes, "model": in.Model, "effort": in.Effort,
