@@ -260,31 +260,47 @@ func HoldClaudeSession(name string, claude []string) error {
 		}
 	}
 	// Looked up apart, so a slow claude never delays the signal.
-	looks := make(chan []claudeAgent)
+	type look struct {
+		list   []claudeAgent
+		starts map[int]string // pid → start time, to tell a reused pid
+	}
+	looks := make(chan look)
 	go func() {
 		for {
 			if now, err := session(); err == nil {
-				looks <- now
+				l := look{now, map[int]string{}}
+				for _, p := range agentPIDs(now) {
+					l.starts[p] = startOf(p)
+				}
+				looks <- l
 			}
 			time.Sleep(time.Second)
 		}
 	}()
 	var last []claudeAgent
+	var starts map[int]string
 	seen, misses, start := false, 0, time.Now()
 	for {
 		select {
 		case <-sig:
-			killTrees(claudePIDs(agentPIDs(last))) // a pid freed since is not claude's
+			var still []int // the session's processes from the last look, not reused pids
+			for _, p := range agentPIDs(last) {
+				if st := startOf(p); st != "" && st == starts[p] {
+					still = append(still, p)
+				}
+			}
+			killTrees(still)
 			if now, err := session(); err == nil {
 				killTrees(agentPIDs(now)) // a process claimed since the last look
 				last = append(last, now...)
 			}
 			stop(last)
 			return nil
-		case now := <-looks:
+		case l := <-looks:
+			now := l.list
 			switch {
 			case len(agentPIDs(now)) > 0:
-				last, seen, misses = now, true, 0
+				last, starts, seen, misses = now, l.starts, true, 0
 			case seen && misses == 0: // maybe a handover: look once more
 				misses++
 			case seen: // the process is gone, maybe to be restarted unheld
@@ -297,16 +313,13 @@ func HoldClaudeSession(name string, claude []string) error {
 	}
 }
 
-// claudePIDs keeps the pids that still run claude.
-func claudePIDs(pids []int) []int {
-	var out []int
-	for _, p := range pids {
-		cmd, err := exec.Command("/bin/ps", "-o", "command=", "-p", strconv.Itoa(p)).Output()
-		if err == nil && strings.Contains(string(cmd), "claude") {
-			out = append(out, p)
-		}
+// startOf is the start time of pid, "" once it is gone.
+func startOf(pid int) string {
+	out, err := exec.Command("/bin/ps", "-o", "lstart=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return ""
 	}
-	return out
+	return strings.TrimSpace(string(out))
 }
 
 func agentPIDs(list []claudeAgent) []int {
