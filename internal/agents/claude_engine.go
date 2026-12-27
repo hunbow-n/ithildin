@@ -416,7 +416,7 @@ func (c *ClaudeEngine) command(ctx context.Context, s vault.Session, args ...str
 // route stages the installed Tunlock configuration after checking that it
 // is the profile's, so tunlock run checks the exact bytes that matched.
 func (c *ClaudeEngine) route(ctx context.Context, p vault.ClaudeProfile) (string, error) {
-	want, err := tunlock.ProfileConfig(ctx, p.TunlockConfig, p.TunlockConfigText)
+	want, err := tunlock.ProfileConfig(ctx, tunlock.InstalledCLI, p.TunlockConfig, p.TunlockConfigText)
 	if err != nil {
 		return "", fmt.Errorf("Tunlock configuration of Claude profile %q: %w", p.Name, err)
 	}
