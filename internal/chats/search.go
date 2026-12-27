@@ -439,8 +439,8 @@ func (s *Store) findThread(ctx context.Context, ref string, scope vault.ProjectS
 	}
 	var id int64
 	src, sid, ok := strings.Cut(ref, ":")
-	var q string
-	var args []any
+	var q, order string
+	var args, orderArgs []any
 	if ok && vault.IsKnownChatSource(src) {
 		if !sources.Allows(src) {
 			return Thread{}, fmt.Errorf("no thread %q", ref)
@@ -450,6 +450,8 @@ func (s *Store) findThread(ctx context.Context, ref string, scope vault.ProjectS
 	} else {
 		q = `SELECT t.id FROM threads t LEFT JOIN projects p ON p.id=t.project_id WHERE (t.source_id=? OR CAST(t.id AS TEXT)=?)`
 		args = []any{ref, ref}
+		// An archive id wins over another thread whose source id is the same digits.
+		order, orderArgs = ` ORDER BY CAST(t.id AS TEXT)=? DESC`, []any{ref}
 	}
 	if scopeClause != "" {
 		q += ` AND ` + scopeClause
@@ -459,7 +461,7 @@ func (s *Store) findThread(ctx context.Context, ref string, scope vault.ProjectS
 		q += ` AND ` + srcClause
 		args = append(args, srcArgs...)
 	}
-	if err := s.db.QueryRowContext(ctx, q+` LIMIT 1`, args...).Scan(&id); err != nil {
+	if err := s.db.QueryRowContext(ctx, q+order+` LIMIT 1`, append(args, orderArgs...)...).Scan(&id); err != nil {
 		return Thread{}, fmt.Errorf("no thread %q", ref)
 	}
 	t, err := s.thread(ctx, id)

@@ -24,6 +24,22 @@ type Chats struct {
 
 func (c *Chats) Name() string { return "chats" }
 
+// findThread looks a thread up. A running session the archive has not
+// imported yet gets its own error, so a client can tell it from a wrong key;
+// only a token that may list running sessions learns that one runs.
+func (c *Chats) findThread(ctx context.Context, st chats.ScopedStore, agent vault.Agent, ref string) (chats.Thread, error) {
+	t, err := st.FindThread(ctx, ref)
+	if err == nil || c.Active == nil || !agent.Allows("chats", "active") {
+		return t, err
+	}
+	for _, s := range c.Active(ctx, agent) {
+		if s.Thread == 0 && (s.Key == ref || s.ID == ref) {
+			return t, fmt.Errorf("thread %q is not archived yet: the session is running, and its thread appears after the next sync, usually within seconds", ref)
+		}
+	}
+	return t, err
+}
+
 func (c *Chats) Tools() []*mcp.Tool {
 	return []*mcp.Tool{
 		{Name: "search", Annotations: readOnly(),
@@ -47,7 +63,7 @@ func (c *Chats) Tools() []*mcp.Tool {
 			Description: "Read a conversation from the archive. Use around (a seq from search) to read the part that matched. " +
 				"Tool calls and outputs are left out unless include_tools is true.",
 			InputSchema: obj(map[string]*jsonschema.Schema{
-				"thread":        str("Thread id from search or list_threads"),
+				"thread":        str("Thread id from search or list_threads, or a session key (source:id) from active"),
 				"around":        {Type: "integer", Description: "Message seq to center on"},
 				"from":          {Type: "integer", Description: "First message seq"},
 				"to":            {Type: "integer", Description: "Last message seq"},
@@ -71,7 +87,7 @@ func (c *Chats) Tools() []*mcp.Tool {
 				"paused (the process is open but idle). With activity approval, request shows what waits: server, tool, args (a shortened preview with secrets masked), " +
 				"created, expires (the call is denied as a timeout after it) and open_url (a link that opens the request in the Ithildin app, where the user decides; opening it decides nothing). " +
 				"waiting_for, when the source tells: permission (with activity user; ask shows tool and args, masked and shortened), question (with activity user), input (when paused: the turn is over). " +
-				"state_since is when the current state, activity and waiting_for began. thread is the archive id for get_thread; guessed means the process could not be checked. host is the app the session runs in (for example IntelliJ IDEA, Terminal, tmux), when known.",
+				"state_since is when the current state, activity and waiting_for began. key (source:id) names the session from the start and works as thread in get_thread once archived; thread is the archive id, absent until the session is archived (usually within seconds); guessed means the process could not be checked. host is the app the session runs in (for example IntelliJ IDEA, Terminal, tmux), when known.",
 			InputSchema: obj(nil)},
 	}
 }
@@ -158,7 +174,7 @@ func (c *Chats) Call(ctx context.Context, agent vault.Agent, tool string, args j
 		}
 		return text(map[string]any{"results": out, "count": len(out)}), nil
 	case "get_thread":
-		t, err := st.FindThread(ctx, in.Thread)
+		t, err := c.findThread(ctx, st, agent, in.Thread)
 		if err != nil {
 			return nil, err
 		}
@@ -229,7 +245,7 @@ func (c *Chats) Call(ctx context.Context, agent vault.Agent, tool string, args j
 		}
 		return text(out), nil
 	case "resume":
-		t, err := st.FindThread(ctx, in.Thread)
+		t, err := c.findThread(ctx, st, agent, in.Thread)
 		if err != nil {
 			return nil, err
 		}

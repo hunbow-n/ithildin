@@ -17,8 +17,10 @@ import (
 // SessionEvent is one session's state in GET /events: ids and state only,
 // details come from chats__active.
 type SessionEvent struct {
-	Session    string    `json:"session"` // "<source>:<id>"
-	State      string    `json:"state"`   // working | waiting | paused | ended
+	Session    string    `json:"session"`          // "<source>:<id>"; kept for clients written before key
+	Key        string    `json:"key"`              // the same "<source>:<id>", named as in chats__active
+	State      string    `json:"state"`            // working | waiting | paused | ended
+	Thread     int64     `json:"thread,omitempty"` // archive id once the thread is imported
 	Activity   string    `json:"activity,omitempty"`
 	Tool       string    `json:"tool,omitempty"`
 	WaitingFor string    `json:"waiting_for,omitempty"`
@@ -164,7 +166,7 @@ func diffWatchedSessions(prev map[string]watchedEvent, ss []chats.Session) (map[
 	for _, s := range ss {
 		cur := watchedEvent{
 			ev: SessionEvent{
-				Session: s.Source + ":" + s.ID, State: s.State, Activity: s.Activity, Tool: s.Tool,
+				Session: s.Source + ":" + s.ID, Key: s.Source + ":" + s.ID, State: s.State, Thread: s.Thread, Activity: s.Activity, Tool: s.Tool,
 				WaitingFor: s.WaitingFor, StateSince: s.StateSince, Approval: s.Approval, Agent: s.Agent,
 			},
 			projectKey: s.ProjectKey,
@@ -180,7 +182,7 @@ func diffWatchedSessions(prev map[string]watchedEvent, ss []chats.Session) (map[
 			// Session moved to another project (e.g. after Regroup): let
 			// clients restricted to the old project drop it cleanly.
 			out = append(out, watchedEvent{
-				ev:         SessionEvent{Session: cur.ev.Session, State: "ended"},
+				ev:         SessionEvent{Session: cur.ev.Session, Key: cur.ev.Session, State: "ended"},
 				projectKey: p.projectKey,
 				source:     p.source,
 			})
@@ -200,7 +202,7 @@ func diffWatchedSessions(prev map[string]watchedEvent, ss []chats.Session) (map[
 	sort.Strings(ended)
 	for _, k := range ended {
 		out = append(out, watchedEvent{
-			ev:         SessionEvent{Session: k, State: "ended"},
+			ev:         SessionEvent{Session: k, Key: k, State: "ended"},
 			projectKey: prev[k].projectKey,
 			source:     prev[k].source,
 		})
@@ -210,7 +212,7 @@ func diffWatchedSessions(prev map[string]watchedEvent, ss []chats.Session) (map[
 
 // diffSessions returns the new state and the events that lead to it: new and
 // changed sessions, then ended ones. Last and the title are not compared, so
-// a transcript write alone sends nothing.
+// a transcript write alone sends nothing; the thread binding late is a change.
 func diffSessions(prev map[string]SessionEvent, ss []chats.Session) (map[string]SessionEvent, []SessionEvent) {
 	wprev := make(map[string]watchedEvent, len(prev))
 	for k, ev := range prev {

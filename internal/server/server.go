@@ -53,6 +53,7 @@ type Daemon struct {
 	Resolver *chats.ProjectResolver
 	Sessions *builtin.Sessions
 
+	syncWake     chan struct{} // a live session waits for its thread; holds one request
 	table        *mask.Table
 	masker       atomic.Pointer[mask.Masker]
 	secretMasker atomic.Pointer[mask.Masker]
@@ -196,7 +197,8 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 		}
 		d.Chats = cs
 		d.Sync = &chats.Syncer{Store: cs, Home: home, Redact: d.redactSecrets, ClaudeProfilesDir: vault.ClaudeProfilesDir(dir), Resolver: d.Resolver}
-		d.Live = &chats.Live{Home: home, ClaudeProfilesDir: vault.ClaudeProfilesDir(dir), Store: cs, Resolver: d.Resolver}
+		d.syncWake = make(chan struct{}, 1)
+		d.Live = &chats.Live{Home: home, ClaudeProfilesDir: vault.ClaudeProfilesDir(dir), Store: cs, Resolver: d.Resolver, Wake: d.wakeSync}
 		d.Hub.AddBuiltin(&builtin.Chats{Store: cs, Sync: d.Sync, Redact: d.redactSecrets, Active: d.sessionsFor})
 	}
 	d.Proxy = &proxy.Proxy{
@@ -553,17 +555,41 @@ func (d *Daemon) agentAuth(next http.Handler) http.Handler {
 	})
 }
 
-// syncChats imports agent histories now and every minute.
+// syncWakeGap is the least time between the end of a sync and one a live
+// session asked for; a variable so tests can run faster.
+var syncWakeGap = 5 * time.Second
+
+// wakeSync asks syncChats for a sync soon. Requests made meanwhile collapse
+// into one, and the caller never waits.
+func (d *Daemon) wakeSync() {
+	select {
+	case d.syncWake <- struct{}{}:
+	default:
+	}
+}
+
+// syncChats imports agent histories now and every minute, and sooner when
+// a running session is not archived yet (wakeSync).
 func (d *Daemon) syncChats(ctx context.Context) {
 	t := time.NewTimer(2 * time.Second)
 	defer t.Stop()
+	var ended time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-d.syncWake:
+			if wait := syncWakeGap - time.Since(ended); wait > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(wait):
+				}
+			}
 		}
 		r := d.Sync.Run(ctx)
+		ended = time.Now()
 		if n := len(r.Imported); n > 0 || len(r.Errors) > 0 {
 			ev := hub.Event{Kind: "system", Tool: "chats.sync", Outcome: "ok", Millis: float64(r.Millis)}
 			if len(r.Errors) > 0 {
