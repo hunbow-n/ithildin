@@ -57,7 +57,8 @@ func TestAnchorKillsTheSessionTreeOnSignal(t *testing.T) {
 	})
 	claude := filepath.Join(dir, "claude")
 	list := `[{"id":"ab12cd34","pid":` + strconv.Itoa(session.Process.Pid) + `,"name":"ithildin-s1"},{"id":"99aa88bb","pid":1,"name":"other"}]`
-	if err := os.WriteFile(claude, []byte("#!/bin/sh\necho '"+list+"'\n"), 0o755); err != nil {
+	calls := filepath.Join(dir, "calls")
+	if err := os.WriteFile(claude, []byte("#!/bin/sh\necho \"$*\" >> "+calls+"\necho '"+list+"'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -80,6 +81,11 @@ func TestAnchorKillsTheSessionTreeOnSignal(t *testing.T) {
 	}
 	_ = session.Wait()
 	eventually(t, "the tool command in its own process group survived", func() bool { return !alive(kidPID) })
+	// Claude's daemon restarts a killed session unless it is stopped.
+	b, _ := os.ReadFile(calls)
+	if !strings.Contains(string(b), "stop ab12cd34\n") || strings.Contains(string(b), "stop 99aa88bb") {
+		t.Fatalf("claude calls:\n%s", b)
+	}
 }
 
 func TestAnchorLetsGoWhenTheSessionEnds(t *testing.T) {

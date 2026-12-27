@@ -178,7 +178,7 @@ func anchorAlive(pid int, name string) bool {
 // HoldClaudeSession is the anchor, run by `tunlock run --hold`: it finds
 // the session named name through `claude agents` (claude is the command
 // that runs claude) and, on SIGTERM, SIGINT or SIGHUP, kills the session's
-// process tree and exits. It exits by itself once the session ends, or if
+// process tree, stops the session and exits. It exits by itself once the session ends, or if
 // it never sees the session within holdGrace.
 func HoldClaudeSession(name string, claude []string) error {
 	sig := make(chan os.Signal, 1)
@@ -187,43 +187,62 @@ func HoldClaudeSession(name string, claude []string) error {
 	// The only output: the pipe it goes to closes with the daemon, and a
 	// later write there would kill the anchor with SIGPIPE.
 	fmt.Println(holdReady)
-	sessionPIDs := func() ([]int, error) {
-		out, err := exec.Command(claude[0], append(claude[1:], "agents", "--json", "--all")...).Output()
+	run := func(args ...string) ([]byte, error) {
+		return exec.Command(claude[0], append(claude[1:], args...)...).Output()
+	}
+	session := func() ([]claudeAgent, error) {
+		out, err := run("agents", "--json", "--all")
 		if err != nil {
 			return nil, err
 		}
 		list, err := parseClaudeAgents(string(out))
-		var pids []int
+		var mine []claudeAgent
 		for _, e := range list {
-			if e.Name == name && e.PID > 0 {
-				pids = append(pids, e.PID)
+			if e.Name == name {
+				mine = append(mine, e)
 			}
 		}
-		return pids, err
+		return mine, err
 	}
-	var pids []int
+	var last []claudeAgent
 	seen, start := false, time.Now()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
 		select {
 		case <-sig:
-			killTrees(pids)
-			if now, err := sessionPIDs(); err == nil {
-				killTrees(now) // a process claimed since the last look
+			killTrees(agentPIDs(last))
+			if now, err := session(); err == nil {
+				killTrees(agentPIDs(now)) // a process claimed since the last look
+				last = append(last, now...)
+			}
+			// Claude's daemon restarts a killed session; only stop keeps it down.
+			for _, e := range last {
+				_, _ = run("stop", e.ID)
 			}
 			return nil
 		case <-tick.C:
-			now, err := sessionPIDs()
+			now, err := session()
+			running := agentPIDs(now)
 			switch {
 			case err != nil: // keep the last known processes
-			case len(now) > 0:
-				pids, seen = now, true
+			case len(running) > 0:
+				last, seen = now, true
 			case seen || time.Since(start) > holdGrace:
 				return nil
 			}
 		}
 	}
+}
+
+func agentPIDs(list []claudeAgent) []int {
+	var pids []int
+	for _, e := range list {
+		if e.PID > 0 {
+			pids = append(pids, e.PID)
+		}
+	}
+	return pids
 }
 
 // killTrees kills roots and every descendant: by parent, since Claude puts
