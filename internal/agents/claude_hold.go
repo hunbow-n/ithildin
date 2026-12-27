@@ -281,7 +281,7 @@ func HoldClaudeSession(name string, claude []string) error {
 				roots := map[int]string{}
 				if procs := processes(); len(procs) > 0 {
 					for _, p := range agentPIDs(now) {
-						if strings.Contains(procs[p].command, "claude") {
+						if runsClaude(procs[p]) {
 							roots[p] = procs[p].start
 						}
 					}
@@ -303,14 +303,20 @@ func HoldClaudeSession(name string, claude []string) error {
 	}()
 	var last []claudeAgent
 	var roots, tracked map[int]string
-	held := func() []int { return append(survivors(roots), survivors(tracked)...) }
 	seen, misses, start := false, 0, time.Now()
 	for {
 		select {
 		case <-sig:
-			killTrees(held())
+			killTrees(append(survivors(roots), survivors(tracked)...))
 			if now, err := session(); err == nil {
-				killTrees(agentPIDs(now)) // a process claimed since the last look
+				procs := processes()
+				var claimed []int // a process claimed since the last look
+				for _, p := range agentPIDs(now) {
+					if runsClaude(procs[p]) {
+						claimed = append(claimed, p)
+					}
+				}
+				killTrees(claimed)
 				last = append(last, now...)
 			}
 			stop(last)
@@ -322,9 +328,11 @@ func HoldClaudeSession(name string, claude []string) error {
 			case len(agentPIDs(now)) > 0:
 				last, roots, seen, misses = now, l.roots, true, 0
 			case seen && misses == 0: // maybe a handover: look once more
-				misses++
+				roots, misses = nil, 1 // no longer this session's
 			case seen: // the process is gone, maybe to be restarted unheld
-				killTrees(held()) // its tool commands may live on
+				// Its tool commands may live on; a root still alive went to
+				// another session.
+				killTrees(survivors(tracked))
 				stop(last)
 				return nil
 			case time.Since(start) > holdGrace:
@@ -341,7 +349,9 @@ type proc struct {
 
 // processes lists every process with its parent, start time and command.
 func processes() map[int]proc {
-	out, _ := exec.Command("/bin/ps", "-axo", "pid=,ppid=,lstart=,command=").Output()
+	cmd := exec.Command("/bin/ps", "-axo", "pid=,ppid=,lstart=,command=")
+	cmd.Env = append(os.Environ(), "LC_ALL=C") // lstart in five fields
+	out, _ := cmd.Output()
 	procs := map[int]proc{}
 	for _, line := range strings.Split(string(out), "\n") {
 		f := strings.Fields(line)
@@ -355,6 +365,12 @@ func processes() map[int]proc {
 		}
 	}
 	return procs
+}
+
+// runsClaude: Claude Code runs a session as `claude bg-spare ...` (2.1.352).
+func runsClaude(p proc) bool {
+	argv0, _, _ := strings.Cut(p.command, " ")
+	return filepath.Base(argv0) == "claude"
 }
 
 // survivors are the tracked processes still running under their start time.

@@ -44,7 +44,7 @@ func TestAnchorKillsTheSessionTreeOnSignal(t *testing.T) {
 	// The session: a process whose child runs in a process group of its own,
 	// as Claude runs a tool command.
 	kid := filepath.Join(dir, "kid")
-	session := exec.Command("/bin/sh", "-c", ": claude; set -m; sleep 300 & echo $! > "+kid+"; wait") // ": claude": runs claude, to the anchor
+	session := claudeLike("set -m; sleep 300 & echo $! > " + kid + "; wait")
 	if err := session.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestAnchorKillsTheSessionTreeOnSignal(t *testing.T) {
 func TestAnchorEndsADeadSessionsToolCommands(t *testing.T) {
 	dir := t.TempDir()
 	kid := filepath.Join(dir, "kid")
-	session := exec.Command("/bin/sh", "-c", ": claude; set -m; sleep 300 & echo $! > "+kid+"; wait") // ": claude": runs claude, to the anchor
+	session := claudeLike("set -m; sleep 300 & echo $! > " + kid + "; wait")
 	if err := session.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -314,4 +314,9 @@ func TestAnchorSparesAProcessThatIsNotClaude(t *testing.T) {
 	if !alive(other.Process.Pid) || !alive(kidPID) {
 		t.Fatal("the anchor killed a process that does not run claude")
 	}
+}
+
+// claudeLike runs script as Claude runs a session: argv[0] is claude.
+func claudeLike(script string) *exec.Cmd {
+	return &exec.Cmd{Path: "/bin/sh", Args: []string{"claude", "-c", script}}
 }
