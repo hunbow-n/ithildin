@@ -269,3 +269,24 @@ func TestReplayProtectedSessionWithoutItsRoute(t *testing.T) {
 		})
 	}
 }
+
+// A running protected session whose hold ended (#151) is not returned as
+// running: the caller has to stop it and resume it explicitly.
+func TestReplayRunningProtectedSessionLostItsHold(t *testing.T) {
+	e := newSessionsEnv(t)
+	e.approveAll(t)
+	args := e.startArgs("op1")
+	args["protected"] = true
+	out, err := e.call(e.owner, "start", args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := out["session"].(string)
+	e.eng.routeErr = errors.New("session is not held by Tunlock")
+	if _, err := e.call(e.owner, "resume", map[string]any{"session": id}); err == nil || !strings.Contains(err.Error(), "not held") {
+		t.Fatalf("resume of an unheld running session = %v", err)
+	}
+	if len(e.eng.tokens) != 1 {
+		t.Fatalf("the engine was asked to resume: %d calls", len(e.eng.tokens))
+	}
+}

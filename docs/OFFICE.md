@@ -166,7 +166,8 @@ side. Its tools are explicit scopes, which `*` does not reach. Rules:
   (a running child session, for one), since revoking it would revoke that
   token too.
 - Claude Code starts through the Claude profile and Tunlock wrapper when they
-  are set, directly otherwise (`ClaudeProfile.Direct()`).
+  are set, directly otherwise (`ClaudeProfile.Direct()`). A protected session
+  never starts directly (Protected sessions).
 - A Claude background session is tracked by the short id `--bg` prints: it
   survives `/clear` and a resume without flags, while the transcript id
   changes (`claude agents --json` reports both). A start needs a prompt and a
@@ -217,15 +218,61 @@ side. Its tools are explicit scopes, which `*` does not reach. Rules:
   open, the paste, a bare Enter and a pasted `1` were queued, not taken as
   the answer. That is the behavior of one version, so idle-only delivery
   is what keeps it safe.
-- A protected session is typed into through the same Tunlock route check
-  as a start (#151). That checks the route at the moment of input, not
-  that the running Claude process stays inside it.
+- A protected session is typed into only while Tunlock holds it under the
+  configuration it started with (Protected sessions).
 - The caller's key makes a send idempotent: a repeat returns the recorded
   outcome and types nothing; the same key with other text is refused. A
   refusal leaves the key free. If the outcome is unknown (no confirmation,
   or Ithildin stopped while typing), the next send into that session waits
   for the owner's approval, whatever its key. Only a hash of the text is
   kept. Each outcome goes to the log with the agent.
+
+### Protected sessions
+
+A protected session (`protected: true`, #151) runs only through a confirmed
+Tunlock route, and Tunlock holds it for its whole life:
+
+- It needs a Claude profile with a Tunlock configuration and a Tunlock with
+  `tunlock run --hold` (hunbow-n/tunlock#151). The start is refused with a
+  reason when Tunlock is missing (`not_installed`), older (`no_hold`), off
+  (`direct`), without a verified exit (`unverified`), unreadable
+  (`unreadable`) or on a configuration other than the profile's
+  (`config_mismatch`). The decision is Tunlock's own `verdict`, read fresh.
+- Claude runs a `--bg` session in a spare process of its own daemon, outside
+  the `tunlock run` that launched it, and each tool command in a process
+  group of its own (seen on 2.1.352). So before claude starts, Ithildin
+  starts an anchor, `ithil session-hold`, under `tunlock run --hold`, and
+  records its pid and the hash of the configuration in
+  `sessions/<id>.hold`. While the anchor lives, Tunlock refuses direct mode
+  and another configuration (`held_runs`).
+- When the user ends held sessions in Tunlock (`--end-held`, or End N
+  sessions in its app), Tunlock signals the anchor. The anchor freezes and
+  kills the session's process and every descendant, found by parent, stops
+  the session with `claude stop` (Claude's daemon restarts a killed one
+  within seconds) and exits; only then Tunlock removes its rules. The anchor
+  looks the session up in `claude agents --json --all` every second; once
+  the session's process is gone it stops the session too and lets the hold
+  go. A resume first ends the anchor of the earlier run.
+- Before each action that may send a request (resume, input, an allow of a
+  permission prompt) Ithildin checks that the anchor lives and that Tunlock
+  confirms the exit under the hash the session started with. An anchor gone
+  while the session runs (killed outright) makes Ithildin stop the session.
+  The anchor runs in a process group of its own and outlives a daemon
+  restart. A running session without its anchor (killed while the daemon
+  was down) is refused: it is stopped and resumed explicitly, which starts
+  a new anchor.
+- Not covered: a descendant that detaches to launchd (`nohup`, `setsid`, a
+  double fork) between two looks of the anchor, a tool command left running
+  when the session's process itself dies (seen on a live run: the anchor
+  stops the session, but the orphan is no longer found by parent), and Tunlock's exceptions in
+  protected mode: `BYPASS_NETS` and the DNS servers leave through the
+  physical interface, so a session reaches them outside the tunnel (seen on
+  a live run). Claude's daemon and its spare processes opened no outside
+  connections in that run; that is one version's behavior, and the live
+  acceptance (#258) checks it again.
+- A status check before a start proves nothing about a running process; the
+  hold does. What leaves the Mac in each case is measured by the live
+  acceptance, #258 (step 15 of Tunlock's `docs/TESTING.md`).
 
 ### Checking an outcome
 

@@ -48,6 +48,11 @@ func (c *ClaudeEngine) Input(ctx context.Context, s vault.Session, text string) 
 	if mentionRe.MatchString(text) {
 		return errors.New(`text may not have a word starting with "@": Claude Code attaches that file without asking; name the file in words`)
 	}
+	if s.Protected {
+		if err := c.checkHold(s); err != nil {
+			return err
+		}
+	}
 	e, err := c.agent(ctx, s)
 	if err != nil {
 		return err

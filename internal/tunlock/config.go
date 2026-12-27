@@ -2,6 +2,8 @@ package tunlock
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -156,14 +158,35 @@ func (cfg EffectiveConfig) Anchor() string {
 
 // ProfileConfig is the effective configuration a Claude profile names: a
 // config file path, or the config text kept in the vault.
-func ProfileConfig(ctx context.Context, path, text string) (EffectiveConfig, error) {
+func ProfileConfig(ctx context.Context, bin, path, text string) (EffectiveConfig, error) {
 	if path != "" {
-		return ConfigValues(ctx, InstalledCLI, path)
+		return ConfigValues(ctx, bin, path)
 	}
 	staged, err := StageConfig(text)
 	if err != nil {
 		return "", err
 	}
 	defer os.Remove(staged)
-	return ConfigValues(ctx, InstalledCLI, staged)
+	return ConfigValues(ctx, bin, staged)
+}
+
+// StageInstalled snapshots the installed configuration for `tunlock run`,
+// which binds a launch to the exact bytes it checked. It returns the
+// snapshot path, which the caller removes once the command has started its
+// work, the snapshot's sha256 (the hash the guard reports while it runs that
+// configuration) and its effective values for the caller to match.
+func StageInstalled(ctx context.Context, bin, installed string) (path, pin string, got EffectiveConfig, err error) {
+	config, err := ReadConfig(installed)
+	if err != nil {
+		return "", "", "", err
+	}
+	if path, err = StageConfig(config); err != nil {
+		return "", "", "", err
+	}
+	if got, err = ConfigValues(ctx, bin, path); err != nil {
+		os.Remove(path)
+		return "", "", "", err
+	}
+	sum := sha256.Sum256([]byte(config))
+	return path, hex.EncodeToString(sum[:]), got, nil
 }

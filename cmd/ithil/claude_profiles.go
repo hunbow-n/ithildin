@@ -421,19 +421,11 @@ func runUnderTunlock(want *tunlock.EffectiveConfig, bin string, args ...string) 
 	}
 	// Give tunlock run the exact bytes that we matched. Its fresh check binds
 	// the approved launch to the guard's hash of the active configuration.
-	config, err := tunlock.ReadConfig(installedTunlockConfig)
-	if err != nil {
-		return err
-	}
-	tmp, err := tunlock.StageConfig(config)
+	tmp, _, got, err := tunlock.StageInstalled(context.Background(), tunlockCLI, installedTunlockConfig)
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp)
-	got, err := configValues(tunlockCLI, tmp)
-	if err != nil {
-		return err
-	}
 	if got != *want {
 		return errors.New("Tunlock configuration changed before launch")
 	}

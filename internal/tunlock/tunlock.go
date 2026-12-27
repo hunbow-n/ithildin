@@ -16,13 +16,20 @@ import (
 
 // Status is the subset of `tunlock status --porcelain` Ithildin uses.
 type Status struct {
-	Installed bool      `json:"installed"`
-	Mode      string    `json:"mode"`  // protected | off
-	Phase     string    `json:"phase"` // open | blocked | ...
-	EgressOK  bool      `json:"egress_ok"`
-	EgressIP  string    `json:"egress_ip,omitempty"`
-	Country   string    `json:"egress_country,omitempty"`
-	Stale     bool      `json:"stale"`
+	Installed bool   `json:"installed"`
+	Mode      string `json:"mode"`  // protected | off
+	Phase     string `json:"phase"` // open | blocked | ...
+	EgressOK  bool   `json:"egress_ok"`
+	EgressIP  string `json:"egress_ip,omitempty"`
+	Country   string `json:"egress_country,omitempty"`
+	Stale     bool   `json:"stale"`
+	// Verdict is Tunlock's own summary (protected | blocked | direct |
+	// unprotected | error | unknown); Reason is its machine-readable cause.
+	Verdict string `json:"verdict,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	// Config is the sha256 of the configuration the guard runs; it needs a
+	// Tunlock with run --hold.
+	Config    string    `json:"config,omitempty"`
 	Error     string    `json:"error,omitempty"`
 	Checked   time.Time `json:"checked"`
 	ReadError string    `json:"read_error,omitempty"`
@@ -100,6 +107,12 @@ func read(path string) Status {
 			st.Stale = v == "1"
 		case "error":
 			st.Error = v
+		case "verdict":
+			st.Verdict = v
+		case "reason":
+			st.Reason = v
+		case "config":
+			st.Config = v
 		}
 	}
 	return st
