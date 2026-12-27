@@ -247,26 +247,32 @@ Tunlock route, and Tunlock holds it for its whole life:
   and another configuration (`held_runs`).
 - When the user ends held sessions in Tunlock (`--end-held`, or End N
   sessions in its app), Tunlock signals the anchor. The anchor freezes and
-  kills the session's process and every descendant, found by parent, and
-  exits; only then Tunlock removes its rules. The anchor looks the session
-  up in `claude agents --json --all` every second and lets the hold go once
-  the session ends.
+  kills the session's process and every descendant, found by parent, stops
+  the session with `claude stop` (Claude's daemon restarts a killed one
+  within seconds) and exits; only then Tunlock removes its rules. The anchor
+  looks the session up in `claude agents --json --all` every second; once
+  the session's process is gone it stops the session too and lets the hold
+  go. A resume first ends the anchor of the earlier run.
 - Before each action that may send a request (resume, input, an allow of a
   permission prompt) Ithildin checks that the anchor lives and that Tunlock
   confirms the exit under the hash the session started with. An anchor gone
   while the session runs (killed outright) makes Ithildin stop the session.
-  A running session without its anchor, after a daemon restart for one, is
-  refused: it is stopped and resumed explicitly, which starts a new anchor.
+  The anchor runs in a process group of its own and outlives a daemon
+  restart. A running session without its anchor (killed while the daemon
+  was down) is refused: it is stopped and resumed explicitly, which starts
+  a new anchor.
 - Not covered: a descendant that detaches to launchd (`nohup`, `setsid`, a
-  double fork) between two looks of the anchor, and Tunlock's exceptions in
+  double fork) between two looks of the anchor, a tool command left running
+  when the session's process itself dies (seen on a live run: the anchor
+  stops the session, but the orphan is no longer found by parent), and Tunlock's exceptions in
   protected mode: `BYPASS_NETS` and the DNS servers leave through the
   physical interface, so a session reaches them outside the tunnel (seen on
   a live run). Claude's daemon and its spare processes opened no outside
   connections in that run; that is one version's behavior, and the live
-  run of #151 checks it again.
+  acceptance (#258) checks it again.
 - A status check before a start proves nothing about a running process; the
-  hold does. What leaves the Mac in each case is measured by the live run
-  of #151 (step 15 of Tunlock's `docs/TESTING.md`).
+  hold does. What leaves the Mac in each case is measured by the live
+  acceptance, #258 (step 15 of Tunlock's `docs/TESTING.md`).
 
 ### Checking an outcome
 

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/hunbow-n/ithildin/internal/chats"
 	"github.com/hunbow-n/ithildin/internal/tunlock"
@@ -46,6 +47,9 @@ type ClaudeEngine struct {
 	// configuration; "" means the standard paths. Self is the ithil binary
 	// that anchors protected sessions; "" means this executable.
 	Tunlock, TunlockConfig, Self string
+	// watches maps a session ID to a channel closed once the exit of its
+	// latest anchor is handled.
+	watches sync.Map
 }
 
 var (

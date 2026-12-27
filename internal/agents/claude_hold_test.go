@@ -95,7 +95,8 @@ func TestAnchorLetsGoWhenTheSessionEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	claude := filepath.Join(dir, "claude")
-	if err := os.WriteFile(claude, []byte("#!/bin/sh\ncat "+state+"\n"), 0o755); err != nil {
+	calls := filepath.Join(dir, "calls")
+	if err := os.WriteFile(claude, []byte("#!/bin/sh\necho \"$*\" >> "+calls+"\ncat "+state+"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	anchor := exec.Command(os.Args[0], "-test.run=^TestHelperAnchor$")
@@ -117,6 +118,10 @@ func TestAnchorLetsGoWhenTheSessionEnds(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the anchor kept holding a session that ended")
+	}
+	// Claude's daemon may restart a session whose process died.
+	if b, _ := os.ReadFile(calls); !strings.Contains(string(b), "stop ab12cd34\n") {
+		t.Fatalf("claude calls:\n%s", b)
 	}
 }
 
@@ -197,13 +202,29 @@ esac`)
 		t.Fatal(err)
 	}
 
+	// A resume retires the earlier anchor and waits for its exit to be
+	// handled first, so that it cannot stop the resumed run.
+	old := h.PID
+	if err := c.Resume(context.Background(), s, ""); err != nil {
+		t.Fatalf("resume = %v", err)
+	}
+	calls, _ := os.ReadFile(log)
+	if i, j := strings.Index(string(calls), "|stop ab12cd34"), strings.Index(string(calls), "--resume"); i < 0 || j < i {
+		t.Fatalf("claude calls:\n%s", calls)
+	}
+	if h, err = c.readHold(s); err != nil || h.PID == old || !anchorAlive(h.PID, "ithildin-s1") || anchorAlive(old, "ithildin-s1") {
+		t.Fatalf("anchors after resume: old %d, new %+v %v", old, h, err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(h.PID, syscall.SIGKILL) })
+	stops := strings.Count(string(calls), "|stop ab12cd34")
+
 	// The anchor killed outright: the session is stopped and refused.
 	if err := syscall.Kill(h.PID, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, "an unheld session was not stopped", func() bool {
 		calls, _ := os.ReadFile(log)
-		return strings.Contains(string(calls), "|stop ab12cd34")
+		return strings.Count(string(calls), "|stop ab12cd34") > stops
 	})
 	if err := c.CheckRoute(context.Background(), s); err == nil || !strings.Contains(err.Error(), "not held") {
 		t.Fatalf("unheld session = %v", err)

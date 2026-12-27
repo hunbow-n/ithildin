@@ -71,6 +71,7 @@ func (c *ClaudeEngine) hold(ctx context.Context, s vault.Session, p vault.Claude
 	if err := tunlock.RequireRoute(c.tunlockCLI(), pin); err != nil {
 		return err
 	}
+	c.retire(s)
 	self := c.Self
 	if self == "" {
 		if self, err = os.Executable(); err != nil {
@@ -85,6 +86,9 @@ func (c *ClaudeEngine) hold(ctx context.Context, s vault.Session, p vault.Claude
 	// Not tied to ctx: the anchor outlives the call that started the session.
 	cmd := exec.Command(c.tunlockCLI(), args...)
 	cmd.Env = append(tunlock.InstalledEnv(), "TUNLOCK_CONF="+staged)
+	// A group of its own (as --hold needs anyway), so a failed start is
+	// killed whole and does not keep the pipes open.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.StdoutPipe()
@@ -103,19 +107,43 @@ func (c *ClaudeEngine) hold(ctx context.Context, s vault.Session, p vault.Claude
 	select {
 	case ok = <-ready:
 	case <-time.After(holdWait):
-		_ = cmd.Process.Kill()
+	case <-ctx.Done():
 	}
 	if !ok {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = cmd.Wait()
 		return fmt.Errorf("Tunlock did not hold session %s: %s", s.ID, orErr(lastLine(stderr.String()), errors.New("no answer")))
 	}
 	if _, err := c.writeSessionFile(s.ID+".hold", claudeHold{PID: cmd.Process.Pid, Pin: pin}); err != nil {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = cmd.Wait()
 		return err
 	}
-	go c.watchHold(s, cmd)
+	done := make(chan struct{})
+	c.watches.Store(s.ID, done)
+	go func() {
+		defer close(done)
+		c.watchHold(s, cmd)
+	}()
 	return nil
+}
+
+// retire ends the anchor of an earlier run of s and waits until its exit is
+// handled, so that it cannot stop the run about to start.
+func (c *ClaudeEngine) retire(s vault.Session) {
+	name := ClaudeSessionName(s.ID)
+	if h, err := c.readHold(s); err == nil && anchorAlive(h.PID, name) {
+		_ = syscall.Kill(h.PID, syscall.SIGTERM)
+		for i := 0; i < 100 && anchorAlive(h.PID, name); i++ {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	if done, ok := c.watches.Load(s.ID); ok {
+		select {
+		case <-done.(chan struct{}):
+		case <-time.After(time.Minute): // watchHold's own bound
+		}
+	}
 }
 
 // watchHold reaps the anchor. An anchor gone while Claude still runs the
@@ -178,8 +206,9 @@ func anchorAlive(pid int, name string) bool {
 // HoldClaudeSession is the anchor, run by `tunlock run --hold`: it finds
 // the session named name through `claude agents` (claude is the command
 // that runs claude) and, on SIGTERM, SIGINT or SIGHUP, kills the session's
-// process tree, stops the session and exits. It exits by itself once the session ends, or if
-// it never sees the session within holdGrace.
+// process tree, stops the session and exits. Once the session's process is
+// gone it stops the session too and exits; it also exits if it never sees
+// the session within holdGrace.
 func HoldClaudeSession(name string, claude []string) error {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
@@ -188,7 +217,11 @@ func HoldClaudeSession(name string, claude []string) error {
 	// later write there would kill the anchor with SIGPIPE.
 	fmt.Println(holdReady)
 	run := func(args ...string) ([]byte, error) {
-		return exec.Command(claude[0], append(claude[1:], args...)...).Output()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, claude[0], append(claude[1:], args...)...)
+		cmd.WaitDelay = time.Second // a child left holding the pipe
+		return cmd.Output()
 	}
 	session := func() ([]claudeAgent, error) {
 		out, err := run("agents", "--json", "--all")
@@ -204,10 +237,24 @@ func HoldClaudeSession(name string, claude []string) error {
 		}
 		return mine, err
 	}
+	// Claude's daemon restarts a killed session; only stop keeps it down.
+	stop := func(list []claudeAgent) {
+		for _, e := range list {
+			_, _ = run("stop", e.ID)
+		}
+	}
+	// Looked up apart, so a slow claude never delays the signal.
+	looks := make(chan []claudeAgent)
+	go func() {
+		for {
+			if now, err := session(); err == nil {
+				looks <- now
+			}
+			time.Sleep(time.Second)
+		}
+	}()
 	var last []claudeAgent
 	seen, start := false, time.Now()
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
 	for {
 		select {
 		case <-sig:
@@ -216,19 +263,16 @@ func HoldClaudeSession(name string, claude []string) error {
 				killTrees(agentPIDs(now)) // a process claimed since the last look
 				last = append(last, now...)
 			}
-			// Claude's daemon restarts a killed session; only stop keeps it down.
-			for _, e := range last {
-				_, _ = run("stop", e.ID)
-			}
+			stop(last)
 			return nil
-		case <-tick.C:
-			now, err := session()
-			running := agentPIDs(now)
+		case now := <-looks:
 			switch {
-			case err != nil: // keep the last known processes
-			case len(running) > 0:
+			case len(agentPIDs(now)) > 0:
 				last, seen = now, true
-			case seen || time.Since(start) > holdGrace:
+			case seen: // the process is gone, maybe to be restarted unheld
+				stop(last)
+				return nil
+			case time.Since(start) > holdGrace:
 				return nil
 			}
 		}
