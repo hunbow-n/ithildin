@@ -526,9 +526,11 @@ Code 2.1.352; its findings set these rules:
 - A user or plugin `PermissionRequest` hook would race the host the same
   way; the chat refuses to start while user settings define one.
 - A settings file that fails validation is ignored without an error in
-  print mode. After `system/init` the daemon checks `permissionMode`,
-  `mcp_servers` and `tools` against the request and ends the process
-  before the first turn on a mismatch.
+  print mode, so the daemon checks the process, not its files. Before the
+  first turn (`system/init` comes only with a turn) it asks `initialize`
+  for the version and permission mode and `mcp_status` for the MCP
+  servers, and ends the process on a mismatch: an older Claude Code than
+  2.1.352, another mode, or servers other than the requested ones.
 - Print mode skips the folder trust dialog, so Ithildin starts a chat only
   in a folder Claude already trusts, as with `sessions`.
 - Claude does not stop a second writer: two processes resuming one thread
