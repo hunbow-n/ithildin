@@ -506,6 +506,48 @@ Pressing keys in `claude attach` (as `agents_office` did) is not an approval
 channel: Ithildin never answers prompts on its own, and no client answers
 them without a decision in the approval queue.
 
+## Native chat
+
+The chat inside Ithildin (#152) talks to Claude Code over its print-mode
+protocol, not through `--bg` and `claude attach`: `claude -p
+--input-format stream-json --output-format stream-json`, a child of the
+daemon. It streams partial replies, takes input as protocol messages
+(no `/`, `!` or `@` limits of a typed paste), interrupts one turn and keeps
+the process, and asks `AskUserQuestion` through the host. Sessions agents
+start through `sessions` stay on `--bg`. Decided by the spike #32 on Claude
+Code 2.1.352; its findings set these rules:
+
+- One approval channel: the daemon is the SDK host
+  (`--permission-prompt-tool stdio`) and answers each `can_use_tool` from
+  the approval queue. The session gets no `PermissionRequest` hook: with a
+  hook and a host both, Claude asks both at once and takes the first
+  answer, so an allow can beat a deny. Without a host, print mode denies
+  every prompt, and a closed stdin denies the one waiting.
+- A user or plugin `PermissionRequest` hook would race the host the same
+  way; the chat refuses to start while user settings define one.
+- A settings file that fails validation is ignored without an error in
+  print mode, so the daemon checks the process, not its files. Before the
+  first turn (`system/init` comes only with a turn) it asks `initialize`
+  for the version and permission mode and `mcp_status` for the MCP
+  servers, and ends the process on a mismatch: an older Claude Code than
+  2.1.352, another mode, or servers other than the requested ones.
+- Print mode skips the folder trust dialog, so Ithildin starts a chat only
+  in a folder Claude already trusts, as with `sessions`.
+- Claude does not stop a second writer: two processes resuming one thread
+  both write, and the transcript forks. A thread live elsewhere (in
+  `chats__active`: a terminal, a `--bg` session, another chat) opens read
+  only, with continue in a terminal or `--fork-session`; the daemon runs at
+  most one process per thread. A resume from outside while the chat runs
+  cannot be prevented, only seen in `chats__active` and shown.
+- A protected chat (#151) runs under `tunlock run --hold`, and that is not
+  enough alone: a tool command runs in a process group of its own and,
+  after Claude's process is killed, goes on and finishes its work. The
+  anchor `ithil session-hold` tracks and ends the chat's processes as it
+  does for `--bg` (Protected sessions).
+- A daemon restart closes the chat's stdin. A turn with an unknown outcome
+  is never repeated on its own; the chat continues only by an explicit
+  `--resume`, which keeps the thread id and its history.
+
 ## What an agent system keeps
 
 The system owns its model and storage. Rules from #73 that apply to any
