@@ -88,6 +88,44 @@ func toolUse(name, input string) string {
 	return `{"type":"assistant","timestamp":"2026-12-10T10:00:00Z","message":{"content":[{"type":"tool_use","name":"` + name + `","input":` + input + `}]}}`
 }
 
+// Claude rewrites its registry in place: a read that catches it empty or
+// half written keeps the session as it was (#276).
+func TestLiveClaudeTornRegistry(t *testing.T) {
+	home := t.TempDir()
+	cfg := filepath.Join(home, ".claude")
+	reg := filepath.Join(cfg, "sessions", "s1.json")
+	regWaiting(t, cfg, "s1", "idle", "")
+	l := &Live{Home: home, CodexOpen: func(context.Context) map[string]int { return nil }}
+	state := func() string {
+		t.Helper()
+		ss := l.Sessions(context.Background())
+		if len(ss) == 0 {
+			return "gone"
+		}
+		return ss[0].State
+	}
+	if got := state(); got != "paused" {
+		t.Fatalf("readable = %s", got)
+	}
+	for _, torn := range []string{"", `{"pid":`} {
+		writeFile(t, reg, torn)
+		if got := state(); got != "paused" {
+			t.Fatalf("torn %q = %s, want the state read before", torn, got)
+		}
+	}
+	if err := os.Remove(reg); err != nil {
+		t.Fatal(err)
+	}
+	if got := state(); got != "gone" {
+		t.Fatalf("removed = %s", got)
+	}
+	// A file never read whole shows nothing until it is.
+	writeFile(t, reg, "")
+	if got := state(); got != "gone" {
+		t.Fatalf("new torn = %s", got)
+	}
+}
+
 func TestLiveClaudeWaitingFor(t *testing.T) {
 	home := t.TempDir()
 	cfg := filepath.Join(home, ".claude")
