@@ -35,13 +35,6 @@ func (s *Sessions) Permission(ctx context.Context, agent vault.Agent, p Prompt) 
 	if eng == nil {
 		return nil, fmt.Errorf("session %q runs on engine %q, which Ithildin does not run", rec.ID, rec.Engine)
 	}
-	var questions []hub.Question
-	if p.Tool == "AskUserQuestion" {
-		var err error
-		if questions, err = askQuestions(p.Input); err != nil {
-			return nil, err
-		}
-	}
 	ectx, cancel := context.WithTimeout(ctx, engineTimeout)
 	_, err := eng.Waiting(ectx, rec, p.Run)
 	cancel()
@@ -51,19 +44,41 @@ func (s *Sessions) Permission(ctx context.Context, agent vault.Agent, p Prompt) 
 	actx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	go watchPrompt(actx, func() { stop(errAnswered) }, eng, rec, p.Run, promptPoll)
-	answers, err := s.Hub.ApprovePrompt(actx, agent, rec.Engine+":"+p.Run, rec.Engine, p.Tool, p.Input, questions)
-	if err != nil {
-		if context.Cause(actx) == errAnswered {
-			return nil, errAnswered
+	var route func(context.Context) error
+	if rec.Protected {
+		route = func(ctx context.Context) error { return eng.CheckRoute(ctx, rec) }
+	}
+	out, err := DecidePrompt(actx, s.Hub, agent, rec.Engine+":"+p.Run, rec.Engine, p, route)
+	if err != nil && context.Cause(actx) == errAnswered {
+		return nil, errAnswered
+	}
+	return out, err
+}
+
+// DecidePrompt queues an engine's permission prompt of a session (its key
+// in chats__active) for the owner and waits. It returns the input the engine
+// must get back with the allow (nil: run it as asked), or an error that
+// denies the call. An AskUserQuestion comes back with the owner's answers.
+// route, when set, checks a protected session's Tunlock route after an
+// allow (#151); a deny needs none.
+func DecidePrompt(ctx context.Context, h *hub.Hub, agent vault.Agent, session, engine string, p Prompt, route func(context.Context) error) (json.RawMessage, error) {
+	var questions []hub.Question
+	if p.Tool == "AskUserQuestion" {
+		var err error
+		if questions, err = askQuestions(p.Input); err != nil {
+			return nil, err
 		}
+	}
+	answers, err := h.ApprovePrompt(ctx, agent, session, engine, p.Tool, p.Input, questions)
+	if err != nil {
 		return nil, err
 	}
-	if rec.Protected {
+	if route != nil {
 		// An allow continues the engine's work, so it passes the route check
-		// of an input (#151); a deny needs none.
-		ectx, cancel := context.WithTimeout(ctx, engineTimeout)
+		// of an input (#151).
+		rctx, cancel := context.WithTimeout(ctx, engineTimeout)
 		defer cancel()
-		if err := eng.CheckRoute(ectx, rec); err != nil {
+		if err := route(rctx); err != nil {
 			return nil, fmt.Errorf("allowed in Ithildin, but the session's Tunlock route failed the check, so the call is denied: %w", err)
 		}
 	}

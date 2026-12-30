@@ -1,7 +1,6 @@
 package agents
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,131 +13,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hunbow-n/ithildin/internal/agents/chattest"
 	"github.com/hunbow-n/ithildin/internal/vault"
 )
 
-// The test binary plays claude -p for StartChat when ITHIL_FAKE_CHAT is set:
-// the part of the stream-json protocol the chat uses, as seen on 2.1.352.
+// The test binary plays claude -p for StartChat when ITHIL_FAKE_CHAT is set.
 func TestMain(m *testing.M) {
 	if os.Getenv("ITHIL_FAKE_CHAT") != "" {
-		fakeChat()
+		chattest.Fake()
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
-}
-
-func fakeChat() {
-	env := func(k, def string) string {
-		if v := os.Getenv(k); v != "" {
-			return v
-		}
-		return def
-	}
-	out := json.NewEncoder(os.Stdout)
-	emit := func(v any) { _ = out.Encode(v) }
-	result := func(sub, text string) {
-		emit(map[string]any{"type": "result", "subtype": sub, "result": text, "session_id": "sess-1"})
-	}
-	ctrlOK := func(id string, body any) {
-		emit(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": id, "response": body}})
-	}
-	pending := map[string]string{} // our request id → what the turn does with the answer
-	in := bufio.NewScanner(os.Stdin)
-	in.Buffer(nil, 1<<20)
-	for in.Scan() {
-		var m struct {
-			Type      string `json:"type"`
-			RequestID string `json:"request_id"`
-			Request   struct {
-				Subtype string `json:"subtype"`
-			} `json:"request"`
-			Response struct {
-				Subtype   string          `json:"subtype"`
-				RequestID string          `json:"request_id"`
-				Response  json.RawMessage `json:"response"`
-				Error     string          `json:"error"`
-			} `json:"response"`
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		}
-		if json.Unmarshal(in.Bytes(), &m) != nil {
-			continue
-		}
-		switch m.Type {
-		case "control_request":
-			switch m.Request.Subtype {
-			case "initialize":
-				ctrlOK(m.RequestID, map[string]any{"claude_code_version": env("FAKE_VERSION", "2.1.352"),
-					"current_permission_mode": env("FAKE_MODE", "default"), "pid": 4242})
-			case "mcp_status":
-				var servers []map[string]string
-				for _, n := range strings.Split(env("FAKE_MCP", "ithildin"), ",") {
-					servers = append(servers, map[string]string{"name": n, "status": "connected"})
-				}
-				ctrlOK(m.RequestID, map[string]any{"mcpServers": servers})
-			case "interrupt":
-				for id := range pending {
-					emit(map[string]any{"type": "control_cancel_request", "request_id": id})
-					pending[id] = "withdrawn"
-				}
-				ctrlOK(m.RequestID, map[string]any{})
-				result("error_during_execution", "")
-			default:
-				emit(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "error", "request_id": m.RequestID, "error": "unknown"}})
-			}
-		case "control_response":
-			what, ok := pending[m.Response.RequestID]
-			if !ok {
-				continue
-			}
-			delete(pending, m.Response.RequestID)
-			switch what {
-			case "withdrawn":
-				emit(map[string]any{"type": "late", "response": m.Response.Response})
-			case "unknown":
-				result("success", m.Response.Subtype+":"+m.Response.Error)
-			default:
-				result("success", string(m.Response.Response))
-			}
-		case "user":
-			text := m.Message.Content
-			emit(map[string]any{"type": "system", "subtype": "init", "session_id": "sess-1"})
-			emit(map[string]any{"type": "stream_event", "event": map[string]any{"type": "content_block_delta"}, "session_id": "sess-1"})
-			switch text {
-			case "tool", "hang":
-				id := "p-" + text
-				pending[id] = text
-				emit(map[string]any{"type": "control_request", "request_id": id, "request": map[string]any{
-					"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "toolu_1", "input": map[string]any{"command": "touch x"}}})
-			case "unknown":
-				pending["u-1"] = "unknown"
-				emit(map[string]any{"type": "control_request", "request_id": "u-1", "request": map[string]any{"subtype": "elicitation"}})
-			case "stall": // stops reading stdin
-				time.Sleep(time.Hour)
-			case "die":
-				fmt.Fprintln(os.Stderr, "boom")
-				os.Exit(3)
-			case "orphan":
-				// A descendant that keeps stdout open after claude exits.
-				cmd := exec.Command("/bin/sleep", "30")
-				cmd.Stdout = os.Stdout
-				cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-				_ = cmd.Start()
-				fmt.Fprintln(os.Stderr, "orphan", cmd.Process.Pid)
-				os.WriteFile(os.Getenv("FAKE_ORPHAN"), []byte(fmt.Sprint(cmd.Process.Pid)), 0o600)
-				os.Exit(0)
-			default:
-				emit(map[string]any{"type": "assistant", "session_id": "sess-1"})
-				result("success", "echo:"+text)
-			}
-		}
-	}
-	if os.Getenv("FAKE_IGNORE_EOF") != "" {
-		for { // until Close signals the group
-			time.Sleep(time.Hour)
-		}
-	}
 }
 
 type chatRun struct {
@@ -332,6 +217,7 @@ func TestChatStartChecks(t *testing.T) {
 		{"another mode", wantDefault, []string{"FAKE_MODE=bypassPermissions"}, `permission mode "bypassPermissions"`},
 		{"an extra MCP server", wantDefault, []string{"FAKE_MCP=ithildin,other"}, "loaded MCP servers"},
 		{"a missing MCP server", ChatWant{Mode: "default", MCP: []string{"ithildin", "chats"}}, nil, "loaded MCP servers"},
+		{"a PermissionRequest hook", wantDefault, []string{"FAKE_HOOK=PermissionRequest"}, "PermissionRequest hook"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := startFake(t, tc.want, nil, tc.env...)
@@ -428,23 +314,23 @@ func TestChatCloseEndsAStuckProcess(t *testing.T) {
 }
 
 func TestClaudeChatArgs(t *testing.T) {
-	s := vault.Session{Mode: "acceptEdits", Restricted: true, Model: "haiku", AddDirs: []string{"/a", "/b"}}
-	args := ClaudeChatArgs(s, "/m.json", "", "sess-1")
+	s := vault.Session{ID: "ab", Mode: "acceptEdits", Restricted: true, Model: "haiku", AddDirs: []string{"/a", "/b"}}
+	args := ClaudeChatArgs(s, "/m.json", "", "sess-1", true)
 	j := strings.Join(args, " ")
 	for _, want := range []string{"-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages",
-		"--permission-prompt-tool stdio", "--mcp-config /m.json --strict-mcp-config --setting-sources user",
-		"--permission-mode acceptEdits", "--restricted", "--model haiku", "--resume sess-1"} {
+		"--include-partial-messages --replay-user-messages --permission-prompt-tool stdio", "--mcp-config /m.json --strict-mcp-config --setting-sources user",
+		"--permission-mode acceptEdits --name ithildin-ab --resume sess-1", "--restricted", "--model haiku"} {
 		if !strings.Contains(j, want) {
 			t.Errorf("args %q lack %q", j, want)
 		}
 	}
-	if slices.Contains(args, "--settings") || slices.Contains(args, "--effort") || slices.Contains(args, "--bg") {
+	if slices.Contains(args, "--settings") || slices.Contains(args, "--effort") || slices.Contains(args, "--bg") || slices.Contains(args, "--session-id") {
 		t.Errorf("args %q carry an unset or --bg flag", j)
 	}
 	if !strings.HasSuffix(j, "--add-dir /a --add-dir /b") {
 		t.Errorf("--add-dir must come last: %q", j)
 	}
-	if j := strings.Join(ClaudeChatArgs(s, "/m.json", "/s.json", ""), " "); !strings.Contains(j, "--settings /s.json") || strings.Contains(j, "--resume") {
+	if j := strings.Join(ClaudeChatArgs(s, "/m.json", "/s.json", "new-1", false), " "); !strings.Contains(j, "--settings /s.json") || !strings.Contains(j, "--session-id new-1") || strings.Contains(j, "--resume") {
 		t.Errorf("args %q", j)
 	}
 }

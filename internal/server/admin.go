@@ -68,6 +68,7 @@ func (d *Daemon) adminRoutes(mux *http.ServeMux) {
 			fn(w, r)
 		})
 	}
+	d.chatRoutes(h)
 	changed := func() {
 		d.rebuildMasker()
 		go d.Hub.Sync(context.Background())

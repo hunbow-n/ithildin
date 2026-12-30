@@ -175,6 +175,10 @@ type State struct {
 	ClaudeProfiles map[string]ClaudeProfile `json:"claude_profiles,omitempty"`
 	// Finished records are pruned after a while (internal/builtin → prune).
 	Sessions []Session `json:"sessions,omitempty"`
+	// Chats are the owner's native chats (docs/OFFICE.md → Native chat):
+	// apart from Sessions, so the sessions tools never reach them. EngineID
+	// is the Claude session id the chat writes.
+	Chats []Session `json:"chats,omitempty"`
 }
 
 // ErrUnknownOutcome, wrapped by an engine error, means the engine may have

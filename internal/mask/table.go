@@ -116,6 +116,10 @@ func (t *Table) Len() int {
 type secretIndex struct {
 	ac  *ac.AhoCorasick
 	set map[string]bool
+	// pats are the values the automaton finds, sorted, for SafeCut; maxLen
+	// is the longest in bytes.
+	pats   []string
+	maxLen int
 }
 
 // otherIndex holds the automaton over non-secret entries, rebuilt lazily
@@ -158,9 +162,12 @@ func (t *Table) secrets() *secretIndex {
 	}
 	t.mu.RUnlock()
 
-	idx := &secretIndex{set: set}
+	idx := &secretIndex{set: set, pats: pats}
 	if len(pats) > 0 {
 		sort.Strings(pats)
+		for _, p := range pats {
+			idx.maxLen = max(idx.maxLen, len(p))
+		}
 		b := ac.NewAhoCorasickBuilder(ac.Opts{MatchKind: ac.StandardMatch, DFA: true})
 		a := b.Build(pats)
 		idx.ac = &a
