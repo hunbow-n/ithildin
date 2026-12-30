@@ -398,7 +398,12 @@ func TestAdminEventsStream(t *testing.T) {
 	register := func(file string, pid int, status string, at int64) {
 		t.Helper()
 		b, _ := json.Marshal(map[string]any{"pid": pid, "sessionId": "s1", "status": status, "statusUpdatedAt": at, "procStart": "unknown"})
-		if err := os.WriteFile(filepath.Join(dir, file), b, 0o644); err != nil {
+		// Write and rename: a poll must not catch a new file half written (#276).
+		tmp := filepath.Join(dir, file+".tmp")
+		if err := os.WriteFile(tmp, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, filepath.Join(dir, file)); err != nil {
 			t.Fatal(err)
 		}
 	}

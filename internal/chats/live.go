@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -116,6 +118,7 @@ type Live struct {
 	codexOpen map[string]int
 	dshAt     time.Time
 	dshOpen   map[string]int
+	regs      map[string]claudeReg // Claude registry file -> its last readable content
 	since     map[string]since
 	woke      map[string]time.Time // key -> Last of the session when Wake was asked for it
 }
@@ -150,6 +153,9 @@ func (l *Live) Sessions(ctx context.Context) []Session {
 	if l.tails == nil {
 		l.tails, l.heads, l.since, l.woke = map[string]tailState{}, map[string]codexHead{}, map[string]since{}, map[string]time.Time{}
 	}
+	if l.regs == nil {
+		l.regs = map[string]claudeReg{}
+	}
 	seen := map[string]bool{}
 	out := []Session{} // JSON [] rather than null
 	out = append(out, l.claude("", filepath.Join(l.Home, ".claude"), seen)...)
@@ -172,6 +178,11 @@ func (l *Live) Sessions(ctx context.Context) []Session {
 	for path := range l.heads {
 		if !seen[path] {
 			delete(l.heads, path)
+		}
+	}
+	for path := range l.regs {
+		if !seen[path] {
+			delete(l.regs, path)
 		}
 	}
 	resolver := l.Resolver
@@ -298,13 +309,24 @@ func (l *Live) claude(profile, configDir string, seen map[string]bool) []Session
 	var out []Session
 	for _, f := range files {
 		b, err := os.ReadFile(f)
-		if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		var r claudeReg
-		if json.Unmarshal(b, &r) != nil || r.SessionID == "" || !procAlive(r.PID, r.ProcStart) {
+		if err != nil || json.Unmarshal(b, &r) != nil {
+			// Claude rewrites the file in place, so a read can catch it
+			// empty or half written: keep what it said before (#276).
+			prev, ok := l.regs[f]
+			if !ok {
+				continue
+			}
+			r = prev
+		}
+		if r.SessionID == "" || !procAlive(r.PID, r.ProcStart) {
 			continue // a crashed process leaves its file behind
 		}
+		seen[f] = true
+		l.regs[f] = r
 		s := Session{Source: "claude", ID: r.SessionID, Profile: profile, PID: r.PID, Host: procHost(r.PID), Cwd: r.Cwd, Name: r.Name,
 			Started: msTime(r.StartedAt), Last: msTime(r.StatusUpdatedAt), StateSince: msTime(r.StatusUpdatedAt)}
 		switch r.Status {
