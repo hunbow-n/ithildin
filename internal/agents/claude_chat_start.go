@@ -18,11 +18,13 @@ import (
 // and its Tunlock route as a session starts. thread is the Claude session id
 // it writes: a new one, or with resume one to continue. The process is not
 // tied to ctx; Close ends it. docs/OFFICE.md → Native chat.
+//
+// A protected chat runs only through the profile's confirmed Tunlock route,
+// and its anchor (ithil session-hold under tunlock run --hold) holds it from
+// before Claude starts: once Claude's process is gone the anchor ends the
+// tool commands it left (Protected sessions). The chat is killed at once if
+// its anchor ends first, as Tunlock ending held runs does.
 func (c *ClaudeEngine) Chat(ctx context.Context, s vault.Session, thread string, resume bool, h ChatHandler) (*ClaudeChat, error) {
-	if s.Protected {
-		// shortcut: no protected chat until it runs under the anchor (#274 part 4).
-		return nil, errors.New("a protected chat is not available yet")
-	}
 	if err := claudeTrusts(c.claudeJSON(s), s.Dir); err != nil {
 		return nil, err
 	}
@@ -39,10 +41,37 @@ func (c *ClaudeEngine) Chat(ctx context.Context, s vault.Session, thread string,
 		return nil, err
 	}
 	defer done() // tunlock run has read its staged configuration once Claude answers
+	if s.Protected {
+		p, _ := c.Profile(s.Profile) // command checked that it exists and has a route
+		if err := c.hold(ctx, s, p); err != nil {
+			return nil, err
+		}
+	}
 	// The same command, not bound to ctx: the chat outlives the request.
 	cmd := exec.Command(bound.Path, bound.Args[1:]...)
 	cmd.Env, cmd.Dir = bound.Env, bound.Dir
-	return StartChat(ctx, cmd, ChatWant{Mode: s.Mode, MCP: []string{"ithildin"}}, h)
+	chat, err := StartChat(ctx, cmd, ChatWant{Mode: s.Mode, MCP: []string{"ithildin"}}, h)
+	if err != nil {
+		if s.Protected {
+			c.release(s)
+		}
+		return nil, err
+	}
+	if w, ok := c.watches.Load(s.ID); ok && s.Protected {
+		go func() {
+			select {
+			case <-w.(chan struct{}): // the anchor's exit is handled: nothing holds the chat
+				select {
+				case <-chat.Done(): // it ended first, and its anchor after it
+					return
+				default:
+				}
+				chat.Kill(errors.New("Tunlock no longer holds the chat, so it was ended; continue it explicitly"))
+			case <-chat.Done():
+			}
+		}()
+	}
+	return chat, nil
 }
 
 // ForgetChat removes the chat's file with its token once its process ended.

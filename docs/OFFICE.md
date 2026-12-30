@@ -591,8 +591,13 @@ How the daemon runs it (#274):
 - Admin API: `GET`/`POST /api/chat` (list, start or continue a thread from
   the archive), `POST /api/chat/{id}/resume`, `/input`, `/interrupt`,
   `/stop`. An input while a turn runs is refused; an input whose outcome is
-  unknown (502) is not repeated. A protected chat is refused until it runs
-  under the anchor.
+  unknown (502) is not repeated.
+- A protected chat starts its anchor before Claude, as a `--bg` session
+  does; the anchor finds the chat by its name, and a print-mode chat has no
+  id for `claude stop`. Before each turn and each allow the daemon checks
+  the route (refused input: 409, nothing sent). An anchor killed outright
+  kills the chat; it continues only by an explicit resume, which starts a
+  new anchor.
 
 ## What an agent system keeps
 

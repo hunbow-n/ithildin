@@ -55,7 +55,8 @@ type chatRun struct {
 	thread string // profile + "\x00" + Claude session id
 	chat   *agents.ClaudeChat
 	log    *chatLog
-	stop   bool // Stop asked for the end
+	stop   bool          // Stop asked for the end
+	rec    vault.Session // as the run started
 }
 
 func threadKey(profile, thread string) string { return profile + "\x00" + thread }
@@ -309,13 +310,18 @@ func (d *Daemon) threadFree(ctx context.Context, profile, thread string) error {
 // runChat starts the process of rec, which must be claimed, and records
 // the outcome.
 func (d *Daemon) runChat(ctx context.Context, rec vault.Session, resume bool) (vault.Session, error) {
-	run := &chatRun{id: rec.ID, thread: threadKey(rec.Profile, rec.EngineID), log: newChatLog(d.redactSecrets, d.safeCut)}
+	run := &chatRun{id: rec.ID, thread: threadKey(rec.Profile, rec.EngineID), rec: rec, log: newChatLog(d.redactSecrets, d.safeCut)}
+	var route func(context.Context) error
+	if rec.Protected {
+		// An allow continues the chat's work: it passes the route check (#151).
+		route = func(ctx context.Context) error { return d.claude.CheckRoute(ctx, rec) }
+	}
 	h := agents.ChatHandler{Event: func(line json.RawMessage) { run.log.add(line) }, Permission: func(ctx context.Context, p agents.ChatPermission) (json.RawMessage, error) {
 		a, ok := d.Store.ActiveAgent(rec.Agent)
 		if !ok {
 			return nil, errors.New("the chat's Ithildin token was revoked")
 		}
-		return builtin.DecidePrompt(ctx, d.Hub, a, "claude:"+rec.EngineID, "claude", builtin.Prompt{Run: rec.EngineID, Tool: p.Tool, Input: p.Input}, nil)
+		return builtin.DecidePrompt(ctx, d.Hub, a, "claude:"+rec.EngineID, "claude", builtin.Prompt{Run: rec.EngineID, Tool: p.Tool, Input: p.Input}, route)
 	}}
 	cctx, cancel := context.WithTimeout(ctx, chatTimeout)
 	defer cancel()
@@ -561,6 +567,16 @@ func (d *Daemon) chatRoutes(h func(string, func(http.ResponseWriter, *http.Reque
 		case strings.TrimSpace(in.Text) == "" || len(in.Text) > chatInputMax:
 			fail(w, 400, fmt.Errorf("the message must be 1 byte to %d KB", chatInputMax>>10))
 			return
+		}
+		if run.rec.Protected {
+			// A turn sends requests: only while Tunlock holds the chat on its route.
+			ctx, cancel := context.WithTimeout(r.Context(), chatTimeout)
+			err := d.claude.CheckRoute(ctx, run.rec)
+			cancel()
+			if err != nil {
+				fail(w, http.StatusConflict, fmt.Errorf("nothing was sent: %w", err))
+				return
+			}
 		}
 		if err := run.chat.Send(in.Text); err != nil {
 			// After an unknown outcome the text may have reached Claude:
