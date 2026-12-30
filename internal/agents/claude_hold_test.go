@@ -147,6 +147,55 @@ func TestAnchorEndsADeadSessionsToolCommands(t *testing.T) {
 	}
 }
 
+// A print-mode chat killed mid-turn: Claude keeps listing its dead pid as
+// busy (seen on 2.1.352), and it has no --bg id. The anchor goes by the
+// process, ends the tool command and stops nothing.
+func TestAnchorEndsAKilledChatListedStale(t *testing.T) {
+	dir := t.TempDir()
+	kid := filepath.Join(dir, "kid")
+	session := claudeLike("set -m; sleep 300 & echo $! > " + kid + "; wait")
+	if err := session.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer session.Process.Kill()
+	var kidPID int
+	eventually(t, "the chat's child did not start", func() bool {
+		b, _ := os.ReadFile(kid)
+		kidPID, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+		return kidPID > 0
+	})
+	defer syscall.Kill(kidPID, syscall.SIGKILL)
+	claude := filepath.Join(dir, "claude")
+	calls := filepath.Join(dir, "calls")
+	list := `[{"sessionId":"t-1","pid":` + strconv.Itoa(session.Process.Pid) + `,"name":"ithildin-s1","status":"busy"}]`
+	if err := os.WriteFile(claude, []byte("#!/bin/sh\necho \"$*\" >> "+calls+"\necho '"+list+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	anchor := exec.Command(os.Args[0], "-test.run=^TestHelperAnchor$")
+	anchor.Env = append(os.Environ(), "ITHIL_TEST_ANCHOR="+claude)
+	if err := anchor.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer anchor.Process.Kill()
+	time.Sleep(1500 * time.Millisecond) // the anchor saw the chat and its child
+	_ = session.Process.Kill()
+	_ = session.Wait()
+	done := make(chan error, 1)
+	go func() { done <- anchor.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the anchor kept holding a chat whose process is dead")
+	}
+	eventually(t, "the tool command outlived the hold", func() bool { return !alive(kidPID) })
+	if b, _ := os.ReadFile(calls); strings.Contains(string(b), "stop") {
+		t.Fatalf("claude calls:\n%s", b)
+	}
+}
+
 // fakeTunlock is a Tunlock with --hold whose guard runs the installed
 // configuration and confirms the exit; run execs its command.
 func fakeTunlock(t *testing.T, c *ClaudeEngine) (state string) {
