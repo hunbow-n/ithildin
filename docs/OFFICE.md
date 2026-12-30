@@ -252,7 +252,8 @@ Tunlock route, and Tunlock holds it for its whole life:
   within seconds) and exits; only then Tunlock removes its rules. The anchor
   looks the session up in `claude agents --json --all` every second; once
   the session's process is gone it stops the session too and lets the hold
-  go. A resume first ends the anchor of the earlier run.
+  go. It goes by the process, not by the list: a process killed mid-turn
+  stays listed with its pid for a while (seen on 2.1.352). A resume first ends the anchor of the earlier run.
 - Before each action that may send a request (resume, input, an allow of a
   permission prompt) Ithildin checks that the anchor lives and that Tunlock
   confirms the exit under the hash the session started with. An anchor gone

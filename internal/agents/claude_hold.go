@@ -173,7 +173,7 @@ func (c *ClaudeEngine) watchHold(s vault.Session, cmd *exec.Cmd) {
 	}
 	list, _ := parseClaudeAgents(out)
 	for _, e := range list {
-		if e.Name == ClaudeSessionName(s.ID) && e.PID > 0 {
+		if e.Name == ClaudeSessionName(s.ID) && e.PID > 0 && e.ID != "" {
 			_, _ = c.claude(ctx, s, "stop", e.ID)
 		}
 	}
@@ -255,7 +255,8 @@ func HoldClaudeSession(name string, claude []string) error {
 	stop := func(list []claudeAgent) {
 		done := map[string]bool{}
 		for _, e := range list {
-			if !done[e.ID] {
+			// A print-mode chat has no --bg id; ending its process is enough.
+			if e.ID != "" && !done[e.ID] {
 				done[e.ID] = true
 				_, _ = run("stop", e.ID)
 			}
@@ -279,6 +280,8 @@ func HoldClaudeSession(name string, claude []string) error {
 		for {
 			if now, err := session(); err == nil {
 				roots := map[int]string{}
+				// A look without the process list says nothing: the session
+				// counts as alive only while its process runs.
 				if procs := processes(); len(procs) > 0 {
 					for _, p := range agentPIDs(now) {
 						if runsClaude(procs[p]) {
@@ -295,15 +298,15 @@ func HoldClaudeSession(name string, claude []string) error {
 							tracked[p] = procs[p].start
 						}
 					}
+					looks <- look{now, roots, maps.Clone(tracked)}
 				}
-				looks <- look{now, roots, maps.Clone(tracked)}
 			}
 			time.Sleep(time.Second)
 		}
 	}()
 	var last []claudeAgent
 	var roots, tracked map[int]string
-	seen, misses, start := false, 0, time.Now()
+	seen, listed, misses, start := false, false, 0, time.Now()
 	for {
 		select {
 		case <-sig:
@@ -324,8 +327,12 @@ func HoldClaudeSession(name string, claude []string) error {
 		case l := <-looks:
 			now := l.list
 			tracked = l.tracked
+			was := listed
+			listed = listed || len(agentPIDs(now)) > 0
 			switch {
-			case len(agentPIDs(now)) > 0:
+			// By the process, not Claude's list: a process killed mid-turn
+			// stays listed with its pid for a while (seen on 2.1.352).
+			case len(l.roots) > 0:
 				last, roots, seen, misses = now, l.roots, true, 0
 			case seen && misses == 0: // maybe a handover: look once more
 				roots, misses = nil, 1 // no longer this session's
@@ -334,6 +341,8 @@ func HoldClaudeSession(name string, claude []string) error {
 				// another session.
 				killTrees(survivors(tracked))
 				stop(last)
+				return nil
+			case was && len(agentPIDs(now)) == 0: // listed, never seen running, now gone
 				return nil
 			case time.Since(start) > holdGrace:
 				return nil
