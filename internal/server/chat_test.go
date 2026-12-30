@@ -2,12 +2,16 @@ package server
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -385,5 +389,125 @@ func TestNativeChatResumeAfterACrash(t *testing.T) {
 	rec, _ := e.d.chatRecord(id)
 	if r := e.d.chat.run(id); r == nil || r == old || rec.State != chatRunning {
 		t.Fatalf("after the resume: run %v, state %s %q", r, rec.State, rec.Error)
+	}
+}
+
+// A protected chat runs under a held anchor; a turn and an allow each pass
+// the route check first, and a refused turn sends nothing (#151).
+func TestNativeChatProtected(t *testing.T) {
+	e := chatSetup(t)
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	config := "EXPECTED_EGRESS=192.0.2.1\nPF_ANCHOR=tunlock\n"
+	sum := sha256.Sum256([]byte(config))
+	good := "mode=protected\nphase=open\negress_ok=1\nstale=0\nverdict=protected\nreason=ok\nconfig=" + hex.EncodeToString(sum[:]) + "\n"
+	bad := strings.Replace(good, "verdict=protected\nreason=ok", "verdict=unprotected\nreason=config_mismatch", 1)
+	setState := func(s string) {
+		t.Helper()
+		if err := os.WriteFile(state, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setState(good)
+	c := e.d.claude
+	c.Tunlock, c.TunlockConfig, c.Self = filepath.Join(dir, "tunlock"), filepath.Join(dir, "tunlock.conf"), filepath.Join(dir, "ithil")
+	for path, body := range map[string]string{
+		c.Tunlock: "#!/bin/sh\n# RUN_USAGE='tunlock run [--hold] -- command'\ncase $1 in\n" +
+			"status) cat '" + state + "' ;;\nconfig) cat \"$TUNLOCK_CONF\" ;;\n" +
+			"run) shift; [ \"$1\" = --hold ] && { echo hold >> '" + dir + "/holds'; shift; }; shift; exec \"$@\" ;;\nesac\n",
+		c.TunlockConfig: config,
+		c.Self:          "#!/bin/sh\necho held\nwhile :; do sleep 1; done\n",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.d.Store.Update(func(st *vault.State) error {
+		if st.ClaudeProfiles == nil {
+			st.ClaudeProfiles = map[string]vault.ClaudeProfile{}
+		}
+		st.ClaudeProfiles["work"] = vault.ClaudeProfile{Name: "work", TunlockConfigText: config}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := vault.ClaudeProfileDir(e.d.Dir, "work")
+	if err := os.MkdirAll(cfg, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(e.home, ".claude.json"))
+	if err := os.WriteFile(filepath.Join(cfg, ".claude.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var ch map[string]any
+	if code := e.api(t, "POST", "/api/chat", map[string]any{"dir": e.work, "profile": "work", "protected": true}, &ch); code != 200 || ch["state"] != "running" {
+		t.Fatalf("start = %d %v", code, ch)
+	}
+	id := ch["id"].(string)
+	rec, _ := e.d.chatRecord(id)
+	var hold struct{ PID int }
+	b, _ = os.ReadFile(filepath.Join(c.Dir, "sessions", rec.ID+".hold"))
+	if err := json.Unmarshal(b, &hold); err != nil || hold.PID <= 0 || syscall.Kill(hold.PID, 0) != nil {
+		t.Fatalf("no live anchor: %s %v", b, err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(hold.PID, syscall.SIGKILL) })
+	if holds, _ := os.ReadFile(filepath.Join(dir, "holds")); string(holds) != "hold\n" {
+		t.Fatalf("holds %q", holds)
+	}
+	ev := e.chatEvents(t, id)
+	input := func(text string) int {
+		return e.api(t, "POST", "/api/chat/"+id+"/input", map[string]any{"text": text}, nil)
+	}
+	if code := input("hi"); code != 200 {
+		t.Fatalf("held input = %d", code)
+	}
+	if r := until(t, ev, "result", nil); r["result"] != "echo:hi" {
+		t.Fatalf("result %v", r)
+	}
+
+	// The route goes away: the turn is refused and nothing reaches Claude.
+	setState(bad)
+	if code := input("lost"); code != http.StatusConflict {
+		t.Fatalf("input without the route = %d", code)
+	}
+	setState(good)
+	if code := input("back"); code != 200 {
+		t.Fatalf("input with the route back = %d", code)
+	}
+	if u := until(t, ev, "user", nil); !strings.Contains(fmt.Sprint(u["message"]), "back") {
+		t.Fatalf("the refused turn reached Claude: %v", u)
+	}
+	until(t, ev, "result", nil)
+
+	// An allow while the route is gone denies the call.
+	if code := input("tool"); code != 200 {
+		t.Fatalf("tool input = %d", code)
+	}
+	p := e.pending(t, "Bash")
+	setState(bad)
+	e.api(t, "POST", "/api/approvals/"+p.ID, map[string]any{"allow": true}, nil)
+	if r := until(t, ev, "result", nil); strings.Contains(r["result"].(string), `"allow"`) {
+		t.Fatalf("allowed without the route: %v", r)
+	}
+	setState(good)
+
+	// The anchor killed outright: the chat ends with the reason.
+	if err := syscall.Kill(hold.PID, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		rec, _ = e.d.chatRecord(id)
+		if rec.State != "running" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("an unheld chat runs on")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.Contains(rec.Error, "no longer holds") {
+		t.Errorf("chat ended %s: %q", rec.State, rec.Error)
 	}
 }

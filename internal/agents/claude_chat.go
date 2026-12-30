@@ -104,6 +104,7 @@ type ClaudeChat struct {
 
 	mu      sync.Mutex
 	err     error
+	killed  error // why Kill ended the process; it becomes err
 	busy    bool
 	pid     int
 	session string
@@ -282,6 +283,18 @@ func (c *ClaudeChat) Close() error {
 	return nil
 }
 
+// Kill ends the chat's process group at once, with why as its error: for
+// a chat that must not run on.
+func (c *ClaudeChat) Kill(why error) {
+	c.mu.Lock()
+	if c.killed == nil {
+		c.killed = why
+	}
+	c.mu.Unlock()
+	_ = c.stdin.Close()
+	_ = syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
+}
+
 // Done is closed once the process has exited.
 func (c *ClaudeChat) Done() <-chan struct{} { return c.done }
 
@@ -412,6 +425,9 @@ func (c *ClaudeChat) run(stdout *os.File) {
 	stdout.Close()
 	<-read
 	c.mu.Lock()
+	if c.killed != nil {
+		werr = c.killed
+	}
 	if werr != nil {
 		c.err = werr
 		if t := c.stderr.String(); t != "" {

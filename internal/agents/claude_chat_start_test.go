@@ -8,7 +8,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/hunbow-n/ithildin/internal/vault"
 )
@@ -97,5 +99,77 @@ esac`)
 	s.Dir, s.Protected = work, true
 	if _, err := c.Chat(context.Background(), s, "thread-1", false, h); err == nil {
 		t.Error("a protected chat started")
+	}
+}
+
+func TestClaudeEngineProtectedChat(t *testing.T) {
+	c, log := fakeClaude(t, `case "$1" in
+plugin) echo '[]';;
+-p) exec "$FAKE_CHAT_BIN" -test.run='^$';;
+esac`)
+	t.Setenv("FAKE_CHAT_BIN", os.Args[0])
+	t.Setenv("ITHIL_FAKE_CHAT", "1")
+	fakeTunlock(t, c)
+	c.Self = filepath.Join(t.TempDir(), "ithil")
+	if err := os.WriteFile(c.Self, []byte("#!/bin/sh\necho held\nwhile :; do sleep 1; done\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	cfg := vault.ClaudeProfileDir(c.Dir, "work")
+	if err := os.MkdirAll(cfg, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg, ".claude.json"), []byte(`{"projects":{`+strconv.Quote(work)+`:{"hasTrustDialogAccepted":true}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := vault.Session{ID: "c1", Token: "ith_secret", Mode: "default", Dir: work, Profile: "work", Protected: true}
+	h := ChatHandler{Event: func(json.RawMessage) {}, Permission: func(context.Context, ChatPermission) (json.RawMessage, error) { return nil, nil }}
+	chat, err := c.Chat(context.Background(), s, "thread-1", false, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold, err := c.readHold(s)
+	if err != nil || !anchorAlive(hold.PID, "ithildin-c1") {
+		t.Fatalf("no live anchor: %+v %v", hold, err)
+	}
+	if holds, _ := os.ReadFile(filepath.Join(filepath.Dir(c.Tunlock), "holds")); string(holds) != "hold\n" {
+		t.Fatalf("only the anchor runs under --hold, got %q", holds)
+	}
+	if err := c.CheckRoute(context.Background(), s); err != nil {
+		t.Fatalf("held chat refused: %v", err)
+	}
+	if err := chat.Send("hi"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The anchor killed outright: the chat must not run on unheld.
+	if err := syscall.Kill(hold.PID, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-chat.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("an unheld chat runs on")
+	}
+	if err := chat.Err(); err == nil || !strings.Contains(err.Error(), "no longer holds") {
+		t.Errorf("chat ended with %v", err)
+	}
+	if err := c.CheckRoute(context.Background(), s); err == nil || !strings.Contains(err.Error(), "not held") {
+		t.Errorf("unheld chat = %v", err)
+	}
+	if calls, _ := os.ReadFile(log); !strings.Contains(string(calls), "-p ") {
+		t.Fatalf("claude calls:\n%s", calls)
+	}
+
+	// A Tunlock without run --hold: nothing starts.
+	if err := os.WriteFile(c.Tunlock, []byte("#!/bin/sh\ncase $1 in config) cat \"$TUNLOCK_CONF\";; status) echo verdict=protected;; esac\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(log)
+	if _, err := c.Chat(context.Background(), s, "thread-1", true, h); err == nil || !strings.Contains(err.Error(), "no_hold") {
+		t.Fatalf("chat without run --hold = %v", err)
+	}
+	if calls, _ := os.ReadFile(log); strings.Contains(string(calls), "-p ") {
+		t.Fatal("claude ran without a hold")
 	}
 }
