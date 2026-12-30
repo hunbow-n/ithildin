@@ -19,7 +19,7 @@ import (
 // SessionEvent is one session's state in GET /events: ids and state only,
 // details come from chats__active.
 type SessionEvent struct {
-	Session    string    `json:"session"`          // "<source>:<id>"; kept for clients written before key
+	Session    string    `json:"session"`          // "<source>:<id>"; kept for clients written before key; one per session, however many processes run it
 	Key        string    `json:"key"`              // the same "<source>:<id>", named as in chats__active
 	State      string    `json:"state"`            // working | waiting | paused | ended
 	Thread     int64     `json:"thread,omitempty"` // archive id once the thread is imported
@@ -219,10 +219,18 @@ func (w *sessionWatch) publish(stop chan struct{}, ss, list []chats.Session) boo
 // diffWatchedSessions returns the new state and the events that lead to it:
 // new and changed sessions (including late projectKey binding or project
 // reassignment), then ended ones carrying the session's last projectKey.
+// A session open in several processes is one entry: the copy that sorts
+// first in chats__active order (#271).
 func diffWatchedSessions(prev map[string]watchedEvent, ss []chats.Session) (map[string]watchedEvent, []watchedEvent) {
 	next := make(map[string]watchedEvent, len(ss))
 	var out []watchedEvent
+	// markApprovals may make a later copy waiting, so sort again.
+	ss = slices.Clone(ss)
+	chats.SortSessions(ss)
 	for _, s := range ss {
+		if _, dup := next[s.Source+":"+s.ID]; dup {
+			continue
+		}
 		cur := watchedEvent{
 			ev: SessionEvent{
 				Session: s.Source + ":" + s.ID, Key: s.Source + ":" + s.ID, State: s.State, Thread: s.Thread, Activity: s.Activity, Tool: s.Tool,

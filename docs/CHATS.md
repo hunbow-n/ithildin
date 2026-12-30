@@ -202,8 +202,13 @@ approval is part of its session's state: a new request
 sets `state: waiting`, `activity: approval` and `approval`, and its decision,
 timeout or cancellation sends the session's next state; whether it was
 allowed is not told. A request whose session is not found sends nothing, as
-in `chats__active`. A quiet stream gets a `: ping` comment every 25 s. After
-a reconnect the stream starts with the full list again.
+in `chats__active`. One session open in several processes (Claude Code
+resumed in two terminals) is one entry: it carries the state of the copy
+that `chats__active` lists first (waiting, then working, then paused; the
+newest started first), and `ended` comes when the last copy ends.
+`chats__active` lists each copy with its `pid`. A quiet stream gets a
+`: ping` comment every 25 s. After a reconnect the stream starts with the
+full list again.
 
 A token that also has `ithil:agent_approvals` (an agent system's backend,
 see [OFFICE.md](OFFICE.md#delegated-tokens)) gets the calls of its own token
