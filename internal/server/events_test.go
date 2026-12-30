@@ -53,6 +53,35 @@ func TestDiffSessions(t *testing.T) {
 	}
 }
 
+// One session open in two processes is one entry: the copy that sorts first
+// in chats__active order, until the last copy ends (#271).
+func TestDiffSessionsCopies(t *testing.T) {
+	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	busy := chats.Session{Source: "claude", ID: "same", PID: 1, State: "working", Activity: chats.ActModel, StateSince: at, Started: at}
+	idle := chats.Session{Source: "claude", ID: "same", PID: 2, State: "paused", WaitingFor: chats.WaitInput, StateSince: at, Started: at.Add(time.Minute)}
+	prev, evs := diffSessions(nil, []chats.Session{idle, busy})
+	if len(evs) != 1 || evs[0].State != "working" {
+		t.Fatalf("first poll = %+v", evs)
+	}
+	for range 3 {
+		if prev, evs = diffSessions(prev, []chats.Session{idle, busy}); len(evs) != 0 {
+			t.Fatalf("unchanged copies sent %+v", evs)
+		}
+	}
+	// markApprovals leaves a marked copy where it was: it wins all the same.
+	asks := idle
+	asks.State, asks.Activity, asks.WaitingFor, asks.Approval = "waiting", chats.ActApproval, "", "r1"
+	if prev, evs = diffSessions(prev, []chats.Session{busy, asks}); len(evs) != 1 || evs[0].State != "waiting" || evs[0].Approval != "r1" {
+		t.Fatalf("approval on the second copy = %+v", evs)
+	}
+	if prev, evs = diffSessions(prev, []chats.Session{idle}); len(evs) != 1 || evs[0].State != "paused" {
+		t.Fatalf("one copy left = %+v", evs)
+	}
+	if _, evs = diffSessions(prev, nil); len(evs) != 1 || evs[0].State != "ended" || evs[0].Key != "claude:same" {
+		t.Fatalf("all copies gone = %+v", evs)
+	}
+}
+
 // sseReader yields the data of each event on a stream; the channel closes
 // when the stream ends.
 func sseReader(resp *http.Response) <-chan SessionEvent {
@@ -130,6 +159,26 @@ func TestEventsStream(t *testing.T) {
 	evs := sseReader(resp)
 	if ev := next(t, evs); ev.Session != "claude:s1" || ev.State != "working" {
 		t.Fatalf("snapshot = %+v", ev)
+	}
+
+	// An idle copy of the session in a second process changes nothing (#271).
+	sleep := exec.Command("sleep", "30")
+	if err := sleep.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sleep.Process.Kill(); _ = sleep.Wait() })
+	copyReg, _ := json.Marshal(map[string]any{"pid": sleep.Process.Pid, "sessionId": "s1", "status": "idle", "procStart": "unknown"})
+	tmp := filepath.Join(filepath.Dir(path), "copy.json.tmp") // renamed whole: a poll must not catch it half written
+	if err := os.WriteFile(tmp, copyReg, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(filepath.Dir(path), "copy.json")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-evs:
+		t.Fatalf("a second copy sent %+v", ev)
+	case <-time.After(300 * time.Millisecond): // fifteen polls
 	}
 
 	ctx, stop := context.WithCancel(context.Background())
