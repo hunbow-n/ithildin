@@ -524,15 +524,24 @@ Code 2.1.352; its findings set these rules:
   answer, so an allow can beat a deny. Without a host, print mode denies
   every prompt, and a closed stdin denies the one waiting.
 - A user or plugin `PermissionRequest` hook would race the host the same
-  way; the chat refuses to start while user settings define one.
+  way, so the chat refuses to start with one. Hooks of every settings
+  source come from the process (`get_settings`, its `effective.hooks`); a
+  plugin's hooks are not among them, so before the start Ithildin reads
+  each enabled plugin with `claude plugin details`, which resolves every
+  form a plugin declares hooks in, and refuses when it cannot read them.
+  A `PreToolUse` hook that allows a call itself skips the prompt and the
+  queue, as it does in a terminal: that is the user's own setting.
 - A settings file that fails validation is ignored without an error in
   print mode, so the daemon checks the process, not its files. Before the
   first turn (`system/init` comes only with a turn) it asks `initialize`
-  for the version and permission mode and `mcp_status` for the MCP
-  servers, and ends the process on a mismatch: an older Claude Code than
-  2.1.352, another mode, or servers other than the requested ones.
+  for the version and permission mode, `mcp_status` for the MCP servers
+  and `get_settings` for the hooks, and ends the process on a mismatch: an
+  older Claude Code than 2.1.352, another mode, servers other than the
+  requested ones, or a `PermissionRequest` hook.
 - Print mode skips the folder trust dialog, so Ithildin starts a chat only
-  in a folder Claude already trusts, as with `sessions`.
+  in a folder Claude already trusts (`hasTrustDialogAccepted` in the
+  profile's `.claude.json`); a folder inside a trusted one is trusted, as
+  Claude itself treats it. Ithildin never trusts a folder itself.
 - Claude does not stop a second writer: two processes resuming one thread
   both write, and the transcript forks. A thread live elsewhere (in
   `chats__active`: a terminal, a `--bg` session, another chat) opens read
@@ -547,6 +556,42 @@ Code 2.1.352; its findings set these rules:
 - A daemon restart closes the chat's stdin. A turn with an unknown outcome
   is never repeated on its own; the chat continues only by an explicit
   `--resume`, which keeps the thread id and its history.
+
+How the daemon runs it (#274):
+
+- A chat is the owner's, started from the app through the admin API, and
+  is kept in the vault apart from `sessions` records (`chats`), so the
+  `sessions` tools, their limits and the permission hook never reach it.
+  Its token is a child of the token the Claude of its profile uses for
+  Ithildin, with the same scopes: the chat reaches what that Claude does.
+  Without that integration the start is refused. The token's MCP config
+  (`sessions/<id>.mcp.json`, mode 0600) exists only while the process runs;
+  a stopped or failed chat unchanged for 30 days is forgotten and its
+  token revoked.
+- Claude gets the thread id before the first turn (`--session-id`, or
+  `--resume` to continue) and the name `ithildin-<id>`, so
+  `chats__active` shows the chat with its agent. A permission prompt or a
+  question waits in the approval queue bound to `claude:<thread>`; an
+  interrupt withdraws it.
+- Before a resume the daemon checks that no process writes the thread: none
+  of its own chats, and no session in `chats__active` (a process left from
+  before a daemon restart included). With the chat archive off it cannot
+  see that and does not continue a thread.
+- The app gets the run's events (`GET /api/chat/{id}/stream`, from
+  `after`), every string masked like the archive. Claude echoes the
+  owner's messages (`--replay-user-messages`), so the stream has both sides
+  in order. Text that streams in goes out as `chat_text` (`append`, or
+  `replace` when masking changed what was shown): an unfinished last word
+  and an end that begins a known secret wait for the rest, so a secret
+  never shows in part. A tool's input does not stream; it comes whole with
+  the assistant message. A start that fails leaves no record and no
+  token. Earlier events that no longer fit (16 MB) give
+  `chat_gap`; the history before the run comes from the archive.
+- Admin API: `GET`/`POST /api/chat` (list, start or continue a thread from
+  the archive), `POST /api/chat/{id}/resume`, `/input`, `/interrupt`,
+  `/stop`. An input while a turn runs is refused; an input whose outcome is
+  unknown (502) is not repeated. A protected chat is refused until it runs
+  under the anchor.
 
 ## What an agent system keeps
 

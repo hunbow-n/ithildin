@@ -216,6 +216,9 @@ func (d *Daemon) agentEngine(a vault.Agent) string {
 		if i := slices.IndexFunc(st.Sessions, func(r vault.Session) bool { return r.Agent == a.ID }); i >= 0 {
 			engine = st.Sessions[i].Engine
 		}
+		if slices.ContainsFunc(st.Chats, func(r vault.Session) bool { return r.Agent == a.ID }) {
+			engine = "claude"
+		}
 	})
 	if engine != "" {
 		return engine

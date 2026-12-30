@@ -53,6 +53,9 @@ type Daemon struct {
 	Resolver *chats.ProjectResolver
 	Sessions *builtin.Sessions
 
+	claude *agents.ClaudeEngine
+	chat   chatManager
+
 	syncWake     chan struct{} // a live session waits for its thread; holds one request
 	table        *mask.Table
 	masker       atomic.Pointer[mask.Masker]
@@ -172,21 +175,23 @@ func New(dir string, keys vault.KeyStore) (*Daemon, error) {
 	}}
 	tg.Control = d.Control
 	d.Hub.AddBuiltin(tg)
-	sessions := &builtin.Sessions{Hub: d.Hub, Limits: rules.DefaultLimits, Engines: map[string]builtin.Engine{
-		"claude": &agents.ClaudeEngine{Env: d.agentEnv(), Dir: dir, MCPURL: d.mcpURL, HookURL: d.claudeHookURL,
-			Active: func() string {
-				if name, ok := d.activeClaudeProfile(); ok {
-					return name
-				}
-				return ""
-			},
-			Profile: func(name string) (vault.ClaudeProfile, bool) {
-				p, ok := d.Store.Snapshot().ClaudeProfiles[name]
-				return p, ok
-			}},
-	}}
+	d.claude = &agents.ClaudeEngine{Env: d.agentEnv(), Dir: dir, MCPURL: d.mcpURL, HookURL: d.claudeHookURL,
+		Active: func() string {
+			if name, ok := d.activeClaudeProfile(); ok {
+				return name
+			}
+			return ""
+		},
+		Profile: func(name string) (vault.ClaudeProfile, bool) {
+			p, ok := d.Store.Snapshot().ClaudeProfiles[name]
+			return p, ok
+		}}
+	sessions := &builtin.Sessions{Hub: d.Hub, Limits: rules.DefaultLimits, Engines: map[string]builtin.Engine{"claude": d.claude}}
 	if err := sessions.Recover(); err != nil {
 		return nil, fmt.Errorf("agent sessions: %w", err)
+	}
+	if err := d.recoverChats(); err != nil {
+		return nil, fmt.Errorf("native chats: %w", err)
 	}
 	d.Hub.AddBuiltin(sessions)
 	d.Sessions = sessions
@@ -417,6 +422,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	srv.RegisterOnShutdown(func() {
 		d.Hub.Approvals.InterruptAll()
 		d.stopEvents() // Shutdown waits for open streams otherwise
+		d.closeChats()
 	})
 	go func() {
 		<-ctx.Done()
@@ -646,7 +652,7 @@ func (d *Daemon) markApprovals(ss []chats.Session) []chats.Session {
 }
 
 // markAgents names the Ithildin agent of each session started through the
-// sessions server. Claude sends no session id to MCP, so the session's name
+// sessions server or as a native chat. Claude sends no session id to MCP, so the session's name
 // in Claude's registry is the link.
 func (d *Daemon) markAgents(ss []chats.Session) []chats.Session {
 	if d.Store == nil {
@@ -658,8 +664,8 @@ func (d *Daemon) markAgents(ss []chats.Session) []chats.Session {
 		for _, a := range st.Agents {
 			names[a.ID] = a.Name
 		}
-		for _, r := range st.Sessions {
-			if r.Engine == "claude" && names[r.Agent] != "" {
+		for _, r := range append(slices.Clone(st.Sessions), st.Chats...) {
+			if (r.Engine == "claude" || r.Engine == chatEngine) && names[r.Agent] != "" {
 				byName[r.Profile+"\x00"+agents.ClaudeSessionName(r.ID)] = names[r.Agent]
 			}
 		}

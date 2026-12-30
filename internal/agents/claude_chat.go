@@ -31,19 +31,28 @@ var chatCloseGrace = 10 * time.Second
 // stream-json both ways and Ithildin as the SDK host that answers every
 // permission prompt. No PermissionRequest hook: a hook and a host are asked
 // at once and the first answer wins. Only user settings and the given MCP
-// config load, as for sessions. resume continues that Claude session id.
-// docs/OFFICE.md → Native chat.
-func ClaudeChatArgs(s vault.Session, mcpConfig, settings, resume string) []string {
+// config load, as for sessions. thread is the Claude session id: a new one
+// is given before the first turn, so the thread is known from the start;
+// resume continues it. The name binds the process to the record in Claude's
+// registry, as for --bg sessions. Claude echoes each user message, so the
+// stream has the owner's turns in order. docs/OFFICE.md → Native chat.
+func ClaudeChatArgs(s vault.Session, mcpConfig, settings, thread string, resume bool) []string {
 	args := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-		"--include-partial-messages", "--permission-prompt-tool", "stdio",
-		"--mcp-config", mcpConfig, "--strict-mcp-config", "--setting-sources", "user", "--permission-mode", s.Mode}
+		"--include-partial-messages", "--replay-user-messages", "--permission-prompt-tool", "stdio",
+		"--mcp-config", mcpConfig, "--strict-mcp-config", "--setting-sources", "user", "--permission-mode", s.Mode,
+		"--name", ClaudeSessionName(s.ID)}
+	if resume {
+		args = append(args, "--resume", thread)
+	} else {
+		args = append(args, "--session-id", thread)
+	}
 	if settings != "" {
 		args = append(args, "--settings", settings)
 	}
 	if s.Restricted {
 		args = append(args, "--restricted")
 	}
-	for _, f := range [][2]string{{"--model", s.Model}, {"--effort", s.Effort}, {"--append-system-prompt", s.Instructions}, {"--resume", resume}} {
+	for _, f := range [][2]string{{"--model", s.Model}, {"--effort", s.Effort}, {"--append-system-prompt", s.Instructions}} {
 		if f[1] != "" {
 			args = append(args, f[0], f[1])
 		}
@@ -183,6 +192,20 @@ func (c *ClaudeChat) check(ctx context.Context, want ChatWant) error {
 	exp := slices.Sorted(slices.Values(want.MCP))
 	if !slices.Equal(got, exp) {
 		return fmt.Errorf("Claude Code loaded MCP servers %q, not %q; nothing was sent", got, exp)
+	}
+	// A PermissionRequest hook would race the host for each prompt, and the
+	// first answer wins. get_settings has the hooks of every settings source;
+	// a plugin's hooks are not among them (checked before the start).
+	var set struct {
+		Effective struct {
+			Hooks map[string]json.RawMessage `json:"hooks"`
+		} `json:"effective"`
+	}
+	if err := c.control(ctx, "get_settings", &set); err != nil {
+		return err
+	}
+	if _, ok := set.Effective.Hooks["PermissionRequest"]; ok {
+		return errors.New("Claude Code settings define a PermissionRequest hook, which would answer permission prompts besides Ithildin; remove it to use the chat")
 	}
 	c.mu.Lock()
 	c.pid = in.PID
